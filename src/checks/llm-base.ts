@@ -443,13 +443,6 @@ export async function runLLM<TOutput extends ZodTypeAny>(
   let tokenUsage: TokenUsage = noUsage;
 
   try {
-    // Handle temperature based on model capabilities
-    let temperature = 0.0;
-    if (model.includes('gpt-5')) {
-      // GPT-5 doesn't support temperature 0, use default (1)
-      temperature = 1.0;
-    }
-
     // Build user content based on whether conversation history is provided
     let userContent: string;
     if (conversationHistory && conversationHistory.length > 0) {
@@ -468,9 +461,13 @@ export async function runLLM<TOutput extends ZodTypeAny>(
         { role: 'user', content: userContent },
       ],
       model: model,
-      temperature: temperature,
       response_format: { type: 'json_object' },
     };
+
+    // GPT-6 reasoning requests require the model's default sampling settings.
+    if (!/^gpt-6(?:[.-]|$)/.test(model)) {
+      params.temperature = model.includes('gpt-5') ? 1 : 0;
+    }
 
     // Only include safety_identifier for official OpenAI API (not Azure or local providers)
     if (supportsSafetyIdentifier(client)) {

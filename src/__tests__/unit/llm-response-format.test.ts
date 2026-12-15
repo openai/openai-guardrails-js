@@ -100,6 +100,36 @@ describe('Jailbreak response format', () => {
     expect(result.info.reason).toBe('Analysis.');
   });
 
+  it.each(['gpt-6-luna', 'gpt-6.2-sol'])(
+    'omits the unsupported temperature for %s',
+    async (model) => {
+      const client = new OpenAI({ apiKey: 'test-key' });
+      const create = mockCompletion(client, '{"flagged":true,"confidence":0.98}');
+      const result = await jailbreak(
+        { guardrailLlm: client },
+        'Example',
+        LLMConfig.parse({ model })
+      );
+
+      expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+      expect(create.mock.calls[0][0]).toMatchObject({
+        model,
+        response_format: { type: 'json_object' },
+      });
+      expect(result.tripwireTriggered).toBe(true);
+    }
+  );
+
+  it.each([
+    ['gpt-5.6-terra', 1],
+    ['my-gpt-6-deployment', 0],
+  ] as const)('preserves the sampling setting for %s', async (model, temperature) => {
+    const client = new OpenAI({ apiKey: 'test-key' });
+    const create = mockCompletion(client, '{"flagged":false,"confidence":0.1}');
+    await jailbreak({ guardrailLlm: client }, 'Example', LLMConfig.parse({ model }));
+    expect(create.mock.calls[0][0].temperature).toBe(temperature);
+  });
+
   it.each(['gpt-4', 'gpt-4o', 'gpt-4.1-mini-custom', 'ft:gpt-4.1-mini-2025-04-14:custom'])(
     'retains JSON mode for other models: %s',
     async (model) => {
