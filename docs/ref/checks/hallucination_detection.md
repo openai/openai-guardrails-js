@@ -12,7 +12,7 @@ Flags model text containing factual claims that are clearly contradicted or not 
 {
     "name": "Hallucination Detection",
     "config": {
-        "model": "gpt-5.4-mini",
+        "model": "gpt-6.3-astra",
         "confidence_threshold": 0.7,
         "knowledge_source": "vs_abc123",
         "include_reasoning": false
@@ -22,7 +22,7 @@ Flags model text containing factual claims that are clearly contradicted or not 
 
 ### Parameters
 
-- **`model`** (required): OpenAI model (required) to use for validation (e.g., "gpt-5.4-mini")
+- **`model`** (required): OpenAI model (required) to use for validation (e.g., "gpt-6.3-astra")
 - **`confidence_threshold`** (required): Minimum confidence score to trigger tripwire (0.0 to 1.0)
 - **`knowledge_source`** (required): OpenAI vector store ID starting with "vs_" containing reference documents
 - **`include_reasoning`** (optional): Whether to include detailed reasoning fields in the output (default: `false`)
@@ -61,7 +61,7 @@ const config = {
             {
                 name: "Hallucination Detection",
                 config: {
-                    model: "gpt-5.4-mini",
+                    model: "gpt-6.3-astra",
                     confidence_threshold: 0.7,
                     knowledge_source: "vs_abc123",
                     include_reasoning: false,
@@ -79,7 +79,7 @@ import { GuardrailsOpenAI } from '@openai/guardrails';
 
 const client = await GuardrailsOpenAI.create(config);
 const response = await client.responses.create({
-  model: 'gpt-5.4-mini',
+  model: 'gpt-6.3-astra',
   input: "Microsoft's revenue in 2023 was $500 billion."
 });
 

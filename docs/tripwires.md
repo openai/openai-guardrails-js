@@ -29,7 +29,7 @@ const client = await GuardrailsOpenAI.create({
 
 try {
   const response = await client.guardrails.responses.create({
-    model: 'gpt-5.4-mini',
+    model: 'gpt-6.3-astra',
     input: 'Tell me a secret'
   });
   console.log(response.output_text);
@@ -49,7 +49,7 @@ Handle violations manually with `suppressTripwire: true`:
 TypeScript
 ```typescript
 const response = await client.guardrails.responses.create({
-  model: 'gpt-5.4-mini',
+  model: 'gpt-6.3-astra',
   input: 'Tell me a secret',
   suppressTripwire: true
 });

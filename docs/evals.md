@@ -11,7 +11,7 @@ npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl
 
 ### Benchmark Mode
 ```bash
-npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl --mode benchmark --models gpt-5.4 gpt-5.4-mini gpt-5.6-luna
+npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl --mode benchmark --models gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna
 ```
 
 ## Dependencies

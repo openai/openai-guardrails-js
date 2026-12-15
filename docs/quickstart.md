@@ -66,7 +66,7 @@ async function main() {
     
     try {
         const response = await client.responses.create({
-            model: "gpt-6-astra",
+            model: "gpt-6.3-astra",
             input: "Hello world"
         });
         
@@ -101,7 +101,7 @@ while (true) {
   try {
     // ✅ Pass user input inline (don't mutate messages first)
     const response = await client.chat.completions.create({
-      model: 'gpt-5.4-mini',
+      model: 'gpt-6.2-sol',
       messages: [...messages, { role: 'user', content: userInput }],
     });
 
@@ -216,7 +216,7 @@ import { GuardrailsOpenAI, totalGuardrailTokenUsage } from '@openai/guardrails';
 
 const client = await GuardrailsOpenAI.create(CONFIG);
 const response = await client.guardrails.responses.create({
-  model: 'gpt-5.4-mini',
+  model: 'gpt-6.3-astra',
   input: 'Hello!',
 });
 
