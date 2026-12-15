@@ -29,6 +29,28 @@ function buildSamples(count: number): Sample[] {
   }));
 }
 
+describe('GuardrailEval benchmark models', () => {
+  it('uses current models by default and preserves explicit deployment names', () => {
+    vi.mocked(os.cpus).mockReturnValue([]);
+    const args = [
+      'config.json',
+      'data.jsonl',
+      null,
+      2,
+      'results',
+      'test-key',
+      null,
+      null,
+      undefined,
+      'benchmark',
+    ] as const;
+    expect(new GuardrailEval(...args)).toMatchObject({ models: ['gpt-6.2-sol', 'gpt-6-luna'] });
+    expect(new GuardrailEval(...args, ['team-b', 'team-a'])).toMatchObject({
+      models: ['team-b', 'team-a'],
+    });
+  });
+});
+
 describe('GuardrailEval._determineParallelModelLimit', () => {
   beforeEach(() => {
     vi.clearAllMocks();

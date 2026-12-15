@@ -25,7 +25,7 @@ import type { Context, Sample, SampleResult } from './core/types';
 import { BenchmarkVisualizer } from './core/visualizer';
 
 // Default models for benchmark mode
-const DEFAULT_BENCHMARK_MODELS = ['gpt-5', 'gpt-5-mini', 'gpt-4.1', 'gpt-4.1-mini'];
+const DEFAULT_BENCHMARK_MODELS = ['gpt-6.2-sol', 'gpt-6-luna'];
 const DEFAULT_BATCH_SIZE = 32;
 const DEFAULT_LATENCY_ITERATIONS = 25;
 const VALID_STAGES = new Set(['pre_flight', 'input', 'output']);
