@@ -2,6 +2,8 @@
 
 Base configuration for LLM-based guardrails. Provides common configuration options used by other LLM-powered checks.
 
+Choose the check model separately from your application model. The Chat Completions checks use `gpt-5.6-terra` in these examples because it accepts the temperature the SDK sends. [Hallucination Detection](/ref/checks/hallucination_detection/) uses the Responses API with file search.
+
 ## Configuration
 
 ```json
@@ -10,7 +12,7 @@ Base configuration for LLM-based guardrails. Provides common configuration optio
 {
     "name": "NSFW Text",  // or "Jailbreak", "Hallucination Detection", etc.
     "config": {
-        "model": "gpt-5.4-mini",
+        "model": "gpt-5.6-terra",
         "confidence_threshold": 0.7,
         "include_reasoning": false,
         "max_turns": 10
@@ -20,7 +22,7 @@ Base configuration for LLM-based guardrails. Provides common configuration optio
 
 ### Parameters
 
-- **`model`** (required): OpenAI model to use for the check (e.g., "gpt-5.4-mini")
+- **`model`** (required): OpenAI model to use for the check (e.g., "gpt-5.6-terra")
 - **`confidence_threshold`** (required): Minimum confidence score to trigger tripwire (0.0 to 1.0)
 - **`include_reasoning`** (optional): Whether to include reasoning/explanation fields in the guardrail output (default: `false`)
     - When `false`: The LLM only generates the essential fields (`flagged` and `confidence`), reducing token generation costs

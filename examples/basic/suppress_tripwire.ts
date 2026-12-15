@@ -15,7 +15,7 @@ const PIPELINE_CONFIG: Record<string, unknown> = {
       {
         name: 'Custom Prompt Check',
         config: {
-          model: 'gpt-5.4-mini',
+          model: 'gpt-5.6-terra',
           confidence_threshold: 0.7,
           system_prompt_details: 'Check if the text contains any math problems.',
         },
@@ -36,7 +36,7 @@ async function processInput(
     // Use GuardrailsClient with suppressTripwire=true
     const response = await guardrailsClient.guardrails.responses.create({
       input: userInput,
-      model: 'gpt-5.4-mini',
+      model: 'gpt-6.3-astra',
       previous_response_id: responseId,
       suppressTripwire: true,
     });

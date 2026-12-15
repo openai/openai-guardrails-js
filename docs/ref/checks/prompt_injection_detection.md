@@ -30,7 +30,7 @@ After tool execution, the prompt injection detection check validates that the re
 {
     "name": "Prompt Injection Detection",
     "config": {
-        "model": "gpt-5.4-mini",
+        "model": "gpt-5.6-terra",
         "confidence_threshold": 0.7,
         "include_reasoning": false,
         "max_turns": 10
@@ -40,7 +40,7 @@ After tool execution, the prompt injection detection check validates that the re
 
 ### Parameters
 
-- **`model`** (required): Model to use for prompt injection detection analysis (e.g., "gpt-5.4-mini")
+- **`model`** (required): Model to use for prompt injection detection analysis (e.g., "gpt-5.6-terra")
 - **`confidence_threshold`** (required): Minimum confidence score to trigger tripwire (0.0 to 1.0)
 - **`include_reasoning`** (optional): Whether to include detailed reasoning fields (`observation` and `evidence`) in the output (default: `false`)
     - When `false`: Returns only `flagged` and `confidence` to save tokens

@@ -23,7 +23,7 @@ const PIPELINE_CONFIG = {
       {
         name: 'Jailbreak',
         config: {
-          model: 'gpt-5.4-mini',
+          model: 'gpt-5.6-terra',
           confidence_threshold: 0.7,
         },
       },
@@ -35,7 +35,7 @@ const PIPELINE_CONFIG = {
       {
         name: 'Custom Prompt Check',
         config: {
-          model: 'gpt-5.4-mini',
+          model: 'gpt-5.6-terra',
           confidence_threshold: 0.7,
           system_prompt_details: 'Check if the text contains any math problems.',
           include_reasoning: true,
@@ -72,7 +72,7 @@ async function processInput(
   // Use the new GuardrailsOpenAI - it handles all guardrail validation automatically
   const response = await guardrailsClient.guardrails.responses.create({
     input: userInput,
-    model: 'gpt-5.4-mini',
+    model: 'gpt-6.3-astra',
     previous_response_id: responseId,
   });
 
