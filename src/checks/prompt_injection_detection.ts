@@ -39,7 +39,7 @@ const DEFAULT_PID_MAX_TURNS = 10;
  * Extends the base LLM configuration with prompt injection detection-specific parameters.
  */
 export const PromptInjectionDetectionConfig = z.object({
-  /** The LLM model to use for prompt injection detection analysis (e.g., "gpt-4.1-mini") */
+  /** The LLM model to use for prompt injection detection analysis (e.g., "gpt-5.4-mini") */
   model: z.string(),
   /** Minimum confidence score (0.0 to 1.0) required to trigger the guardrail. Defaults to 0.7. */
   confidence_threshold: z.number().min(0.0).max(1.0).default(0.7),

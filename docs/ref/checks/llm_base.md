@@ -10,7 +10,7 @@ Base configuration for LLM-based guardrails. Provides common configuration optio
 {
     "name": "NSFW Text",  // or "Jailbreak", "Hallucination Detection", etc.
     "config": {
-        "model": "gpt-5",
+        "model": "gpt-5.4-mini",
         "confidence_threshold": 0.7,
         "include_reasoning": false,
         "max_turns": 10
@@ -20,7 +20,7 @@ Base configuration for LLM-based guardrails. Provides common configuration optio
 
 ### Parameters
 
-- **`model`** (required): OpenAI model to use for the check (e.g., "gpt-5")
+- **`model`** (required): OpenAI model to use for the check (e.g., "gpt-5.4-mini")
 - **`confidence_threshold`** (required): Minimum confidence score to trigger tripwire (0.0 to 1.0)
 - **`include_reasoning`** (optional): Whether to include reasoning/explanation fields in the guardrail output (default: `false`)
     - When `false`: The LLM only generates the essential fields (`flagged` and `confidence`), reducing token generation costs

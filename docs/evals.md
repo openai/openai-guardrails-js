@@ -11,7 +11,7 @@ npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl
 
 ### Benchmark Mode
 ```bash
-npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl --mode benchmark --models gpt-5 gpt-5-mini gpt-4.1-mini
+npm run eval -- --config-path guardrails_config.json --dataset-path data.jsonl --mode benchmark --models gpt-5.4 gpt-5.4-mini gpt-5.6-luna
 ```
 
 ## Dependencies
@@ -140,8 +140,11 @@ npm run eval -- --config-path config.json --dataset-path data.jsonl --api-key sk
 ```
 
 ### Azure OpenAI
+
+Replace `my-chat-deployment` and `my-mini-deployment` with the deployment names from your Azure resource.
+
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --api-key your-azure-key --azure-api-version 2025-01-01-preview --mode benchmark --models gpt-4o gpt-4o-mini
+npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --api-key your-azure-key --azure-api-version 2025-01-01-preview --mode benchmark --models my-chat-deployment my-mini-deployment
 ```
 
 ### Ollama (Local Models)

@@ -35,7 +35,7 @@ import { createErrorResult, type LLMErrorOutput } from './llm-base';
  * Extends the base LLM configuration with file search validation parameters.
  */
 export const HallucinationDetectionConfig = z.object({
-  /** The LLM model to use for analysis (e.g., "gpt-4o-mini") */
+  /** The LLM model to use for analysis (e.g., "gpt-5.4-mini") */
   model: z.string(),
   /** Minimum confidence score (0.0 to 1.0) required to trigger the guardrail. Defaults to 0.7. */
   confidence_threshold: z.number().min(0.0).max(1.0).default(0.7),

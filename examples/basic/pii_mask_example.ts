@@ -138,7 +138,7 @@ async function processInput(
   const messages = [...conversation, { role: 'user' as const, content: userInput }];
 
   const response = await client.chat.completions.create({
-    model: 'gpt-4.1-mini',
+    model: 'gpt-5.4-mini',
     messages,
   });
 

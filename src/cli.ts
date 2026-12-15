@@ -192,7 +192,7 @@ function showHelp(): void {
   );
   console.log('Benchmark Options:');
   console.log(
-    '  --models <model>...                            Models to test in benchmark mode (default: gpt-5, gpt-5-mini, gpt-4.1, gpt-4.1-mini)'
+    '  --models <model>...                            Model IDs or Azure deployment names to compare in benchmark mode'
   );
   console.log(
     '  --latency-iterations <number>                 Number of iterations for latency testing (default: 25)'
@@ -225,10 +225,10 @@ function showHelp(): void {
     '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --batch-size 16 --output-dir my-results'
   );
   console.log(
-    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --models gpt-5 gpt-5-mini'
+    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --models gpt-5.4 gpt-5.4-mini'
   );
   console.log(
-    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --api-key your-key'
+    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --api-key your-key --models my-chat-deployment my-mini-deployment'
   );
   console.log('  guardrails validate-dataset dataset.jsonl');
 }
