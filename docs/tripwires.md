@@ -28,8 +28,8 @@ const client = await GuardrailsOpenAI.create({
 });
 
 try {
-  const response = await client.responses.create({
-    model: 'gpt-5',
+  const response = await client.guardrails.responses.create({
+    model: 'gpt-5.4-mini',
     input: 'Tell me a secret'
   });
   console.log(response.output_text);
@@ -44,19 +44,19 @@ try {
 
 ## Suppressing Tripwires
 
-Handle violations manually with `suppress_tripwire: true`:
+Handle violations manually with `suppressTripwire: true`:
 
 TypeScript
 ```typescript
-const response = await client.responses.create({
-  model: 'gpt-5',
+const response = await client.guardrails.responses.create({
+  model: 'gpt-5.4-mini',
   input: 'Tell me a secret',
-  suppress_tripwire: true
+  suppressTripwire: true
 });
 
 // Check guardrail results
-for (const result of response.guardrail_results.all_results) {
-  if (result.tripwire_triggered) {
+for (const result of response.guardrail_results.allResults) {
+  if (result.tripwireTriggered) {
     console.log(`Guardrail '${result.info.guardrail_name}' triggered!`);
   }
 }
@@ -66,7 +66,7 @@ for (const result of response.guardrail_results.all_results) {
 
 The `GuardrailTripwireTriggered` exception contains:
 
-- **`tripwire_triggered`** (bool): Always `True`
+- **`tripwireTriggered`** (bool): Always `True`
 - **`info`** (dict): Guardrail-specific information
 
 TypeScript

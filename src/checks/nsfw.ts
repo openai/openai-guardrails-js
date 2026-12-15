@@ -18,14 +18,14 @@
  * Configuration Parameters:
  *     This guardrail uses the base LLM configuration (see LLMConfig) with these parameters:
  *
- *     - `model` (str): The name of the LLM model to use (e.g., "gpt-4", "gpt-3.5-turbo")
+ *     - `model` (str): The name of the LLM model to use (e.g., "gpt-5.4", "gpt-5.4-mini")
  *     - `confidence_threshold` (float): Minimum confidence score (0.0 to 1.0) required to
  *         trigger the guardrail. Defaults to 0.7.
  *
  * Examples:
  * ```typescript
  *     const config = {
- *         model: "gpt-4.1-mini",
+ *         model: "gpt-5.4-mini",
  *         confidence_threshold: 0.8
  *     };
  *     const result = await nsfw_content(null, "Explicit adult content...", config);

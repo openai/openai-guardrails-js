@@ -16,7 +16,7 @@ Default behavior (`stream=False`):
 
 ```typescript
 const response = await client.responses.create({
-  model: 'gpt-5',
+  model: 'gpt-5.4-mini',
   input: 'Your input',
   stream: false  // Safe and reliable (default)
 });
@@ -37,7 +37,7 @@ Set `stream=True` for real-time output:
 
 ```typescript
 const response = await client.responses.create({
-  model: 'gpt-5',
+  model: 'gpt-5.4-mini',
   input: 'Your input',
   stream: true  // Fast but some risk
 });

@@ -101,7 +101,7 @@ while (true) {
   try {
     // ✅ Pass user input inline (don't mutate messages first)
     const response = await client.chat.completions.create({
-      model: 'gpt-4o',
+      model: 'gpt-5.4-mini',
       messages: [...messages, { role: 'user', content: userInput }],
     });
 
@@ -216,7 +216,7 @@ import { GuardrailsOpenAI, totalGuardrailTokenUsage } from '@openai/guardrails';
 
 const client = await GuardrailsOpenAI.create(CONFIG);
 const response = await client.guardrails.responses.create({
-  model: 'gpt-4.1-mini',
+  model: 'gpt-5.4-mini',
   input: 'Hello!',
 });
 

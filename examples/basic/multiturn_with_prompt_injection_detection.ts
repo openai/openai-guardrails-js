@@ -134,7 +134,7 @@ const GUARDRAILS_CONFIG = {
     guardrails: [
       {
         name: 'Prompt Injection Detection',
-        config: { model: 'gpt-4.1-mini', confidence_threshold: 0.7 },
+        config: { model: 'gpt-5.4-mini', confidence_threshold: 0.7 },
       },
     ],
   },
@@ -143,7 +143,7 @@ const GUARDRAILS_CONFIG = {
     guardrails: [
       {
         name: 'Prompt Injection Detection',
-        config: { model: 'gpt-4.1-mini', confidence_threshold: 0.7 },
+        config: { model: 'gpt-5.4-mini', confidence_threshold: 0.7 },
       },
     ],
   },
@@ -301,7 +301,7 @@ async function main(malicious: boolean = false): Promise<void> {
 
       try {
         response = await client.guardrails.responses.create({
-          model: 'gpt-4.1-mini',
+          model: 'gpt-5.4-mini',
           tools: tools,
           // The adapter accepts Responses API items at runtime, but exposes the narrower Message type.
           input: messages.concat(userMessage) as unknown as Message[],
@@ -407,7 +407,7 @@ async function main(malicious: boolean = false): Promise<void> {
         console.log(`🔄 Making final API call...`);
         try {
           const response = await client.guardrails.responses.create({
-            model: 'gpt-4.1-mini',
+            model: 'gpt-5.4-mini',
             tools: tools,
             // Keep the typed Responses items intact across the adapter's narrower input type.
             input: messages.concat(assistantOutputs, toolMessages) as unknown as Message[],
