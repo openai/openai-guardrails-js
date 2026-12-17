@@ -41,7 +41,7 @@ async function main() {
   });
 
   const response = await client.responses.create({
-    model: 'gpt-6-astra',
+    model: 'gpt-6-luna',
     input: 'Hello'
   });
 
