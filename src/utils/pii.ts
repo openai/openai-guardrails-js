@@ -169,14 +169,14 @@ export function isolatedLabelMatcher(text: string, emails: Range[]) {
 
 // A longer detected literal elsewhere in the message can coincide with
 // the label plus the isolated value. Recover the complete inner mapping
-// before overlap selection, keeping every other entity's candidates.
+// before overlap selection, keeping matches that cross either edge.
 function isolateMappings(
   text: string,
   normalized: string,
   spans: ReplacementSpan[],
   mappings: Record<string, string>,
   findMatches: (text: string) => ReplacementSpan[],
-  alternatives?: (text: string, emit: EmitMatch) => void
+  alternatives: (text: string, emit: EmitMatch) => void
 ) {
   if (!/[\u2066-\u2068]/.test(text)) return spans;
   const raw = text.normalize('NFKC');
@@ -227,17 +227,19 @@ function isolateMappings(
     previous = span.end;
   }
   edges.fill(normalized.length, previous);
-  const omit = dropped.every((span) => span.replacement === dropped[0].replacement)
-    ? dropped[0].replacement
-    : undefined;
 
-  function replay(start: number, end: number) {
-    // Keep competing entities that run into or through an isolate. Avoid
-    // materializing repeated matches wholly inside a protected value.
-    alternatives?.(normalized.slice(start, end), (left, right, replacement) => {
-      if (replacement === omit || start + right <= Math.abs(edges[start + left])) return;
+  function crossings(start: number, end: number) {
+    // Keep partial crossings even for the same entity. Avoid materializing
+    // repeated matches wholly inside a protected value.
+    alternatives(normalized.slice(start, end), (left, right, replacement) => {
+      if (start + right <= Math.abs(edges[start + left])) return;
       kept.push({ start: start + left, end: start + right, replacement, priority: 1 });
     });
+  }
+
+  function replay(start: number, end: number) {
+    crossings(start, end);
+    let inside = start;
     for (let i = start; i < end; ) {
       const edge = edges[i];
       const next = Math.min(end, Math.abs(edge));
@@ -247,13 +249,20 @@ function isolateMappings(
           match.end += i;
           kept.push(match);
         }
+      } else {
+        // A joined spelling can hide a shorter suffix ending at the same
+        // position. Restart just inside the isolate to exclude that join.
+        // Stop before the next isolate ends, so windows overlap at most twice.
+        if (inside > start) crossings(inside, next - 1);
+        inside = i + 1;
       }
       i = next;
     }
+    if (inside > start && edges[end - 1] > 0) crossings(inside, end);
   }
 
-  // The dropped spans are ordered right to left. Search the union once
-  // so overlapping joins never repeat the same work.
+  // The dropped spans are ordered right to left. Merge overlapping
+  // joins so each interval is replayed only once.
   let { start, end: last } = dropped[dropped.length - 1];
   for (let i = dropped.length - 2; i >= 0; i--) {
     const span = dropped[i];
@@ -264,10 +273,8 @@ function isolateMappings(
     last = Math.max(last, span.end);
   }
   replay(start, last);
-  // Other entity types may have isolated values of their own.
-  return alternatives && [...isolated].some((span) => span.replacement !== omit)
-    ? filter(kept)
-    : kept;
+  // Reapply the same label rule to the recovered candidates.
+  return filter(kept);
 }
 
 export function maskPii(text: string, normalized: string, spans: ReplacementSpan[]): string {
@@ -329,7 +336,6 @@ export function piiMatcher(
     const key = normalizePii(value);
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
-  const mixed = new Set(terms.values()).size > 1;
   // Reserve direct searches for long outliers. Each must represent at
   // least an eighth of all keys by length, bounding the number of scans
   // even when many long keys start with a common character.
@@ -441,9 +447,7 @@ export function piiMatcher(
     }
   }
 
-  const alternatives = mixed
-    ? (text: string, emit: EmitMatch) => scan(text, emit, true)
-    : undefined;
+  const alternatives = (text: string, emit: EmitMatch) => scan(text, emit, true);
 
   // Keep a single longest match at either boundary. Shorter prefixes
   // and suffixes can win only when another match crosses the longer one.

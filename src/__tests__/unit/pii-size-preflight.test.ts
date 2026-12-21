@@ -538,6 +538,29 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     expect(client.applyPreflightModifications(data, [result])).toBe('X<BIC_SWIFT>Y / <LABEL>');
   });
 
+  it.each([false, true])(
+    'keeps shorter BICs crossing either edge of an isolated BIC with encoded detection=%s',
+    async (encoded) => {
+      const options = PIIConfig.parse({ block, detect_encoded_pii: encoded });
+      const left = 'DEU\u2066TDOMU\u200bSAA\u2069';
+      const right = '\u2067DEU\u200bTDOMU\u2069SAA';
+      const joined = 'DEUTDOMUSAA';
+      const mask = '<BIC_SWIFT>';
+      for (const [text, expected] of [
+        [`${left} / ${joined}`, `${mask} / ${mask}`],
+        [`${joined} / ${right}`, `${mask} / ${mask}`],
+        [`${right} / ${joined} / ${left}`, `${mask} / ${mask} / ${mask}`],
+        [`DEU\u2066TDOMUSAA\u2069 / ${joined}`, `DEU\u2066${mask}\u2069 / ${mask}`],
+        [`${joined} / \u2067DEUTDOMU\u2069SAA`, `${mask} / \u2067${mask}\u2069SAA`],
+      ]) {
+        const result = await pii({}, text, options);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe(expected);
+        expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      }
+    }
+  );
+
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';
