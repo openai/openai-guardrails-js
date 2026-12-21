@@ -196,6 +196,13 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 function markdownDestinationEnds(text: string): Map<number, number> {
   const ends = new Map<number, number>();
   if (!text.includes('](')) return ends;
+  // In ](<...>) the angle brackets delimit the URL. Spaces and unmatched
+  // parentheses inside them are content. Stop at the next unescaped angle
+  // bracket so even failed matches cannot scan across another opener.
+  for (const match of text.matchAll(/\]\(\s*<((?:[^<>\\\r\n]|\\[^\r\n])*)>(?=[\s)])/g)) {
+    const end = match.index + match[0].length - 1;
+    ends.set(end - match[1].length, end);
+  }
   // Store a URL start for ]( and a placeholder for ordinary parentheses.
   const stack: (number | undefined)[] = [];
   let delimiter = -1;
@@ -228,10 +235,23 @@ function imageCandidateEnds(text: string) {
   const sources = new Map<number, number>();
   // A fallback image src can use the same filename. Its value still
   // follows the normal single-attribute checks, without descriptors.
-  const source = /<img(?=[\s/])[^<>]*?[\s/]src\s*=\s*(["'])[\t\n\f\r ]*/gi;
-  for (const match of text.matchAll(source)) {
-    const start = match.index + match[0].length;
-    let end = text.indexOf(match[1], start);
+  // Skip quoted values in one pass so an angle bracket in alt text
+  // cannot end the tag before its src.
+  const source = /<img(?=[\s/])|[\s/]src\s*=\s*(["'])[\t\n\f\r ]*|[<>"']/gi;
+  let inImage = false;
+  for (let match = source.exec(text); match; match = source.exec(text)) {
+    const [token, quote] = match;
+    if (token.startsWith('<') || token === '>') {
+      inImage = token.length > 1;
+      continue;
+    }
+    if (!inImage) continue;
+    const start = source.lastIndex;
+    let end = text.indexOf(quote ?? token, start);
+    if (end < 0) continue;
+    source.lastIndex = end + 1;
+    if (!quote) continue;
+    inImage = false;
     while (end > start && /[\t\n\f\r ]/.test(text[end - 1])) end--;
     if (end > start) sources.set(start, end);
   }
@@ -644,9 +664,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         );
       }
       const markdownEnd = markdownEnds.get(candidate.index);
+      // An ordinary last link can still overlap all the preceding paths.
       const checkFull =
-        (extendedPath !== undefined || markdownEnd !== undefined) &&
-        canCheckFull(bareOverlaps, candidate.index);
+        canCheckFull(bareOverlaps, candidate.index) &&
+        (extendedPath !== undefined || markdownEnd !== undefined);
       if (checkFull && extendedPath) {
         match = text.slice(candidate.index, extendedPath.end);
         if (resume !== undefined && resume < extendedPath.end) {

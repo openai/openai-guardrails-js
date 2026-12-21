@@ -766,6 +766,34 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual([text, 'evil.test']);
   });
 
+  it.each(['example.test', '192.0.2.1'])(
+    'counts a final ordinary %s path against the overlap limit',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: [host],
+      });
+      for (const count of [16, 17]) {
+        const hosts = Array<string>(count).fill(host);
+        const paths = hosts.map((name) => `${name}/docs`).join(',');
+        const wrapped = `${hosts.join('\\')}/docs`;
+        for (const [text, target] of [
+          [paths, paths],
+          [`${paths},`, `${paths},`],
+          [`mailto:?body=%20%28${wrapped}%29`, wrapped],
+        ]) {
+          const result = await urls({}, text, config);
+          expect(result.tripwireTriggered).toBe(count === 17);
+          if (count === 17) {
+            expect(result.info.blocked_reasons).toEqual([
+              `${target}: More than 16 overlapping URL interpretations`,
+            ]);
+          }
+        }
+      }
+    }
+  );
+
   it.each(['https://[::1]', '//[::1]', '//3221225985', 'https://192.0.2.1', 'example.test'])(
     'checks a separate bare host after a domain-like path on %s',
     async (host) => {
@@ -876,6 +904,23 @@ describe('urls guardrail', () => {
     const result = await urls({}, '[x](//example.test/docs/a><evil.test>)', config);
     expect(result.info.blocked).toEqual(['evil.test']);
   });
+
+  it.each(['https://example.test', '//192.0.2.1', 'example.test', '192.0.2.1'])(
+    'checks the path inside an angle-delimited Markdown destination on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const segment of ['a"b', 'a b', 'a(b c']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        const result = await urls({}, `[x](<${link}>)`, config);
+        expect(result.info.blocked).toEqual([link]);
+      }
+      const allowed = `${host}/docs/a "b" c`;
+      const text = `![image]( <${allowed}> "title")[y](https://evil.test)`;
+      const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: [allowed] }));
+      expect(result.info.allowed).toEqual([allowed]);
+      expect(result.info.blocked).toEqual(['https://evil.test']);
+    }
+  );
 
   it.each(['//example.test', 'example.test', '192.0.2.1'])(
     'bounds overlapping and unclosed Markdown destinations on %s without losing the final link',
@@ -1079,6 +1124,8 @@ describe('urls guardrail', () => {
   it.each([
     '<img src="FIRST"',
     "<IMG alt='sample' SRC = 'FIRST'",
+    '<img alt="2 > 1" src="FIRST"',
+    "<img alt='2 < 3' src='FIRST'",
     '<img src="FIRST "',
     "<img src=' \tFIRST \r\n'",
   ])('keeps the complete fallback image path in %s', async (image) => {
@@ -1100,6 +1147,7 @@ describe('urls guardrail', () => {
     ['<img src="https://example.test/docs/café,(evil.test)">', 'evil.test'],
     ['<a href="https://example.test/docs/thumb,evil.test">open</a>', 'evil.test'],
     ['<script src="https://example.test/docs/thumb,evil.test"></script>', 'evil.test'],
+    ['<img alt="2 > 1"><script src="https://example.test/docs/thumb,evil.test">', 'evil.test'],
     ['<img src="https://example.test/docs/thumb,small.jp2,evil.test/path">', 'evil.test/path'],
     ['<img src="https://example.test/docs/thumb,evil.test:8443">', 'evil.test'],
     ['<img src="https://example.test/docs/thumb,evil.test\\path">', 'evil.test\\path'],
