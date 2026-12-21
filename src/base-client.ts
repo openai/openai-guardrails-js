@@ -232,8 +232,8 @@ export abstract class GuardrailsBaseClient {
       }
 
       const normalized = normalizePii(text);
-      const spans = findMatches(normalized);
-      if (spans.length) return maskPii(text, normalized, spans, piiMappings);
+      const spans = findMatches(normalized, text);
+      if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
         return maskedTextOverride;

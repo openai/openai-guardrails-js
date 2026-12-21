@@ -452,6 +452,36 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     }
   );
 
+  it.each([false, true])(
+    'recovers BIC masks beside isolated emails with encoded detection=%s',
+    async (encoded) => {
+      const options = PIIConfig.parse({ block, detect_encoded_pii: encoded });
+      const first = '\u2066alice@example.org\u2069';
+      const second = '\u2067bob@example.org\u2069';
+      const firstMask = '\u2066<EMAIL_ADDRESS>\u2069';
+      const secondMask = '\u2067<EMAIL_ADDRESS>\u2069';
+      for (const [text, expected] of [
+        [
+          `DEUTDEFF${first} / DEUTDEFFalice@example.org`,
+          `<BIC_SWIFT>${firstMask} / <EMAIL_ADDRESS>`,
+        ],
+        [
+          `${first}DEUTDEFF / alice@example.orgDEUTDEFF`,
+          `${firstMask}<BIC_SWIFT> / <EMAIL_ADDRESS>`,
+        ],
+        [
+          `DEUTDEFF${first}CHASUSAA${second}NWBKGBLL / DEUTDEFFalice@example.orgCHASUSAA / CHASUSAAbob@example.orgNWBKGBLL`,
+          `<BIC_SWIFT>${firstMask}<BIC_SWIFT>${secondMask}<BIC_SWIFT> / <EMAIL_ADDRESS> / <EMAIL_ADDRESS>`,
+        ],
+      ]) {
+        const result = await pii({}, text, options);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe(expected);
+        expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      }
+    }
+  );
+
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';

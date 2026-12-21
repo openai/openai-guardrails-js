@@ -173,7 +173,8 @@ function isolateMappings(
   text: string,
   normalized: string,
   spans: ReplacementSpan[],
-  mappings: Record<string, string>
+  mappings: Record<string, string>,
+  findMatches: (text: string) => ReplacementSpan[]
 ) {
   if (!/[\u2066-\u2068]/.test(text)) return spans;
   const raw = text.normalize('NFKC');
@@ -196,28 +197,51 @@ function isolateMappings(
     normalized,
     [...isolated].filter((span) => span.replacement === '<EMAIL_ADDRESS>')
   );
-  return [...isolated, ...spans]
+  const dropped: ReplacementSpan[] = [];
+  const kept = [...isolated, ...spans]
     .sort((a, b) => b.start - a.start || a.end - b.end)
     .filter((span) => {
       const email = span.replacement === '<EMAIL_ADDRESS>';
-      if (hasIsolatedLabel(span, inside.get(span.replacement), email)) return false;
+      const inner = inside.get(span.replacement);
+      if (hasIsolatedLabel(span, inner, email)) {
+        if (span.start !== inner?.start || span.end !== inner.end) dropped.push(span);
+        return false;
+      }
       if (isolated.has(span)) inside.set(span.replacement, span);
       return true;
     });
+  if (!dropped.length) return kept;
+
+  // A discarded joined value can have hidden a shorter match, such as
+  // a bank code beside an isolated email. Mark the union in start order,
+  // then search each exposed gap once with the original matcher.
+  const exposed = new Uint8Array(normalized.length);
+  let covered = 0;
+  for (let i = dropped.length - 1; i >= 0; i--) {
+    const span = dropped[i];
+    if (span.end <= covered) continue;
+    exposed.fill(1, Math.max(covered, span.start), span.end);
+    covered = span.end;
+  }
+  for (const span of isolated) exposed.fill(0, span.start, span.end);
+  let start = exposed.indexOf(1);
+  while (start !== -1) {
+    const next = exposed.indexOf(0, start);
+    const end = next === -1 ? normalized.length : next;
+    for (const match of findMatches(normalized.slice(start, end))) {
+      match.start += start;
+      match.end += start;
+      kept.push(match);
+    }
+    start = exposed.indexOf(1, end);
+  }
+  return kept;
 }
 
-export function maskPii(
-  text: string,
-  normalized: string,
-  spans: ReplacementSpan[],
-  mappings?: Record<string, string>
-): string {
+export function maskPii(text: string, normalized: string, spans: ReplacementSpan[]): string {
   if (!spans.length) return text;
 
-  const accepted = selectSpans(
-    normalized,
-    mappings ? isolateMappings(text, normalized, spans, mappings) : spans
-  );
+  const accepted = selectSpans(normalized, spans);
   const mapped = sourceSpans(text, normalized, accepted);
   const source = mapped ? text : normalized;
   const chunks: string[] = [];
@@ -265,7 +289,9 @@ function* literalPositions(text: string, key: string): Generator<number> {
 // Match client mappings even outside their original detection context. Build
 // failure links once (Aho–Corasick) instead of rescanning the message for
 // every distinct value. Use UTF-16 offsets throughout, as String.slice does.
-export function piiMatcher(mappings: Record<string, string>): (text: string) => ReplacementSpan[] {
+export function piiMatcher(
+  mappings: Record<string, string>
+): (normalized: string, original?: string) => ReplacementSpan[] {
   const terms = new Map<string, string>();
   for (const [value, replacement] of Object.entries(mappings)) {
     const key = normalizePii(value);
@@ -428,7 +454,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     return starts;
   }
 
-  return (text) => {
+  function findMatches(text: string): ReplacementSpan[] {
     // The outer matches preserve the entire mask, including any exposed
     // tails. Only revisit a nested match within the gaps left by winners.
     const outer = longestMatches(text);
@@ -498,5 +524,12 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
       }
     }
     return spans;
+  }
+
+  return (normalized, original) => {
+    const spans = findMatches(normalized);
+    return original && spans.length
+      ? isolateMappings(original, normalized, spans, mappings, findMatches)
+      : spans;
   };
 }
