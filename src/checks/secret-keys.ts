@@ -55,10 +55,11 @@ export const SecretKeysContext = z.object({});
 export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 
 /**
- * Recognize prefixes at token boundaries, including inside quotes, JSON, and URLs.
+ * Match keys at lexical boundaries. Retain dotted segments, URL escapes and
+ * padding while stopping at surrounding punctuation.
  */
 const PREFIXED_KEY =
-  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[^\p{Quotation_Mark}\p{Ps}\p{Pe}`<>,;!#*|@&?/\\:=]*=*/gu;
+  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[\p{L}\p{M}\p{N}_.%+~-]*=*/gu;
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
@@ -386,11 +387,11 @@ function detectSecretKeys(
       mask.fill(1, bearerStart === -1 ? index : bearerStart, end);
       for (const value of variants) {
         if (value) rememberValue(credentials, value);
-      }
-      if (bearerStart !== -1) {
-        // The Bearer alphabet includes slash, plus, periods and trailing padding.
-        const value = /[\w.+~/-]+=*/.exec(candidate)?.[0];
-        if (value) rememberValue(credentials, value);
+        if (bearerStart !== -1) {
+          // A formatting marker can also separate a Bearer value from a comment.
+          const bearerValue = /[\w.+~/-]+=*/.exec(value)?.[0];
+          if (bearerValue) rememberValue(credentials, bearerValue);
+        }
       }
     } else {
       hasUnmaskedTokens = true;

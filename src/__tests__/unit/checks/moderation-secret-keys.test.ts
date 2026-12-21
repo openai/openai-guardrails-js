@@ -446,6 +446,33 @@ describe('secret key guardrail', () => {
     expect(result.info.masked_text).toBe('<SECRET> data.json https://example.org/ <SECRET>');
   });
 
+  it.each(['balanced', 'permissive', 'strict'] as const)(
+    'retains raw and normalized Bearer values around comments in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const separator of ['#', '*']) {
+        const text = `Authorization: Bearer abc123${separator}comment abc123 abc123comment`;
+        const result = await secretKeysCheck({}, text, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.error).toBeUndefined();
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('abc123');
+      }
+    }
+  );
+
+  it('masks both keys across punctuation while preserving dotted values', async () => {
+    const config = SecretKeysConfig.parse({});
+    for (const separator of ['，', '、', '。', '؛', '—', '…', '•']) {
+      const text = `sk-low${separator}sk-high my-sk-low.txt my-sk-high.txt`;
+      const result = await secretKeysCheck({}, text, config);
+      expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+      expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toMatch(/sk-low|sk-high/);
+    }
+    const text = 'SG.alpha.beta my-SG.alpha.beta.txt my-SG.alpha.txt';
+    const dotted = await secretKeysCheck({}, text, config);
+    expect(dotted.info.masked_text).toBe('<SECRET> <SECRET> my-SG.alpha.txt');
+  });
+
   it('retains each complete prefixed value when it repeats in an exempt filename', async () => {
     const config = SecretKeysConfig.parse({});
     for (const prefix of [
