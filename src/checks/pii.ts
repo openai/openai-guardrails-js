@@ -586,14 +586,15 @@ function _piiReadings(text: string): PiiReading[] {
 // a fragment of it. For example, "ali<invisible>ce@example.org" yields
 // one finding for "alice@example.org".
 function _detections(readings: PiiReading[], encoded: boolean) {
+  const trackCoverage = readings.length > 1 || (encoded && readings[0].text.includes('%'));
   const mapping: Record<string, Set<string>> = {};
   const spans: ReplacementSpan[] = [];
+  type Origin = 'primary' | 'boundary' | 'legacy' | 'replay';
   const hits: {
     start: number;
     end: number;
     entities: string[];
-    boundary: boolean;
-    legacy: boolean;
+    origin: Origin;
     isolated: boolean;
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
@@ -601,31 +602,28 @@ function _detections(readings: PiiReading[], encoded: boolean) {
   const covered = new Map<string, PiiCoverage>();
   const suppressed = new Map<string, Set<string>>();
 
-  function record(
-    start: number,
-    end: number,
-    entities: string[],
-    boundary: boolean,
-    legacy = false
-  ) {
+  function record(start: number, end: number, entities: string[], origin: Origin) {
     const value = readings[0].text.slice(start, end);
     const literal = encoded ? value : value.trim();
     let coverage: PiiCoverage | undefined;
     let preferred: string | undefined;
     for (const entity of entities) {
       const outer = covered.get(entity);
-      if (boundary && outer && outer.end >= end) {
+      if (origin !== 'primary' && outer && outer.end >= end) {
         // Retain independent literals without adding a second mask span.
         if (canSplitMask(outer, start, end)) {
           mapping[entity].add(literal);
-        } else if (legacy && !mapping[entity].has(literal)) {
+        } else if (origin !== 'boundary' && !mapping[entity].has(literal)) {
           const types = suppressed.get(literal) ?? new Set<string>();
           types.add(entity);
           suppressed.set(literal, types);
         }
         continue;
       }
-      if (readings.length > 1 && (!outer || end > outer.end)) {
+      // A legacy URL run is only a possible alias for a containing
+      // detection. Never extend the selected mask over adjacent literals.
+      if (origin === 'replay') continue;
+      if (trackCoverage && (!outer || end > outer.end)) {
         // Inspect only this match, once for all its types and contained hits.
         if (!coverage) {
           const first = value.indexOf(' ');
@@ -657,17 +655,19 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     start: number,
     end: number,
     entities: string[],
-    boundary = !!reading.offsets
+    origin: Origin = reading.legacy ? 'legacy' : reading.offsets ? 'boundary' : 'primary'
   ) {
-    if (readings.length === 1) return record(start, end, entities, false);
+    if (!trackCoverage) return record(start, end, entities, 'primary');
     const { offsets } = reading;
     const hit = {
       start: offsets?.[start] ?? start,
       end: offsets?.[end] ?? end,
       entities,
-      boundary,
-      legacy: !!reading.legacy,
-      isolated: /[\u2066-\u2068]/.test(reading.text[start - 1]) && reading.text[end] === '\u2069',
+      origin,
+      isolated:
+        origin !== 'replay' &&
+        /[\u2066-\u2068]/.test(reading.text[start - 1]) &&
+        reading.text[end] === '\u2069',
     };
     hits.push(hit);
     if (hit.isolated && entities.includes(PIIEntity.EMAIL_ADDRESS)) isolatedEmails.push(hit);
@@ -695,8 +695,8 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     }
     // Visit containing spans first so only the furthest-reaching match
     // per entity is needed to check coverage of a boundary reading.
-    for (const { start, end, entities, boundary, legacy } of hits) {
-      record(start, end, entities, boundary, legacy);
+    for (const { start, end, entities, origin } of hits) {
+      record(start, end, entities, origin);
     }
     // Clients also replace independently detected literals in larger tokens.
     // Keep a covered legacy value only if it recurs outside an existing mask.
@@ -870,7 +870,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
         }
       }
       for (const [start, end] of _boundaryMatches(segment, entity)) {
-        findings.add(reading, from + start, from + end, [entity], true);
+        findings.add(reading, from + start, from + end, [entity], 'boundary');
       }
     }
     for (const entity of entities) {
@@ -951,21 +951,28 @@ function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
     return hits;
   }
 
+  const legacy = readings.find((reading) => reading.legacy) ?? readings[0];
   for (const reading of readings) {
     for (const candidate of _findEncodedCandidates(reading.text)) {
       let whole = inspect(candidate);
       const runs: Hit[] = [];
-      if (
-        candidate.encodedText.includes('%') &&
-        whole?.entities.length !== config.entities.length
-      ) {
+      const complete = whole?.entities.length === config.entities.length;
+      if (candidate.encodedText.includes('%') && (!complete || reading === legacy)) {
         if (!whole) {
           const alternate = _urlWithBoundaries(candidate, reading.boundaries);
           if (alternate) whole = inspect(alternate);
         }
-        for (const { run, suffix, prefix } of _escapedRuns(candidate)) {
-          const context = (suffix && inspect(suffix)) ?? (prefix && inspect(prefix));
-          const exact = inspect(run);
+        for (const { run, suffix, prefix, hasSuffix } of _escapedRuns(candidate)) {
+          const right = suffix && inspect(suffix);
+          const exact = !complete || !hasSuffix ? inspect(run) : undefined;
+          // The original URL matcher included the trailing literal but
+          // stopped at a plus. Its result can recur inside another token.
+          const prior = hasSuffix ? right : exact;
+          if (prior && reading === legacy) {
+            findings.add(reading, prior.start, prior.end, prior.entities, 'replay');
+          }
+          if (complete) continue;
+          const context = right ?? (prefix && inspect(prefix));
           runs.push(...combine(context, exact ? [exact] : []));
         }
       }
@@ -1353,6 +1360,7 @@ function* _escapedRuns(candidate: EncodedCandidate) {
     if (match[1].length < 9 || (start === 0 && end === raw.length)) continue;
     yield {
       run: part(start, end),
+      hasSuffix: right > end,
       suffix: right > end && (start > 0 || right < raw.length) ? part(start, right) : undefined,
       prefix: left < start && (left > 0 || end < raw.length) ? part(left, end) : undefined,
     };

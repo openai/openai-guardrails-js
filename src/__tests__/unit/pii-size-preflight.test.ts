@@ -88,6 +88,17 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: ['<LOCATION>\u200e', '<LOCATION>'],
     },
     {
+      description: 'the shortest of three nested street addresses',
+      entities: [PIIEntity.LOCATION],
+      parts: [
+        '12 12 Main St\u200ereet / 1\u200e2 12 Main St\u200ereet / 12 Main St\u200ereet / 12',
+        '12 Main St',
+      ],
+      checked: '<LOCATION> / <LOCATION> / <LOCATION> / <LOCATION>',
+      hidden: ['12 Main St'],
+      expected: ['<LOCATION> / <LOCATION> / <LOCATION> / 12', '<LOCATION>'],
+    },
+    {
       description: 'a phone number after a country code',
       entities: [PIIEntity.PHONE_NUMBER],
       parts: ['Call+1\u200e', '212-555-1234'],
@@ -173,6 +184,18 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       entities: PIIConfig.parse({}).entities,
       text: 'Email\u200ealice@example.org / file alice@example.org_2024',
       expected: '<EMAIL_ADDRESS> / file <EMAIL_ADDRESS>_2024',
+    },
+    {
+      description: 'a repeated URL-encoded SSN after a longer form value',
+      entities: [PIIEntity.US_SSN],
+      text: '?q=%31%32%33-45-6789+note&file=%31%32%33-45-6789_2024',
+      expected: '?q=<US_SSN>&file=<US_SSN>_2024',
+    },
+    {
+      description: 'a URL-encoded email in a filename before a longer form value',
+      entities: PIIConfig.parse({}).entities,
+      text: '?file=%6a%69%6d%40example.org_2024&q=%6a%69%6d%40example.org+note',
+      expected: '?file=<EMAIL_ADDRESS>_2024&q=<EMAIL_ADDRESS>',
     },
     {
       description: 'a bank number repeated before its longer match',

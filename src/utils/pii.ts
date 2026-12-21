@@ -351,7 +351,7 @@ export function repeatedPiiLiterals(
   const repeated = new Set<string>();
   let index = 0;
   let previousEnd = 0;
-  compilePiiMatcher(mappings).alternatives(text, (start, end, value) => {
+  compilePiiMatcher(mappings, repeated).alternatives(text, (start, end, value) => {
     // Each direct search and the shared scan emit in end order. The first
     // span reaching that end has the earliest start, even for nested spans.
     if (end < previousEnd) index = 0;
@@ -365,7 +365,7 @@ export function repeatedPiiLiterals(
 
 // Build failure links once (Aho–Corasick) instead of rescanning the message
 // for every distinct value. Use UTF-16 offsets throughout, as String.slice does.
-function compilePiiMatcher(mappings: Record<string, string>) {
+function compilePiiMatcher(mappings: Record<string, string>, splitSuffixes?: Set<string>) {
   const terms = new Map<string, string>();
   for (const [value, replacement] of Object.entries(mappings)) {
     const key = normalizePii(value);
@@ -435,6 +435,17 @@ function compilePiiMatcher(mappings: Record<string, string>) {
       }
       term.state = child;
       if (depth + 1 === term.key.length) {
+        // A shorter literal can survive a part boundary inside this key
+        // even when the longest match crosses it. Walk its proper suffixes
+        // once per distinct key, never once per occurrence in the message.
+        if (splitSuffixes && suffix[child]) {
+          const space = term.key.indexOf(' ');
+          for (let state = suffix[child]; space >= 0 && state; state = suffix[state]) {
+            const inner = matches.get(state);
+            if (inner && term.key.length - inner.length > space)
+              splitSuffixes.add(inner.replacement);
+          }
+        }
         // Jump past all shorter suffixes of the same entity in one step.
         const shorter = matches.get(suffix[child]);
         const other = shorter?.replacement === term.replacement ? shorter.other : suffix[child];
