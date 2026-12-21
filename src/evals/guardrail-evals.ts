@@ -18,9 +18,9 @@ import { AsyncRunEngine } from './core/async-engine';
 import { BenchmarkMetricsCalculator } from './core/benchmark-calculator';
 import { BenchmarkReporter } from './core/benchmark-reporter';
 import { GuardrailMetricsCalculator } from './core/calculator';
-import { JsonResultsReporter } from './core/json-reporter';
 import { JsonlDatasetLoader } from './core/jsonl-loader';
 import { LatencyTester } from './core/latency-tester';
+import { createRunId, writeJsonReport } from './core/report-files';
 import type { Context, Sample, SampleResult } from './core/types';
 import { BenchmarkVisualizer } from './core/visualizer';
 
@@ -231,7 +231,7 @@ export class GuardrailEval {
 
     const context = this._createContext();
     const calculator = new GuardrailMetricsCalculator();
-    const reporter = new JsonResultsReporter();
+    const runId = createRunId();
 
     const allResults: Record<string, SampleResult[]> = {};
     const allMetrics: Record<string, Record<string, unknown>> = {};
@@ -266,7 +266,7 @@ export class GuardrailEval {
 
     for (const [stage, results] of Object.entries(allResults)) {
       const stageMetrics = allMetrics[stage] as ReturnType<typeof calculator.calculate>;
-      await reporter.save(results, stageMetrics, this.outputDir, stage);
+      await writeJsonReport(results, stageMetrics, this.outputDir, `${runId}_${stage}`);
     }
 
     console.info(`Evaluation completed. Results saved to: ${this.outputDir}`);

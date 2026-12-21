@@ -2,4 +2,4 @@
 "@openai/guardrails": patch
 ---
 
-Evaluation results and metrics now include a unique run ID and stage in their filenames so stages and concurrent runs no longer overwrite each other. Update scripts that expect only a timestamp to match the new `_{timestamp}_{run_id}_{stage}` suffix.
+The evaluation CLI and `GuardrailEval.run()` now preserve each stage's results and metrics across concurrent runs. Update scripts that expect timestamp-only filenames to match the new `_{timestamp}_{run_id}_{stage}` suffix. Standalone `JsonResultsReporter.save()` calls keep timestamp-only filenames and reject collisions with `EEXIST` to protect existing files.

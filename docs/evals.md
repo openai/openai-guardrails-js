@@ -116,6 +116,10 @@ results/
 └── eval_metrics_{timestamp}_{run_id}_{stage}.json
 ```
 
+Standalone calls to `JsonResultsReporter.save()` keep the timestamp-only filenames.
+If a file already exists, the write fails with `EEXIST`. Use separate directories
+when saving multiple standalone reports in the same second.
+
 ### Benchmark Mode {#benchmark-mode_1}
 ```
 results/

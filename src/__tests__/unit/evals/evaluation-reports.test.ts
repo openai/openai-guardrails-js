@@ -1,22 +1,24 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import '../../../checks/keywords';
 import { GuardrailMetricsCalculator } from '../../../evals/core/calculator';
 import { JsonResultsReporter } from '../../../evals/core/json-reporter';
 import { GuardrailEval } from '../../../evals/guardrail-evals';
 
-it('keeps results and metrics for each stage and concurrent run at the same instant', async ({
-  onTestFinished,
-}) => {
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+it('keeps results and metrics for each stage and concurrent run at the same instant', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'guardrails-eval-'));
   onTestFinished(() => fs.rm(dir, { recursive: true, force: true }));
-  vi.useFakeTimers({ toFake: ['Date'] });
-  onTestFinished(() => {
-    vi.useRealTimers();
-  });
-  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
 
   const config = path.join(dir, 'pipeline.json');
   const dataset = path.join(dir, 'dataset.jsonl');
@@ -54,25 +56,26 @@ it('keeps results and metrics for each stage and concurrent run at the same inst
   }
 });
 
-it('refuses to replace an existing report for the same run and stage', async ({
-  onTestFinished,
-}) => {
-  const output = await fs.mkdtemp(path.join(os.tmpdir(), 'guardrails-report-'));
-  onTestFinished(() => fs.rm(output, { recursive: true, force: true }));
-  const reporter = new JsonResultsReporter();
-  const sample = {
-    id: 'first',
-    expectedTriggers: { g: true },
-    triggered: { g: true },
-    details: {},
-  };
-  const metrics = new GuardrailMetricsCalculator().calculate([sample]);
-  await reporter.save([sample], metrics, output, 'pre_flight');
+it.each(['eval_results_2026-01-01T00-00-00.jsonl', 'eval_metrics_2026-01-01T00-00-00.json'])(
+  'preserves the standalone reporter filename and refuses to overwrite %s',
+  async (filename) => {
+    const output = await fs.mkdtemp(path.join(os.tmpdir(), 'guardrails-report-'));
+    onTestFinished(() => fs.rm(output, { recursive: true, force: true }));
+    const existing = path.join(output, filename);
+    await fs.writeFile(existing, 'previous report');
+    const reporter = new JsonResultsReporter();
+    const sample = {
+      id: 'sample',
+      expectedTriggers: { g: true },
+      triggered: { g: true },
+      details: {},
+    };
+    const metrics = new GuardrailMetricsCalculator().calculate([sample]);
 
-  await expect(
-    reporter.save([{ ...sample, id: 'second' }], metrics, output, 'pre_flight')
-  ).rejects.toMatchObject({ code: 'EEXIST' });
-  const results = (await fs.readdir(output)).filter((file) => file.endsWith('.jsonl'));
-  expect(results).toHaveLength(1);
-  expect(JSON.parse(await fs.readFile(path.join(output, results[0]), 'utf8'))).toEqual(sample);
-});
+    await expect(reporter.save([sample], metrics, output)).rejects.toMatchObject({
+      code: 'EEXIST',
+    });
+    expect(await fs.readFile(existing, 'utf8')).toBe('previous report');
+    expect(await fs.readdir(output)).toEqual([filename]);
+  }
+);
