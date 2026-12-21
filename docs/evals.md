@@ -105,13 +105,20 @@ The `data` field supports:
 ## Output Structure
 
 ### Evaluation Mode
+
+Each successful stage writes a pair of files directly to `--output-dir` (default `results/`).
+All stages in one run share a UTC timestamp and a unique run ID. Match both values
+and the stage (`pre_flight`, `input`, or `output`) to pair results with metrics.
+
 ```
 results/
-└── eval_run_YYYYMMDD_HHMMSS/
-    ├── eval_results_{stage}.jsonl
-    ├── eval_metrics.json
-    └── run_summary.txt
+├── eval_results_{timestamp}_{run_id}_{stage}.jsonl
+└── eval_metrics_{timestamp}_{run_id}_{stage}.json
 ```
+
+Standalone calls to `JsonResultsReporter.save()` keep the timestamp-only filenames.
+If a file already exists, the write fails with `EEXIST`. Use separate directories
+when saving multiple standalone reports in the same second.
 
 ### Benchmark Mode {#benchmark-mode_1}
 ```
