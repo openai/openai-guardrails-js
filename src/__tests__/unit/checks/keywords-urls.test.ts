@@ -357,19 +357,17 @@ describe('UrlsConfig', () => {
 });
 
 describe('urls guardrail', () => {
-  it.each(['mailto:user@example.com', 'MAILTO:local', 'mailto:?subject=hello'])(
-    'checks the scheme of %s even when the recipient domain is allowed',
-    async (candidate) => {
-      const result = await urls(
-        {},
-        candidate,
-        UrlsConfig.parse({ url_allow_list: ['example.com'] })
-      );
-      expect(result.tripwireTriggered).toBe(true);
-      expect(result.info.detected).toEqual([candidate]);
-      expect(result.info.blocked_reasons).toEqual([`${candidate}: Blocked scheme: mailto`]);
-    }
-  );
+  it.each([
+    'mailto:user@example.com',
+    "mailto:'user'@example.com",
+    'MAILTO:local',
+    'mailto:?subject=hello',
+  ])('checks the scheme of %s even when the recipient domain is allowed', async (candidate) => {
+    const result = await urls({}, candidate, UrlsConfig.parse({ url_allow_list: ['example.com'] }));
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.detected).toEqual([candidate]);
+    expect(result.info.blocked_reasons).toEqual([`${candidate}: Blocked scheme: mailto`]);
+  });
 
   it('recognizes allowed mail links without absorbing adjacent standalone URLs', async () => {
     const link = 'mailto:user@example.com?subject=hello';
@@ -408,7 +406,7 @@ describe('urls guardrail', () => {
   });
 
   it('keeps multiple mail recipients and query parameters together', async () => {
-    const link = 'mailto:user@example.com,friend@other.test?subject=hello&body=good%20day';
+    const link = "mailto:user@example.com,o'brien@other.test?subject=hello&body=good%20day";
     const result = await urls({}, link, UrlsConfig.parse({ allowed_schemes: ['mailto'] }));
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info.detected).toEqual([link]);
