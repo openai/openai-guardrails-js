@@ -41,7 +41,22 @@ function sourceSpans(
       if (span.start >= end) break;
       if (span.start >= offset) start = index;
       if (span.end > end) break;
-      mapped.push({ ...span, start, end: index + segment.length });
+      // If an identifier crosses just one side of a paired isolate, mask
+      // the other control as well. Preserve both when they wrap a label.
+      let last = index + segment.length;
+      if (
+        text[last] === '\u2069' &&
+        /[\u2066-\u2068][^\u2066-\u2069]*$/.test(text.slice(start, last))
+      ) {
+        last++;
+      }
+      if (
+        /[\u2066-\u2068]/.test(text[start - 1]) &&
+        /^[^\u2066-\u2069]*\u2069/.test(text.slice(start, last))
+      ) {
+        start--;
+      }
+      mapped.push({ ...span, start, end: last });
     }
     offset = end;
   }
@@ -97,10 +112,31 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
   return accepted;
 }
 
+// Only alphabetic text immediately outside an isolate can be treated as
+// a label. Digits or punctuation can belong to the identifier itself.
+export function hasIsolatedLabel(
+  text: string,
+  outer: { start: number; end: number },
+  inner?: { start: number; end: number }
+): boolean {
+  return (
+    !!inner &&
+    outer.start <= inner.start &&
+    outer.end >= inner.end &&
+    !/[^A-Za-z]/.test(text.slice(outer.start, inner.start)) &&
+    !/[^A-Za-z]/.test(text.slice(inner.end, outer.end))
+  );
+}
+
 // A longer detected literal elsewhere in the message can coincide with
 // the label plus the isolated value. Recover the complete inner mapping
 // before overlap selection, keeping every other entity's candidates.
-function isolateMappings(text: string, spans: ReplacementSpan[], mappings: Record<string, string>) {
+function isolateMappings(
+  text: string,
+  normalized: string,
+  spans: ReplacementSpan[],
+  mappings: Record<string, string>
+) {
   if (!/[\u2066-\u2068]/.test(text)) return spans;
   const raw = text.normalize('NFKC');
   const isolated = new Set<ReplacementSpan>();
@@ -117,12 +153,12 @@ function isolateMappings(text: string, spans: ReplacementSpan[], mappings: Recor
     }
   }
   if (!isolated.size) return spans;
-  const inside = new Map<string, number>();
+  const inside = new Map<string, ReplacementSpan>();
   return [...isolated, ...spans]
     .sort((a, b) => b.start - a.start || a.end - b.end)
     .filter((span) => {
-      if ((inside.get(span.replacement) ?? Infinity) <= span.end) return false;
-      if (isolated.has(span)) inside.set(span.replacement, span.end);
+      if (hasIsolatedLabel(normalized, span, inside.get(span.replacement))) return false;
+      if (isolated.has(span)) inside.set(span.replacement, span);
       return true;
     });
 }
@@ -137,7 +173,7 @@ export function maskPii(
 
   const accepted = selectSpans(
     normalized,
-    mappings ? isolateMappings(text, spans, mappings) : spans
+    mappings ? isolateMappings(text, normalized, spans, mappings) : spans
   );
   const mapped = sourceSpans(text, normalized, accepted);
   const source = mapped ? text : normalized;
@@ -266,7 +302,6 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
 
   function scan(
     text: string,
-    gaps: Uint8Array | undefined,
     emit: (start: number, end: number, replacement: string, nested?: boolean) => void
   ) {
     for (const [key, replacement] of direct) {
@@ -290,11 +325,6 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     if (!terms.size) return;
     let state = 0;
     for (let i = 0; i < text.length; i++) {
-      // On replay, a value crossing a settled position cannot win.
-      if (gaps && gaps[i] !== pending) {
-        state = 0;
-        continue;
-      }
       state = advance(state, text.charCodeAt(i));
       // Every shorter suffix ends at the same position. Defer it until
       // a crossing match displaces the longest eligible value.
@@ -308,9 +338,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   // Keep a single longest match at either boundary. Shorter prefixes
   // and suffixes can win only when another match crosses the longer one.
   type Match = ReplacementSpan & { nested?: boolean };
-  const selected = 1;
-  const pending = 2;
-  function longestMatches(text: string, gaps?: Uint8Array): Map<number, Match> {
+  function longestMatches(text: string): Map<number, Match> {
     const starts = new Map<number, Match>();
     const ends = new Map<number, Match>();
     // Direct matches arrive longest first, before the shorter shared terms.
@@ -318,8 +346,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     // allocate a span at every offset. A crossing can still trigger replay.
     const containers =
       direct.length && direct.length + terms.size > 1 ? new Uint32Array(text.length) : undefined;
-    scan(text, gaps, (start, end, replacement, nested) => {
-      if (gaps && (gaps[start] !== pending || gaps[end - 1] !== pending)) return;
+    scan(text, (start, end, replacement, nested) => {
       if (containers && containers[start] >= end) {
         const outer = ends.get(containers[start]);
         if (outer) {
@@ -365,53 +392,64 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     const spans = Array.from(outer.values());
     if (!spans.some((span) => span.nested)) return spans;
 
-    let candidates = spans;
-    while (candidates.length) {
-      candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
-      const coverage = new Uint8Array(text.length);
-      let revisit = false;
-      // Hidden alternatives are strictly shorter. Settle all matches of
-      // the same length together so a chain of crossings needs one pass.
-      for (let i = 0; i < candidates.length; ) {
-        const length = candidates[i].end - candidates[i].start;
-        const displaced: Match[] = [];
-        // Equal-length spans are sorted by start. Visit each portion of
-        // a periodic run only once for pending and displaced alternatives.
-        let pendingEnd = 0;
-        do {
-          const span = candidates[i++];
-          const left = coverage[span.start];
-          const right = coverage[span.end - 1];
-          // Earlier matches are at least as long, so an overlap always
-          // touches at least one endpoint.
-          if (!left && !right) {
-            coverage.fill(selected, span.start, span.end);
-            if (outer.get(span.start)?.end !== span.end) spans.push(span);
-          } else if (left !== selected && right !== selected) {
-            // This entire match might still win. A later tie crossing it
-            // must wait for the same unresolved alternative.
-            coverage.fill(pending, Math.max(pendingEnd, span.start), span.end);
-            pendingEnd = span.end;
-          } else if (span.nested) {
-            displaced.push(span);
-          }
-        } while (i < candidates.length && candidates[i].end - candidates[i].start === length);
+    // Resolve ties together, longest first. A displaced match can hide
+    // shorter alternatives, but only inside its still-uncovered portion.
+    const buckets = new Map<number, Match[]>();
+    let longest = 0;
+    function enqueue(match: Match) {
+      const length = match.end - match.start;
+      longest = Math.max(longest, length);
+      const bucket = buckets.get(length);
+      if (bucket) bucket.push(match);
+      else buckets.set(length, [match]);
+    }
+    for (const match of spans) enqueue(match);
 
-        let displacedEnd = 0;
-        for (const span of displaced) {
-          // Defer choices crossing a gap until its nested alternatives
-          // are known. Never reconsider a position with a settled winner.
-          for (let j = Math.max(displacedEnd, span.start); j < span.end; j++) {
-            if (!coverage[j]) {
-              coverage[j] = pending;
-              revisit = true;
-            }
-          }
-          displacedEnd = span.end;
-        }
+    const winners: Match[] = [];
+    const coverage = new Uint32Array(text.length);
+    function revisit(start: number, end: number) {
+      for (const match of longestMatches(text.slice(start, end)).values()) {
+        match.start += start;
+        match.end += start;
+        enqueue(match);
       }
-      if (!revisit) break;
-      candidates = Array.from(longestMatches(text, coverage).values());
+    }
+
+    for (let length = longest; length > 0 && buckets.size; length--) {
+      const batch = buckets.get(length);
+      if (!batch) continue;
+      buckets.delete(length);
+      batch.sort((a, b) => a.start - b.start);
+      const displaced: Match[] = [];
+      for (const span of batch) {
+        // Any earlier winner is at least this long, so an overlap always
+        // touches an endpoint. Store its index to skip it in constant time.
+        if (coverage[span.start] || coverage[span.end - 1]) {
+          if (span.nested) displaced.push(span);
+          continue;
+        }
+        const index = winners.push(span);
+        coverage.fill(index, span.start, span.end);
+        if (outer.get(span.start)?.end !== span.end) spans.push(span);
+      }
+
+      // The gaps are start-sorted and shorter than this batch. Merge
+      // overlapping gaps so periodic values need only one local search.
+      let left = 0;
+      let right = 0;
+      for (const span of displaced) {
+        const first = coverage[span.start];
+        const last = coverage[span.end - 1];
+        const start = first ? winners[first - 1].end : span.start;
+        const end = last ? winners[last - 1].start : span.end;
+        if (start >= end) continue;
+        if (start > right) {
+          if (left < right) revisit(left, right);
+          left = start;
+        }
+        right = Math.max(right, end);
+      }
+      if (left < right) revisit(left, right);
     }
     return spans;
   };

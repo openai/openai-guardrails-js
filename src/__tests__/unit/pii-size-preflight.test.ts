@@ -224,6 +224,66 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
   });
 
   it.each([
+    [
+      PIIEntity.EMAIL_ADDRESS,
+      'alice+\u2066tag@example.org\u2069',
+      'alice+tag@example.org',
+      'tag@example.org',
+    ],
+    [
+      PIIEntity.EMAIL_ADDRESS,
+      'first.\u2067last@example.org\u2069',
+      'first.last@example.org',
+      'last@example.org',
+    ],
+    [PIIEntity.US_BANK_NUMBER, '1234\u206656789012\u2069', '123456789012', '56789012'],
+    [PIIEntity.US_BANK_NUMBER, '\u206612345678\u20699012', '123456789012', '12345678'],
+  ] as const)(
+    'protects the whole %s when an isolate encloses one part',
+    async (entity, text, full, part) => {
+      const options = PIIConfig.parse({ block, entities: [entity] });
+      const result = await pii({}, text, options);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.detected_entities).toEqual({ [entity]: [full] });
+      expect(result.info.checked_text).toBe(`<${entity}>`);
+      expect(client.applyPreflightModifications(text, [result])).toBe(`<${entity}>`);
+      const mixed = `${text} and ${part}`;
+      const extra = await pii({}, mixed, options);
+      expect(client.applyPreflightModifications(mixed, [extra])).toBe(
+        `<${entity}> and <${entity}>`
+      );
+    }
+  );
+
+  it.each([
+    [PIIEntity.CVV, 'CVV: ', '1\u206323', 'EXP'],
+    [PIIEntity.CVV, 'security code=', '12\u206334', 'EXP'],
+    [PIIEntity.BIC_SWIFT, 'BIC: ', 'XY\u2063ZZDEFF', 'next'],
+    [PIIEntity.BIC_SWIFT, 'SWIFT ', 'XY\u2063ZZDEFF', 'NEXT'],
+    [PIIEntity.BIC_SWIFT, 'bank code: ', 'XY\u2063ZZDEFF123', 'next'],
+  ] as const)(
+    'uses the required %s prefix and original code boundary',
+    async (entity, prefix, split, suffix) => {
+      const options = PIIConfig.parse({ block, entities: [entity], detect_encoded_pii: true });
+      const code = `${split}\u2063${suffix}`;
+      const text = prefix + code;
+      const result = await pii({}, text, options);
+      const expected = `${prefix}<${entity}>\u2063${suffix}`;
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.detected_entities).toEqual({ [entity]: [split.replace('\u2063', '')] });
+      expect(result.info.checked_text).toBe(expected);
+      expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      const encoded = Buffer.from(text).toString('base64');
+      const hidden = await pii({}, encoded, options);
+      expect(hidden.tripwireTriggered).toBe(block);
+      expect(hidden.info.checked_text).toBe(`<${entity}_ENCODED>`);
+      const unrelated = await pii({}, code, options);
+      expect(unrelated.info.detected_entities).toEqual({});
+      expect(unrelated.info.checked_text).toBe(code);
+    }
+  );
+
+  it.each([
     [PIIEntity.CREDIT_CARD, '4242-4242-4242-4242'],
     [PIIEntity.PHONE_NUMBER, '212-555-1234'],
     [PIIEntity.US_PASSPORT, 'A12345678'],
@@ -490,6 +550,30 @@ it('retains a shorter prefix when a crossing match displaces its longer match', 
   const detected = { FIRST: ['o1xyz'], LONG: ['foo1'], HEAD: ['fo'] };
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
   expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
+});
+
+it('resolves a chain of displaced email suffixes without full-message replays', async () => {
+  const count = 128;
+  const addresses = Array.from(
+    { length: count },
+    (_, i) => `user${String(i).padStart(3, '0')}@${'d'.repeat(2 * (count - i))}.ox`
+  );
+  const values = addresses.flatMap((address, i) =>
+    i ? [address, `x${address}`] : [`x${address}`]
+  );
+  const text = `${values.join(' ')} x${addresses.join('')}`;
+  const result = await pii({}, text, PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS] }));
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const bytes = vi.spyOn(globalThis, 'Uint8Array');
+  const words = vi.spyOn(globalThis, 'Uint32Array');
+  const output = client.applyPreflightModifications(text, [result]);
+  const full = [...bytes.mock.calls, ...words.mock.calls].filter(([size]) => size === text.length);
+  bytes.mockRestore();
+  words.mockRestore();
+  expect(full.length).toBeLessThanOrEqual(3);
+  expect(output).toBe(
+    `${'<EMAIL_ADDRESS> '.repeat(values.length)}${'<EMAIL_ADDRESS>'.repeat(count - 1)}`
+  );
 });
 
 it('replays only uncovered alternatives when nested prefixes and suffixes cross', async () => {

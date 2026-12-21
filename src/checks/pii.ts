@@ -61,7 +61,7 @@
 import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
-import { maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
+import { hasIsolatedLabel, maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
 
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
 const MAX_DECODED_BYTES = 10_000;
@@ -197,6 +197,7 @@ interface PatternDefinition {
   regex: RegExp;
   group?: number;
   identifier?: RegExp;
+  contextual?: { capture: RegExp; shortLength: number };
 }
 
 // Only bounded identifiers can be checked again at individual invisible
@@ -204,6 +205,16 @@ interface PatternDefinition {
 function _identifier(identifier: RegExp): PatternDefinition {
   const regex = new RegExp(`\\b(?:${identifier.source})\\b`, 'g');
   return { regex, identifier };
+}
+
+// CVV and bank codes require a contextual prefix. Capture only the code
+// and leave the trailing word boundary available for a separate check.
+function _contextual(capture: RegExp, shortLength: number): PatternDefinition {
+  return {
+    regex: new RegExp(`${capture.source}\\b`, capture.flags),
+    group: 1,
+    contextual: { capture, shortLength },
+  };
 }
 
 interface EncodedCandidate {
@@ -233,7 +244,7 @@ const BIC_CONTEXT_PREFIX_PATTERN = [
 ].join('|');
 
 const BIC_WITH_CONTEXT_REGEX = new RegExp(
-  `(?:${BIC_CONTEXT_PREFIX_PATTERN})[:\\s=]+([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\\b`,
+  `(?:${BIC_CONTEXT_PREFIX_PATTERN})[:\\s=]+([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)`,
   'g'
 );
 
@@ -352,12 +363,9 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
     },
   ],
   [PIIEntity.CVV]: [
-    {
-      regex: /\b(?:cvv|cvc|security\s*code|card\s*code)[\s:=]*([0-9]{3,4})\b/gi,
-      group: 1,
-    },
+    _contextual(/\b(?:cvv|cvc|security\s*code|card\s*code)[\s:=]*([0-9]{3,4})/gi, 3),
   ],
-  [PIIEntity.BIC_SWIFT]: [{ regex: BIC_WITH_CONTEXT_REGEX, group: 1 }, _identifier(KNOWN_BIC_BODY)],
+  [PIIEntity.BIC_SWIFT]: [_contextual(BIC_WITH_CONTEXT_REGEX, 8), _identifier(KNOWN_BIC_BODY)],
 
   // USA
   [PIIEntity.US_BANK_NUMBER]: [_identifier(/\d{8,17}/)],
@@ -592,14 +600,14 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     // over a reading that joined it to an adjacent label. If an isolate
     // only encloses part of a value, the stripped match still applies.
     if (hits.some((hit) => hit.isolated)) {
-      const inside = new Map<string, number>();
+      const inside = new Map<string, { start: number; end: number }>();
       for (let i = hits.length - 1; i >= 0; i--) {
         const hit = hits[i];
         if (hit.isolated) {
-          for (const entity of hit.entities) inside.set(entity, hit.end);
+          for (const entity of hit.entities) inside.set(entity, hit);
         } else {
           hit.entities = hit.entities.filter(
-            (entity) => (inside.get(entity) ?? Infinity) > hit.end
+            (entity) => !hasIsolatedLabel(readings[0].text, hit, inside.get(entity))
           );
         }
       }
@@ -623,7 +631,18 @@ function* _boundaryMatches(
   entity: PIIEntity
 ): Generator<[number, number]> {
   if (!boundaries) return;
-  for (const { identifier } of DEFAULT_PII_PATTERNS[entity] ?? []) {
+  for (const { identifier, contextual } of DEFAULT_PII_PATTERNS[entity] ?? []) {
+    if (contextual) {
+      // Scan the required prefix once, then check the two valid lengths
+      // against the original boundaries. Never try the prefix at each break.
+      for (const match of text.matchAll(contextual.capture)) {
+        const end = match.index + match[0].length;
+        const start = end - match[1].length;
+        const shortEnd = start + contextual.shortLength;
+        if (boundaries[end]) yield [start, end];
+        else if (boundaries[shortEnd]) yield [start, shortEnd];
+      }
+    }
     // Skip every boundary at once when this bounded shape occurs nowhere.
     if (!identifier?.test(text)) continue;
     const body = `(?:${identifier.source})`;
