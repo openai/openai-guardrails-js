@@ -1,6 +1,9 @@
 # Secret Keys
 
-Identifies potential API keys, secrets, and credentials in text using entropy analysis and pattern matching. Scans text for high-entropy strings that look like secrets, uses pattern matching to identify common secret formats, applies entropy analysis to detect random-looking strings, and helps prevent accidental exposure of sensitive credentials.
+Secret Keys checks text for potential API keys and credentials using known
+prefixes, custom patterns, and estimates of randomness. A match triggers a
+tripwire. As with any heuristic, the check can miss credentials or flag ordinary
+text.
 
 ## Configuration
 
@@ -16,33 +19,56 @@ Identifies potential API keys, secrets, and credentials in text using entropy an
 
 ### Parameters
 
-- **`threshold`** (optional): Detection sensitivity level (default: "balanced")
-    - `"strict"` - Most sensitive, may have more false positives (commonly flag high entropy filenames or code)
-    - `"balanced"` - Default setting, balanced between sensitivity and specificity  
-    - `"permissive"` - Least sensitive, may have more false negatives
-- **`custom_regex`** (optional): List of custom regex patterns to check for secrets
+- `threshold` sets the minimum length, entropy and character diversity for
+  detecting random-looking strings. Choose `"balanced"` (default), `"strict"`
+  for higher sensitivity, or `"permissive"` for lower sensitivity.
+- `custom_regex` accepts up to 32 JavaScript regular expression sources of
+  up to 1,024 UTF-16 code units each. Invalid or oversized configurations
+  fail validation. Patterns run against the full input and individual
+  whitespace-delimited tokens, so patterns such as `"label\\s+\\w+"` can
+  span words and anchored token patterns still work.
 
 ## Implementation Notes
 
-- **Pre-configured Sensitivity**: Threshold values automatically set appropriate entropy, length, and diversity requirements
-- **Pattern Matching**: Looks for common secret prefixes and formats
+The check recognizes known prefixes inside common punctuation, quotes, JSON
+and Markdown. It matches `Bearer` and the following token across whitespace.
+For HTTP and HTTPS URLs, the check inspects user information, path segments,
+query values and fragments for random-looking credentials.
 
 In balanced and permissive modes, the filename exemption applies only after
 custom patterns and known key prefixes are checked. A token that starts with
 a known prefix is flagged even if it ends in a common file extension. This
 can also flag ordinary filenames such as `api-reference.md`.
 
+The check masks whole tokens containing matches, merges overlapping ranges
+and checks the remaining tokens for repeated values. A URL containing a
+detected secret is masked in full.
+
 ## What It Returns
 
-Returns a `GuardrailResult` with the following `info` dictionary:
+For two separate matches, `GuardrailResult.info` looks like this.
 
 ```json
 {
     "guardrail_name": "Secret Keys",
-    "detected_secrets": ["sk-abc123...", "Bearer xyz789..."],
-    "masked_text": "Original input text with <SECRET> markers"
+    "detected_secrets": ["<SECRET>", "<SECRET>"],
+    "masked_text": "First <SECRET> and second <SECRET>"
 }
 ```
 
-- **`detected_secrets`**: List of potential secrets detected in the text
-- **`masked_text`**: Text with detected secrets replaced by `<SECRET>` tokens
+**Migration** — `detected_secrets` now contains a `<SECRET>` marker for each
+redacted span, including repeated occurrences. Use `detected_secrets.length`
+for the count. Code that reads or compares raw credentials must stop relying
+on these entries. The same change applies to results attached to tripwire
+exceptions. Avoid logging the full result because `masked_text` still includes
+all surrounding text.
+
+## Scan limits
+
+The check accepts up to 1 MiB of UTF-8 text and reports up to 100,000
+redacted spans. Custom patterns share a 50 ms execution deadline per check.
+The search for repeated credentials compares at most 8,388,608 UTF-16 code
+units. If a scan exceeds a limit or custom pattern execution fails, the
+tripwire triggers, `info.error` describes the failure, `masked_text` is
+`<SECRET>`, and `detected_secrets` is empty. Check `tripwireTriggered` for
+enforcement even when the count is zero.

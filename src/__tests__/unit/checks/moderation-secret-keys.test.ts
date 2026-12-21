@@ -2,9 +2,12 @@
  * Guardrail tests for moderation and secret key detection.
  */
 
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Category, ModerationConfig, moderationCheck } from '../../../checks/moderation';
 import { SecretKeysConfig, secretKeysCheck } from '../../../checks/secret-keys';
+import { GuardrailTripwireTriggered } from '../../../exceptions';
+import { checkPlainText } from '../../../runtime';
 
 const createMock = vi.fn();
 
@@ -181,7 +184,7 @@ describe('secret key guardrail', () => {
       ]) {
         const result = await secretKeysCheck({}, `Example ${token} notes.txt`, config);
         expect(result.tripwireTriggered).toBe(true);
-        expect(result.info?.detected_secrets).toEqual([token]);
+        expect(result.info?.detected_secrets).toEqual(['<SECRET>']);
         expect(result.info?.masked_text).toBe('Example <SECRET> notes.txt');
       }
     }
@@ -190,7 +193,7 @@ describe('secret key guardrail', () => {
   it('masks longer keys sharing a filename prefix and retains duplicate detections', async () => {
     const tokens = ['sk-placeholder.txt', 'sk-placeholder.txtMore', 'sk-placeholder.txt'];
     const result = await secretKeysCheck({}, tokens.join(' '), SecretKeysConfig.parse({}));
-    expect(result.info?.detected_secrets).toEqual(tokens);
+    expect(result.info?.detected_secrets).toEqual(['<SECRET>', '<SECRET>', '<SECRET>']);
     expect(result.info?.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
   });
 
@@ -198,7 +201,7 @@ describe('secret key guardrail', () => {
     const text = `Example sk-placeholder${separator}note.txt`;
     const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
     expect(result.tripwireTriggered).toBe(true);
-    expect(result.info?.detected_secrets).toEqual(['sk-placeholdernote.txt']);
+    expect(result.info?.detected_secrets).toEqual(['<SECRET>']);
     expect(result.info?.masked_text).toBe('Example <SECRET>');
   });
 
@@ -253,7 +256,7 @@ describe('secret key guardrail', () => {
     );
 
     expect(result.tripwireTriggered).toBe(true);
-    expect(result.info?.detected_secrets).toEqual([text]);
+    expect(result.info?.detected_secrets).toEqual(['<SECRET>']);
     expect(result.info?.masked_text).toBe('<SECRET>');
   });
 
@@ -275,7 +278,7 @@ describe('secret key guardrail', () => {
     const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({ threshold: 'strict' }));
 
     expect(result.tripwireTriggered).toBe(true);
-    expect(result.info?.detected_secrets).toContain('sk-1234567890');
+    expect(result.info?.detected_secrets).toContain('<SECRET>');
     expect(result.info?.masked_text).toContain('<SECRET>');
     expect(result.info?.masked_text).not.toContain('sk-1234567890');
   });
@@ -283,11 +286,157 @@ describe('secret key guardrail', () => {
   it('respects custom regex patterns', async () => {
     const result = await secretKeysCheck(
       {},
-      'custom-secret-ABC123',
-      SecretKeysConfig.parse({ threshold: 'permissive', custom_regex: ['custom-secret-[A-Z0-9]+'] })
+      'widget-ABC123',
+      SecretKeysConfig.parse({ threshold: 'permissive', custom_regex: ['widget-[A-Z0-9]+'] })
     );
 
     expect(result.tripwireTriggered).toBe(true);
-    expect(result.info?.detected_secrets).toContain('custom-secret-ABC123');
+    expect(result.info?.detected_secrets).toEqual(['<SECRET>']);
+  });
+
+  it.each(['balanced', 'permissive', 'strict'] as const)(
+    'matches wrapped keys and complete Bearer credentials in %s mode',
+    async (threshold) => {
+      const cfg = SecretKeysConfig.parse({ threshold });
+      const wrapped = [
+        '"sk-low"',
+        "'sk-low'",
+        '`sk-low`',
+        '(sk-low)',
+        '{"k":"sk-low"}',
+        'k=sk-low',
+        '**sk-low**',
+        '[sk-low](file.md)',
+        's*k-low.txt',
+        'k:#sk-low',
+      ];
+      for (const token of wrapped) {
+        const result = await secretKeysCheck({}, `before ${token} after`, cfg);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('before <SECRET> after');
+        expect(JSON.stringify(result)).not.toContain('sk-low');
+      }
+
+      for (const whitespace of [' ', '  ', '\t', '\n']) {
+        const text = `Bearer${whitespace}abc123 and **bEaReR plain456**`;
+        const result = await secretKeysCheck({}, text, cfg);
+        expect(result.info.masked_text).toBe('<SECRET> and <SECRET>');
+        expect(result.info.detected_secrets).toEqual(['<SECRET>', '<SECRET>']);
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'checks individual URL components before URL and filename exemptions in %s mode',
+    async (threshold) => {
+      const value = 'Test7Example9Fixture5Value3';
+      const root = `https://${'a'.repeat(120)}.example/`;
+      for (const url of [
+        `${root}path/${value}/notes.txt`,
+        `${root}sk-low.txt`,
+        `${root}?key=${value}`,
+        `${root}#${value}`,
+        `https://user:${value}@example.org/notes.txt`,
+      ]) {
+        const result = await secretKeysCheck({}, url, SecretKeysConfig.parse({ threshold }));
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET>');
+      }
+    }
+  );
+
+  it('preserves ordinary words, filenames and URLs with incidental prefix substrings', async () => {
+    const text =
+      'task-list.txt monkey-business multi-key-value public-key-pair my-api-reference.md https://example.org/task-list';
+    for (const threshold of ['balanced', 'permissive']) {
+      const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({ threshold }));
+      expect(result.tripwireTriggered).toBe(false);
+      expect(result.info.masked_text).toBe(text);
+    }
+  });
+
+  it('merges overlapping multiword patterns and retains anchored token matching', async () => {
+    const cfg = SecretKeysConfig.parse({
+      threshold: 'permissive',
+      custom_regex: ['tag\\s+part', 'part\\s+end', '^report'],
+    });
+    const text = 'before tag\tpart\nend123 and re*port.json after';
+    const result = await secretKeysCheck({}, text, cfg);
+    expect(result.info.masked_text).toBe('before <SECRET> and <SECRET> after');
+    expect(result.info.detected_secrets).toEqual(['<SECRET>', '<SECRET>']);
+  });
+
+  it('keeps repeated credentials out of results and serialized tripwire exceptions', async () => {
+    const text = 'embedsk-low "sk-low" Bearer "plain123" plain123';
+    const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
+    expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET> <SECRET>');
+    const error = new GuardrailTripwireTriggered(result);
+    const plainTextError = await checkPlainText(text, {
+      guardrails: [{ name: 'Secret Keys', config: {} }],
+    }).catch((err: unknown) => err);
+    expect(plainTextError).toBeInstanceOf(Error);
+    for (const serialized of [result, error, plainTextError].map((value) =>
+      JSON.stringify(value)
+    )) {
+      expect(serialized).not.toContain('sk-low');
+      expect(serialized).not.toContain('plain123');
+    }
+  });
+
+  it('masks values repeated in a different context', async () => {
+    const result = await secretKeysCheck(
+      {},
+      'sk-sample embedsk-sample and Bearer abc123 abc123',
+      SecretKeysConfig.parse({})
+    );
+    expect(result.info.masked_text).toBe('<SECRET> <SECRET> and <SECRET> <SECRET>');
+  });
+
+  it('masks dense repeated and distinct keys without dropping occurrences', async () => {
+    const tokens = Array.from({ length: 20_000 }, (_, i) => (i % 2 ? 'sk-low' : `sk-${i}`));
+    const result = await secretKeysCheck({}, tokens.join(' '), SecretKeysConfig.parse({}));
+    expect(result.info.detected_secrets).toHaveLength(tokens.length);
+    expect(result.info.masked_text).toBe(tokens.map(() => '<SECRET>').join(' '));
+  });
+
+  it('blocks with fully masked diagnostics on input, match and repeat-comparison limits', async () => {
+    for (const text of [
+      'é'.repeat(524_289),
+      'sk-a '.repeat(100_001),
+      `sk-very-long-example ${'b'.repeat(500_000)}`,
+    ]) {
+      const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.error).toBeDefined();
+      expect(result.info.masked_text).toBe('<SECRET>');
+      expect(result.info.detected_secrets).toEqual([]);
+    }
+  });
+
+  it('rejects malformed or oversized custom pattern configurations', () => {
+    for (const custom_regex of [['['], ['x'.repeat(1025)], Array(33).fill('x')]) {
+      expect(SecretKeysConfig.safeParse({ custom_regex }).success).toBe(false);
+    }
+  });
+
+  it('interrupts pathological custom patterns and blocks without returning the input', () => {
+    // Protect the test runner from a synchronous hang if the deadline regresses.
+    const output = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `
+      const { secretKeysCheck, SecretKeysConfig } = require('./dist/checks/secret-keys');
+      const cfg = SecretKeysConfig.parse({ custom_regex: ['^(a+)+$'] });
+      secretKeysCheck({}, 'a'.repeat(100_000) + '!', cfg)
+        .then(result => process.stdout.write(JSON.stringify(result)));
+    `,
+      ],
+      { timeout: 3000, encoding: 'utf8' }
+    );
+    expect(JSON.parse(output)).toMatchObject({
+      tripwireTriggered: true,
+      info: { masked_text: '<SECRET>', detected_secrets: [], error: expect.any(String) },
+    });
   });
 });

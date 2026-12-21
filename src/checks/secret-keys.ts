@@ -6,9 +6,31 @@
  * recognition, and a guardrail check_fn for runtime enforcement.
  */
 
+import { runInNewContext } from 'node:vm';
 import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
+
+const MASK = '<SECRET>';
+const MAX_INPUT_BYTES = 1024 * 1024;
+const MAX_DETECTIONS = 100_000;
+const MAX_REPEAT_COMPARISONS = 8 * 1024 * 1024;
+const MAX_PATTERNS = 32;
+const MAX_PATTERN_LENGTH = 1024;
+const PATTERN_TIMEOUT_MS = 50;
+
+function validPatterns(patterns: string[]): boolean {
+  if (patterns.length > MAX_PATTERNS) return false;
+  try {
+    for (const source of patterns) {
+      if (source.length > MAX_PATTERN_LENGTH) return false;
+      new RegExp(source);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Configuration for secret key and credential detection.
@@ -17,7 +39,10 @@ export const SecretKeysConfig = z.object({
   /** Detection sensitivity level */
   threshold: z.enum(['strict', 'balanced', 'permissive']).default('balanced'),
   /** Optional list of custom regex patterns to check for secrets */
-  custom_regex: z.array(z.string()).optional(),
+  custom_regex: z
+    .array(z.string())
+    .refine(validPatterns, 'Invalid or oversized custom regex configuration')
+    .optional(),
 });
 
 export type SecretKeysConfig = z.infer<typeof SecretKeysConfig>;
@@ -30,26 +55,11 @@ export const SecretKeysContext = z.object({});
 export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 
 /**
- * Common key prefixes used in secret keys.
+ * Recognize prefixes at token boundaries, including inside quotes, JSON, and URLs.
  */
-const COMMON_KEY_PREFIXES = [
-  'key-',
-  'sk-',
-  'sk_',
-  'pk_',
-  'pk-',
-  'ghp_',
-  'AKIA',
-  'xox',
-  'SG.',
-  'hf_',
-  'api-',
-  'apikey-',
-  'token-',
-  'secret-',
-  'SHA:',
-  'Bearer ',
-];
+const KEY_PREFIX =
+  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/;
+const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
  * File extensions to ignore when strict_mode is False.
@@ -155,117 +165,190 @@ function entropy(s: string): number {
   return entropy;
 }
 
-/**
- * Count the number of character types present in a string.
- */
-function charDiversity(s: string): number {
-  return [
-    s.split('').some((c) => c === c.toLowerCase() && c !== c.toUpperCase()), // lowercase
-    s.split('').some((c) => c === c.toUpperCase() && c !== c.toLowerCase()), // uppercase
-    s.split('').some((c) => /\d/.test(c)), // digits
-    s.split('').some((c) => !/\w/.test(c)), // special characters
+function looksRandom(s: string, cfg: (typeof CONFIGS)[string]): boolean {
+  if (s.length < cfg.min_length) return false;
+  const diversity = [
+    s !== s.toUpperCase(),
+    s !== s.toLowerCase(),
+    /\d/.test(s),
+    /\W/.test(s),
   ].filter(Boolean).length;
+  return diversity >= cfg.min_diversity && entropy(s) >= cfg.min_entropy;
 }
 
-/**
- * Check if text contains allowed URL or file extension patterns.
- */
-function containsAllowedPattern(text: string): boolean {
-  // Check if it's a URL pattern
-  // Require one host character, then scan the remaining allowed characters once.
-  const urlPattern = /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i;
-  if (urlPattern.test(text)) {
-    // If it's a URL, check if it contains any secret patterns
-    // If it contains secrets, don't allow it
-    if (COMMON_KEY_PREFIXES.some((prefix) => text.includes(prefix))) {
-      return false;
-    }
-    return true;
-  }
-
-  // Regex for allowed file extensions - must end with the extension
-  const extPattern = new RegExp(
-    `^[^\\s]*(${ALLOWED_EXTENSIONS.map((ext) => ext.replace('.', '\\.')).join('|')})$`,
-    'i'
-  );
-  return extPattern.test(text);
-}
-
-/**
- * Check if a string is a secret key using the specified criteria.
- */
 function isSecretCandidate(
-  s: string,
-  cfg: (typeof CONFIGS)[keyof typeof CONFIGS],
-  customRegex?: string[]
+  token: string,
+  candidate: string,
+  cfg: (typeof CONFIGS)[string]
 ): boolean {
-  // Check custom patterns first if provided
-  if (customRegex) {
-    for (const pattern of customRegex) {
-      try {
-        const regex = new RegExp(pattern);
-        if (regex.test(s)) {
-          return true;
-        }
-      } catch {}
+  // Check both original boundaries and prefixes split by formatting markers.
+  if (KEY_PREFIX.test(token) || KEY_PREFIX.test(candidate)) return true;
+
+  // Inspect userinfo, path segments, query values and fragments independently.
+  // Padding a credential with a long low-entropy hostname must not dilute its score.
+  const url = /https?:\/\/([^/?#]*)(.*)/i.exec(token);
+  if (url) {
+    const userinfo = url[1].slice(0, url[1].lastIndexOf('@') + 1);
+    for (const [part] of (userinfo + url[2]).matchAll(/[^/?#:@&=]+/g)) {
+      if (looksRandom(part, cfg)) return true;
     }
   }
 
-  // A filename suffix must not exempt a token with a known key prefix.
-  if (COMMON_KEY_PREFIXES.some((prefix) => s.startsWith(prefix))) {
-    return true;
+  if (!cfg.strict_mode) {
+    if (/^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate)) return false;
+    const suffix = candidate.slice(candidate.lastIndexOf('.')).toLowerCase();
+    if (ALLOWED_EXTENSIONS.includes(suffix)) return false;
   }
 
-  if (!cfg.strict_mode && containsAllowedPattern(s)) {
-    return false;
-  }
-
-  const longEnough = s.length >= cfg.min_length;
-  const diverse = charDiversity(s) >= cfg.min_diversity;
-
-  // For other candidates, check length and diversity
-  if (!(longEnough && diverse)) {
-    return false;
-  }
-
-  return entropy(s) >= cfg.min_entropy;
+  return looksRandom(candidate, cfg);
 }
 
 /**
- * Detect potential secret keys in text.
+ * Run the full custom scan under one deadline. Only fixed code runs in the VM.
+ * Patterns and input are data, never script source.
  */
+function markCustomMatches(text: string, patterns: string[], mask: Uint8Array): void {
+  const regexes = patterns.map((source) => new RegExp(source));
+  for (const source of patterns) {
+    for (const match of text.matchAll(new RegExp(source, 'g'))) {
+      mask.fill(1, match.index, match.index + match[0].length);
+    }
+  }
+
+  // Preserve anchored patterns and marker normalization for individual tokens.
+  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
+    const candidate = token.replace(/[*#]/g, '');
+    if (regexes.some((regex) => regex.test(candidate))) {
+      mask.fill(1, index, index + token.length);
+    }
+  }
+}
+
+/**
+ * A credential may also occur without its identifying context (e.g. a Bearer
+ * value repeated elsewhere). Search only unmasked tokens, once per distinct
+ * credential length. Bound the total number of code units compared even for
+ * many different lengths or one very long token.
+ */
+function maskRepeats(text: string, mask: Uint8Array, cfg: (typeof CONFIGS)[string]): boolean {
+  const credentials = new Set<string>();
+  let bearer = false;
+  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
+    if (!mask[index]) continue;
+    const candidate = token.replace(/[*#]/g, '');
+    credentials.add(token);
+    if (candidate) credentials.add(candidate);
+    // Also cover repeats without the original punctuation, header or URL.
+    for (const [part] of candidate.matchAll(/[\w.+~-]+=*/g)) {
+      if (bearer || KEY_PREFIX.test(part) || looksRandom(part, cfg)) credentials.add(part);
+    }
+    bearer = BEARER.test(candidate);
+  }
+
+  const lengths = [...new Set(Array.from(credentials, (value) => value.length))].sort(
+    (a, b) => a - b
+  );
+  let remaining = MAX_REPEAT_COMPARISONS;
+  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
+    if (mask[index]) continue;
+    for (const size of lengths) {
+      if (size > token.length) break;
+      remaining -= (token.length - size + 1) * size;
+      if (remaining < 0) return false;
+      for (let i = 0; i <= token.length - size; i++) {
+        if (credentials.has(token.slice(i, i + size))) {
+          mask.fill(1, index, index + token.length);
+          break;
+        }
+      }
+      if (mask[index]) break;
+    }
+  }
+  return true;
+}
+
+function blockedResult(): GuardrailResult {
+  // Execution failures can be suppressed. An incomplete scan must still block.
+  return {
+    tripwireTriggered: true,
+    info: {
+      guardrail_name: 'Secret Keys',
+      detected_secrets: [],
+      masked_text: MASK,
+      error: 'Secret Keys scan could not complete within its limits',
+    },
+  };
+}
+
 function detectSecretKeys(
   text: string,
-  cfg: (typeof CONFIGS)[keyof typeof CONFIGS],
+  cfg: (typeof CONFIGS)[string],
   customRegex?: string[]
 ): GuardrailResult {
-  const secrets: string[] = [];
-  const masks = new Set<string>();
-  for (const token of text.split(/\s+/)) {
+  if (text.length > MAX_INPUT_BYTES || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
+    return blockedResult();
+  }
+
+  // One byte per UTF-16 code unit lets overlapping matches share a single mask.
+  const mask = new Uint8Array(text.length);
+  if (customRegex?.length) {
+    if (!validPatterns(customRegex)) return blockedResult();
+    try {
+      runInNewContext(
+        'markCustomMatches(text, patterns, mask)',
+        {
+          markCustomMatches,
+          text,
+          patterns: customRegex,
+          mask,
+        },
+        { timeout: PATTERN_TIMEOUT_MS }
+      );
+    } catch {
+      return blockedResult();
+    }
+  }
+
+  let bearerStart = -1;
+  let hasUnmaskedTokens = false;
+  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
     const candidate = token.replace(/[*#]/g, '');
-    if (!isSecretCandidate(candidate, cfg, customRegex)) continue;
-
-    secrets.push(candidate);
-    // Internal formatting markers can split a match in the original text.
-    if (!token.includes(candidate)) masks.add(token);
-    masks.add(candidate);
+    const end = index + token.length;
+    if (
+      bearerStart !== -1 ||
+      mask.subarray(index, end).includes(1) ||
+      isSecretCandidate(token, candidate, cfg)
+    ) {
+      // A partial custom match must not expose the remainder of a credential.
+      mask.fill(1, bearerStart === -1 ? index : bearerStart, end);
+    } else {
+      hasUnmaskedTokens = true;
+    }
+    bearerStart = BEARER.test(candidate) ? index : -1;
   }
+  if (hasUnmaskedTokens && mask.includes(1) && !maskRepeats(text, mask, cfg))
+    return blockedResult();
 
-  // Mask longer tokens first so replacing a shared prefix cannot expose a suffix.
-  let checkedText = text;
-  for (const secret of [...masks].sort((a, b) => b.length - a.length)) {
-    checkedText = checkedText.replace(
-      new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'),
-      '<SECRET>'
-    );
+  const secrets: string[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+  let start = mask.indexOf(1);
+  while (start !== -1) {
+    if (secrets.length === MAX_DETECTIONS) return blockedResult();
+    parts.push(text.slice(cursor, start), MASK);
+    secrets.push(MASK);
+    const end = mask.indexOf(0, start);
+    cursor = end === -1 ? text.length : end;
+    start = mask.indexOf(1, cursor);
   }
+  parts.push(text.slice(cursor));
 
   return {
     tripwireTriggered: secrets.length > 0,
     info: {
       guardrail_name: 'Secret Keys',
       detected_secrets: secrets,
-      masked_text: checkedText,
+      masked_text: parts.join(''),
     },
   };
 }
