@@ -399,6 +399,18 @@ describe('pii guardrail', () => {
       }
     );
 
+    it('keeps Base64 offsets after a long run of plus signs and detached padding', async () => {
+      const prefix = `${'+'.repeat(13_335)}#===`;
+      const encoded = Buffer.from('john@example.com').toString('base64');
+      const folded = `${encoded.slice(0, -2)}\r\n==`;
+      const result = await pii({}, `${prefix}${folded}=${encoded}`, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(
+        `${prefix}<EMAIL_ADDRESS_ENCODED>=<EMAIL_ADDRESS_ENCODED>`
+      );
+      expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [folded, encoded] });
+    });
+
     it.each([' ', '\t', '\r\n'])('masks Base64 folded with %j at any position', async (gap) => {
       for (const email of ['a@b.co', 'john@example.com', 'jim@example.org']) {
         const raw = Buffer.from(email).toString('base64');

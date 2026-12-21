@@ -65,6 +65,10 @@ import { isolatedLabelMatcher, maskPii, normalizePii, type ReplacementSpan } fro
 
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
 const MAX_DECODED_BYTES = 10_000;
+const BASE64_ALPHABET = new Uint8Array(128);
+for (const character of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/') {
+  BASE64_ALPHABET[character.charCodeAt(0)] = 1;
+}
 
 /**
  * Supported PII entity types for detection.
@@ -1012,8 +1016,8 @@ function _regularBase64Folds(encoded: string, allWords: boolean): boolean {
   return count > 2 && previous <= width && (lines || !allWords);
 }
 
-function _base64Word(token: string): boolean {
-  return token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token);
+function _base64Word(text: string, start = 0, end = text.length): boolean {
+  return end - start <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(text.slice(start, end));
 }
 
 function _base64Candidate(
@@ -1157,47 +1161,56 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
     }
   }
 
-  for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
-    const token = match[0];
+  for (let cursor = 0; cursor < text.length; ) {
+    const index = cursor;
+    while (cursor < text.length && BASE64_ALPHABET[text.charCodeAt(cursor)]) cursor++;
+    // Padding can follow the payload or appear alone after a fold.
+    const paddingLimit = cursor + 2;
+    while (cursor < paddingLimit && text[cursor] === '=') cursor++;
+    if (cursor === index) {
+      cursor++;
+      continue;
+    }
+    const tokenLength = cursor - index;
     const folded =
       previousLength &&
-      (text[end - 1] !== '=' || token === '=') &&
-      separator.test(text.slice(end, match.index));
+      (text[end - 1] !== '=' || (tokenLength === 1 && text[index] === '=')) &&
+      separator.test(text.slice(end, index));
     // Padding, digits and symbols are never prose. If the split falls
     // inside a quartet, neither piece is a complete standalone payload.
-    const word = _base64Word(token);
+    const word = _base64Word(text, index, cursor);
 
     if (folded && !linesOnly) {
       const pair = _base64Candidate(
         text,
         end - previousLength,
-        match.index + token.length,
-        previousLength + token.length
+        cursor,
+        previousLength + tokenLength
       );
       if (pair) yield pair;
     }
     // A word-shaped fragment may itself be Base64. Probe the complete
     // quartets inside it at this run's alignment before splitting the run.
     const preceding = folded ? length : 0;
-    if (!preceding) labeled = !!_base64Label(text, match.index);
+    if (!preceding) labeled = !!_base64Label(text, index);
     const skip = (4 - (preceding % 4)) % 4;
-    const complete = token.length - ((token.length - skip) % 4);
+    const complete = tokenLength - ((tokenLength - skip) % 4);
     const boundary =
       !labeled &&
       !linesOnly &&
       word &&
-      (folded || /\s/.test(text[match.index + token.length])) &&
+      (folded || /\s/.test(text[cursor])) &&
       complete > skip &&
-      !_possibleBase64Text(token.slice(skip, complete), !preceding, false);
+      !_possibleBase64Text(text.slice(index + skip, index + complete), !preceding, false);
     if (!folded) {
       yield* finishRun();
-      runStart = match.index;
+      runStart = index;
       runLength = 0;
       runAllWords = true;
     } else if (boundary && parts > 2) {
       yield* _foldedBase64Candidates(text, start, end, length, allWords);
     }
-    runLength += token.length;
+    runLength += tokenLength;
     runAllWords &&= word;
     if (!folded || boundary) {
       length = 0;
@@ -1205,15 +1218,15 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       allWords = true;
     }
 
-    end = match.index + token.length;
-    previousLength = token.length;
+    end = cursor;
+    previousLength = tokenLength;
     if (!linesOnly) {
-      const single = _base64Candidate(text, match.index, end, token.length);
+      const single = _base64Candidate(text, index, end, tokenLength);
       if (single) yield single;
     }
     if (!boundary) {
-      if (!length) start = match.index;
-      length += token.length;
+      if (!length) start = index;
+      length += tokenLength;
       allWords &&= word;
       parts++;
     }
