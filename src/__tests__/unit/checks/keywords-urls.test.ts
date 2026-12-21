@@ -1638,6 +1638,52 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each([
+    ['%22', '%22'],
+    ['%27', '%27'],
+    ['%3c', '%3E'],
+    ['%28', '%29'],
+    ['%5B', '%5d'],
+    ['%3E%20%22%28', '%29%22'],
+    ['%3A', ''],
+    ['(', ')'],
+    ['[', ']'],
+    ['"', '"'],
+  ])('checks mail links after encoded whitespace and %s', async (open, close) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['192.0.2.1/docs', 'example.test/docs'],
+    });
+    const first = '//3221225985/docs/file';
+    const mail = `mailto:user@example.test?body=${first}%0D%0A${open}`;
+    for (const target of ['https://evil.test/path', '//[::2]', 'evil.test/path', '192.0.2.2']) {
+      const result = await urls({}, mail + target + close, config);
+      expect(result.info.allowed).toContain(first);
+      expect(result.info.blocked).toEqual([target]);
+    }
+    const control = await urls({}, `${mail}java\tscript:1${close}`, config);
+    expect(control.info.blocked).toContain('java\tscript:');
+    const allowed = await urls({}, `${mail}https://example.test/docs${close}`, config);
+    expect(allowed.info.allowed).toContain('https://example.test/docs');
+    expect(allowed.tripwireTriggered).toBe(false);
+  });
+
+  it('keeps the full and individual paths across wrapped mail links', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['[::1]/docs', 'example.test/docs', 'public.test'],
+    });
+    const first = '//[::1]/docs/file';
+    const second = 'https://example.test/private';
+    const chain = `${first}%20%22${second}%22%20%3Cpublic.test/../../docs%3E`;
+    const result = await urls({}, `mailto:?subject=ok&body=${chain}`, config);
+    expect(result.info.allowed).toContain(first);
+    expect(result.info.blocked).toContain(second);
+    const traversal = `${first}%20%22public.test/../../private%22`;
+    const escaped = await urls({}, `mailto:?body=${traversal}`, config);
+    expect(escaped.info.blocked).toEqual([traversal]);
+  });
+
   it('checks repeated links after encoded mail whitespace and preserves the full path', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],

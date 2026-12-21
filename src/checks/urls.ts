@@ -42,7 +42,20 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 // A new link after punctuation can be wrapped in parentheses or quotes.
 // Keep control-bearing prefixes visible to the separate ambiguity check.
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
-const MAIL_SPACE_RE = /(?:%(?:20|0[9a-d]))+/gi;
+// Start only at encoded ASCII whitespace. Include further whitespace and
+// punctuation (literal or percent-encoded ASCII) up to the next word.
+// Leave slashes for scheme-relative links and raw field delimiters intact.
+const MAIL_SPACE_RE =
+  /%(?:20|0[9a-d])(?:%(?:0[9a-d]|2[\da-e]|3[a-f]|40|5[b-f]|60|7[b-e])|(?![%/&<>"])[\p{P}\p{S}])*/giu;
+const MAIL_QUOTES: Record<string, string> = {
+  '"': '"',
+  "'": "'",
+  '<': '>',
+  '(': ')',
+  '[': ']',
+  '{': '}',
+  '`': '`',
+};
 const MAIL_PREFIX_RE = new RegExp(`^${ADJACENT_SCHEME_SOURCE}`, 'i');
 type MailPrefix = { prefix?: string; end: number };
 const BARE_IP_SOURCE = /(?:\d{1,3}\.){3}\d+/.source;
@@ -266,6 +279,33 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // suffix of a long scheme-like token. The capture retains only the prefix.
   const schemePattern = new RegExp(`${URL_PREFIX_RE.source}|%`, 'gi');
   const mailLinks = new Map<number, MailPrefix>();
+  const mailOpeners = new Map<number, string>();
+  // Remove only matching wrappers when checking an individual link. The
+  // original combined path is still validated separately.
+  function mailTarget(start: number, value: string) {
+    const opening = mailOpeners.get(start);
+    if (!opening) return value;
+    let end = value.length;
+    let outside = text[start + end];
+    for (let index = 0; index < opening.length; index++) {
+      const close = MAIL_QUOTES[opening[index]];
+      if (!close) continue;
+      if (outside === close) {
+        outside = '';
+        continue;
+      }
+      if (value[end - 1] === close) {
+        end--;
+      } else if (
+        value.slice(end - 3, end).toLowerCase() === `%${close.charCodeAt(0).toString(16)}`
+      ) {
+        end -= 3;
+      } else {
+        break;
+      }
+    }
+    return value.slice(0, end);
+  }
   const mailbox = /[\p{L}\p{M}\p{N}.!$%&'*+_~=-]+@[\p{L}\p{M}\p{N}._-]+/u;
   const mailRecipients = new RegExp(
     String.raw`^(?:${mailbox.source}(?:,${mailbox.source})*|[\p{L}\p{M}\p{N}._+-]+)`,
@@ -294,8 +334,14 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const next = MAIL_PREFIX_RE.exec(rest);
       if (next) {
         mailLinks.set(index, { prefix: next[1] ?? next[2], end: after + next[0].length });
-      } else if (MAIL_HOST_RE.test(rest)) {
+      } else if (MAIL_HOST_RE.test(rest) || /[<>"]/.test(text[after])) {
         mailLinks.set(index, { end: after });
+      } else {
+        continue;
+      }
+      if (space[0].length > 3) {
+        // Decode only the recognized separator, never the URL itself.
+        mailOpeners.set(after, decodeURIComponent(space[0]));
       }
     }
     let from = queryStart;
@@ -442,7 +488,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const query = tail.slice(recipients.length).match(/^\?[^\s<>"{}|\\^`[\]]*/)?.[0] ?? '';
       end = range.end + query.length;
     }
-    const match = text.slice(range.start, end);
+    const match = mailTarget(range.start, text.slice(range.start, end));
     if (match) {
       detectedUrls.push(match);
     }
@@ -558,6 +604,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       let match = token.replace(PUNCTUATION_CLEANUP, '');
       let extendedPath = extendedPaths[kind];
+      let combined = false;
       // Resolve the same complete path as an explicit URL. Find its end
       // once and bound the number of overlapping suffixes we validate.
       if (
@@ -593,7 +640,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           }
           const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
           if (adjacentEnd !== undefined) {
-            detectedUrls.push(text.slice(candidate.index, adjacentEnd));
+            combined = true;
+            detectedUrls.push(
+              mailTarget(candidate.index, text.slice(candidate.index, adjacentEnd))
+            );
           }
         } else {
           overLimit.add(extendedPath.outer);
@@ -616,7 +666,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
             match = value;
           }
         }
-        detectedUrls.push(match);
+        detectedUrls.push(combined ? match : mailTarget(candidate.index, match));
         if (candidate.index >= coveredEnd) {
           // Extend containment only, leaving extraction and validation unchanged.
           // Scan each token's query/fragment or port tail once per bare pattern,
