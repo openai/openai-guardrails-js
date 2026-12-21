@@ -843,38 +843,106 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
 
 function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
   const findings = _detections(readings, true);
+  function inspect(candidate: EncodedCandidate) {
+    const matched = new Set<string>();
+    const spans: ReplacementSpan[] = [];
+    for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
+      if (!decoded) continue;
+      const detection = _collectPlainDetections(_piiReadings(decoded), config.entities).result();
+      for (const entity of Object.keys(detection.mapping)) matched.add(entity);
+      for (const span of detection.spans) spans.push(span);
+    }
+    if (!matched.size) return;
+    const entities = config.entities.filter((entity) => matched.has(entity));
+    let first = Infinity;
+    let last = 0;
+    if (candidate.boundaries) {
+      for (const span of spans) {
+        first = Math.min(first, span.start);
+        last = Math.max(last, span.end);
+      }
+    }
+    const start = candidate.boundaries?.get(first) ?? candidate.start;
+    const end = candidate.boundaries?.get(last) ?? candidate.end;
+    return { start, end, entities, spans, candidate };
+  }
+
+  // A decoded token can match one entity while an adjacent literal
+  // erases the boundary of a different one. Prefer complete runs when
+  // they recover a missing type and still cover all original findings.
+  type Hit = NonNullable<ReturnType<typeof inspect>>;
+  function combine(whole: Hit | undefined, parts: Hit[]): Hit[] {
+    if (!whole) return parts;
+    if (!parts.length) return [whole];
+    const types = new Set(parts.flatMap((part) => part.entities));
+    if (
+      types.size > whole.entities.length &&
+      whole.entities.every((type) => types.has(type)) &&
+      _runsCoverDetections(whole.candidate, parts, whole.spans)
+    ) {
+      return parts;
+    }
+    const hits = [whole];
+    for (const part of parts) {
+      const entities = part.entities.filter((type) => !whole.entities.includes(type));
+      if (entities.length) hits.push({ ...part, entities });
+    }
+    return hits;
+  }
+
   for (const reading of readings) {
-    function record(candidate: EncodedCandidate): boolean {
-      const matched = new Set<string>();
-      let first = Infinity;
-      let last = 0;
-      for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
-        if (!decoded) continue;
-        const detection = _collectPlainDetections(_piiReadings(decoded), config.entities).result();
-        for (const entity of Object.keys(detection.mapping)) matched.add(entity);
-        if (candidate.boundaries) {
-          for (const span of detection.spans) {
-            first = Math.min(first, span.start);
-            last = Math.max(last, span.end);
-          }
+    for (const candidate of _findEncodedCandidates(reading.text)) {
+      let whole = inspect(candidate);
+      const runs: Hit[] = [];
+      if (
+        candidate.encodedText.includes('%') &&
+        whole?.entities.length !== config.entities.length
+      ) {
+        if (!whole) {
+          const alternate = _urlWithBoundaries(candidate, reading.boundaries);
+          if (alternate) whole = inspect(alternate);
+        }
+        for (const { run, suffix, prefix } of _escapedRuns(candidate)) {
+          const context = (suffix && inspect(suffix)) ?? (prefix && inspect(prefix));
+          const exact = inspect(run);
+          runs.push(...combine(context, exact ? [exact] : []));
         }
       }
-      if (!matched.size) return false;
-      const entities = config.entities.filter((entity) => matched.has(entity));
-      const start = candidate.boundaries?.get(first) ?? candidate.start;
-      const end = candidate.boundaries?.get(last) ?? candidate.end;
-      findings.add(reading, start, end, entities);
-      return true;
-    }
-
-    for (const candidate of _findEncodedCandidates(reading.text)) {
-      if (!record(candidate) && candidate.encodedText.includes('%')) {
-        const alternate = _urlWithBoundaries(candidate, reading.boundaries);
-        if (!alternate || !record(alternate)) _checkEscapedRuns(candidate, record);
+      for (const hit of combine(whole, runs)) {
+        findings.add(reading, hit.start, hit.end, hit.entities);
       }
     }
   }
   return findings;
+}
+
+// A smaller escaped run can also be a valid suffix of a mixed email.
+// Require every decoded match to remain covered at its original offset,
+// including repeated occurrences and the literal-plus interpretation.
+function _runsCoverDetections(
+  candidate: EncodedCandidate,
+  runs: { start: number; end: number }[],
+  spans: ReplacementSpan[]
+): boolean {
+  const decoded = normalizePii(candidate.decodedText);
+  const runEnds = new Uint32Array(decoded.length);
+  let cursor = candidate.start;
+  let offset = 0;
+  function advance(end: number) {
+    const raw = candidate.encodedText.slice(cursor - candidate.start, end - candidate.start);
+    const value = normalizePii(_urlCandidate(cursor, raw).decodedText);
+    if (!decoded.startsWith(value, offset)) return false;
+    offset += value.length;
+    cursor = end;
+    return true;
+  }
+  for (const run of runs) {
+    if (run.start < cursor || !advance(run.start)) return false;
+    const start = offset;
+    if (!advance(run.end)) return false;
+    runEnds.fill(offset, start, offset);
+  }
+  return spans.every(({ start, end }) => end <= runEnds[start]);
 }
 
 function _checkDecodedSize(type: string, bytes: number): void {
@@ -1197,18 +1265,12 @@ function _urlWithBoundaries(
   return result;
 }
 
-// An adjacent literal can erase a word boundary when decoding a mixed token.
-// Try each previously supported run of three or more escapes with its
-// literal suffix, its prefix, then alone. Stop at its first complete match.
-function _checkEscapedRuns(
-  candidate: EncodedCandidate,
-  record: (part: EncodedCandidate) => boolean
-): void {
+// Keep the previously supported runs of three or more escapes. Adjacent
+// literals can complete a mixed value or erase a word boundary.
+function* _escapedRuns(candidate: EncodedCandidate) {
   const raw = candidate.encodedText;
-  function check(start: number, end: number): boolean {
-    if (start === 0 && end === raw.length) return false;
-    return record(_urlCandidate(candidate.start + start, raw.slice(start, end)));
-  }
+  const part = (start: number, end: number) =>
+    _urlCandidate(candidate.start + start, raw.slice(start, end));
 
   let previousEnd = 0;
   for (const match of raw.matchAll(/((?:%[0-9A-Fa-f]{2})+)[\w.@-]*/g)) {
@@ -1218,10 +1280,12 @@ function _checkEscapedRuns(
     let left = start;
     while (left > previousEnd && raw[left - 1] !== '+') left--;
     previousEnd = end;
-    if (match[1].length < 9) continue;
-    if (right > end && check(start, right)) continue;
-    if (left < start && check(left, end)) continue;
-    check(start, end);
+    if (match[1].length < 9 || (start === 0 && end === raw.length)) continue;
+    yield {
+      run: part(start, end),
+      suffix: right > end && (start > 0 || right < raw.length) ? part(start, right) : undefined,
+      prefix: left < start && (left > 0 || end < raw.length) ? part(left, end) : undefined,
+    };
   }
 }
 

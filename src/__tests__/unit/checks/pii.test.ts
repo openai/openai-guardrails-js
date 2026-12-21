@@ -299,6 +299,35 @@ describe('pii guardrail', () => {
       expect(result.info.checked_text).toBe('?ref=<US_SSN_ENCODED>_and_<IP_ADDRESS_ENCODED>');
       expect(result.info.detected_entities).toEqual({ US_SSN: [ssn], IP_ADDRESS: [ip] });
     });
+
+    it.each([
+      [`ssn_${ssn}+${ip}`, 'ssn_<US_SSN_ENCODED>+<IP_ADDRESS_ENCODED>'],
+      [`${ssn}+ip_${ip}`, '<US_SSN_ENCODED>+ip_<IP_ADDRESS_ENCODED>'],
+    ])('recovers an entity hidden by a label in %s', async (value, masked) => {
+      const result = await pii({}, `?ref=${value}`, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(`?ref=${masked}`);
+      expect(result.info.detected_entities).toEqual({ US_SSN: [ssn], IP_ADDRESS: [ip] });
+    });
+
+    it.each(['', '_end'])(
+      'recovers both entities in a contiguous run with an encoded space and suffix %j',
+      async (suffix) => {
+        const run = `${ssn}%20${ip}`;
+        const result = await pii({}, `?ref=ssn_${run}${suffix}`, config);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe(`?ref=ssn_<IP_ADDRESS_ENCODED>${suffix}`);
+        expect(result.info.detected_entities).toEqual({ US_SSN: [run], IP_ADDRESS: [run] });
+      }
+    );
+
+    it('retains the full mixed email when a run matches only its suffix', async () => {
+      const value = `ssn_${ssn}+al%69%63%65%40example.org`;
+      const result = await pii({}, `?ref=${value}`, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('?ref=<EMAIL_ADDRESS_ENCODED>');
+      expect(result.info.detected_entities).toEqual({ US_SSN: [ssn], EMAIL_ADDRESS: [value] });
+    });
   });
 
   describe.each([false, true])('email detection with block=%s', (block) => {
