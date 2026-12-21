@@ -588,13 +588,34 @@ function _detections(readings: PiiReading[], encoded: boolean) {
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
   const covered = new Map<string, number>();
+  let locationSpaces: { first: number; last: number } | undefined;
 
   function record(start: number, end: number, entities: string[], boundary: boolean) {
     const value = readings[0].text.slice(start, end);
     let preferred: string | undefined;
     for (const entity of entities) {
-      if (boundary && (covered.get(entity) ?? 0) >= end) continue;
-      if (readings.length > 1) covered.set(entity, Math.max(end, covered.get(entity) ?? 0));
+      const coveredEnd = covered.get(entity) ?? 0;
+      if (boundary && coveredEnd >= end) {
+        // Clients join text parts with a space but mask each separately.
+        // A greedy location may contain individual addresses. Keep their
+        // mappings without reporting fragments of a split word.
+        if (
+          entity === PIIEntity.LOCATION &&
+          locationSpaces &&
+          (start > locationSpaces.first || end <= locationSpaces.last)
+        ) {
+          mapping[entity].add(value.trim());
+        }
+        continue;
+      }
+      if (readings.length > 1 && end > coveredEnd) {
+        covered.set(entity, end);
+        if (!encoded && entity === PIIEntity.LOCATION) {
+          const first = value.indexOf(' ');
+          locationSpaces =
+            first < 0 ? undefined : { first: start + first, last: start + value.lastIndexOf(' ') };
+        }
+      }
       (mapping[entity] ??= new Set()).add(encoded ? value : value.trim());
       preferred ??= entity;
     }

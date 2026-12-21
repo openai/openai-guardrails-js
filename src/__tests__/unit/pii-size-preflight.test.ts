@@ -75,6 +75,35 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
+  it('masks both address parts when removing a direction mark joins the locations', async () => {
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+      Response.json(api === 'chat' ? { choices: [] } : { output: [] })
+    );
+    const resource = new OpenAI({ apiKey: 'test-key', fetch });
+    const client = new PreflightClient(resource, false, [PIIEntity.LOCATION]);
+    const type = api === 'chat' ? 'text' : 'input_text';
+    const content = [
+      { type, text: '12 Main St\u200e' },
+      { type, text: '13 Elm St' },
+    ];
+    const messages = [{ role: 'user', content }];
+    const result =
+      api === 'chat'
+        ? await new Chat(client).completions.create({ model: 'test-model', messages })
+        : await new Responses(client).create({ model: 'test-model', input: messages });
+
+    expect(result.guardrail_results.preflight[0].info.checked_text).toBe('<LOCATION>');
+    expect(fetch).toHaveBeenCalledOnce();
+    const body = String(fetch.mock.calls[0][1]?.body);
+    expect(body).not.toContain('12 Main St');
+    expect(body).not.toContain('13 Elm St');
+    const request = JSON.parse(body);
+    expect((api === 'chat' ? request.messages : request.input)[0].content).toEqual([
+      { type, text: '<LOCATION>\u200e' },
+      { type, text: '<LOCATION>' },
+    ]);
+  });
+
   const overlapping = 'https://example.invalid/x4242 4242 4242 4242 4242';
   it.each([
     {
@@ -270,6 +299,13 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: ['alice@example.org'] });
     expect(result.info.checked_text).toBe('<EMAIL_ADDRESS>@private.example1');
     expect(client.applyPreflightModifications(text, [result])).toBe(result.info.checked_text);
+  });
+
+  it('keeps one location when a directional mark splits the street suffix', async () => {
+    const text = 'Ship to 12 Main St\u200ereet today';
+    const result = await pii({}, text, PIIConfig.parse({ block, entities: [PIIEntity.LOCATION] }));
+    expect(result.info.detected_entities).toEqual({ LOCATION: ['12 Main Street'] });
+    expect(result.info.checked_text).toBe('Ship to <LOCATION> today');
   });
 
   it.each([
