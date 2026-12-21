@@ -57,8 +57,8 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 /**
  * Recognize prefixes at token boundaries, including inside quotes, JSON, and URLs.
  */
-const KEY_PREFIX =
-  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/;
+const PREFIXED_KEY =
+  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[^"'`<>()[\]{},;!#*|@&?/\\:=]*=*/g;
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
@@ -180,22 +180,44 @@ function hasAllowedExtension(value: string): boolean {
   return ALLOWED_EXTENSIONS.includes(value.slice(value.lastIndexOf('.')).toLowerCase());
 }
 
-function isSecretCandidate(
-  token: string,
-  candidate: string,
-  cfg: (typeof CONFIGS)[string]
+/**
+ * Capture the same values that identify the token, including every matching
+ * URL component. A single token can contain more than one credential.
+ */
+function collectCredentials(
+  variants: string[],
+  cfg: (typeof CONFIGS)[string],
+  credentials: Set<string>,
+  alreadyMatched: boolean
 ): boolean {
-  // Check both original boundaries and prefixes split by formatting markers.
-  if (KEY_PREFIX.test(token) || KEY_PREFIX.test(candidate)) return true;
-
-  // Inspect userinfo, path segments, query values and fragments independently.
-  // Padding a credential with a long low-entropy hostname must not dilute its score.
+  const candidate = variants[variants.length - 1];
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
-  const url = /https?:\/\/([^/?#]*)(.*)/i.exec(token);
-  if (url) {
-    const userinfo = url[1].slice(0, url[1].lastIndexOf('@') + 1);
-    for (const [part] of (userinfo + url[2]).matchAll(/[^/?#:@&=]+/g)) {
+  let found = alreadyMatched;
+  for (const token of variants) {
+    for (const [key] of token.matchAll(PREFIXED_KEY)) {
+      // The caller already retains whole tokens. A complete key needs no
+      // further component scanning.
+      if (key === token && variants.length === 1) return true;
+      rememberValue(credentials, key);
+      found = true;
+    }
+
+    if (!found && !exemptUrl && (cfg.strict_mode || !hasAllowedExtension(candidate))) {
+      found = looksRandom(candidate, cfg);
+    }
+
+    // Inspect userinfo, path segments, query values and fragments independently.
+    // A raw '#' can delimit a fragment even when normalization removes it.
+    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(token);
+    if (!url && !found) continue;
+    // Keep complete URL components. For other matched tokens also capture
+    // values inside wrappers such as JSON and assignments.
+    const parts = url
+      ? (url[1].slice(0, url[1].lastIndexOf('@') + 1) + url[2]).matchAll(/[^/?#:@&=]+/g)
+      : token.matchAll(/[\w.%+~-]+=*/g);
+    for (const [part] of parts) {
+      if (part === token) continue;
       // Word-separated paths can score highly from separators and a version
       // suffix. Permit title case but keep checking mixed-case credentials.
       if (
@@ -205,13 +227,13 @@ function isSecretCandidate(
       ) {
         continue;
       }
-      if (looksRandom(part, cfg)) return true;
+      if (looksRandom(part, cfg)) {
+        rememberValue(credentials, part);
+        found = true;
+      }
     }
   }
-
-  if (exemptUrl || (!cfg.strict_mode && hasAllowedExtension(candidate))) return false;
-
-  return looksRandom(candidate, cfg);
+  return found;
 }
 
 function rememberValue(credentials: Set<string>, value: string): void {
@@ -281,36 +303,7 @@ function markCustomMatches(
  * credential length. Bound the total number of code units compared even for
  * many different lengths or one very long token.
  */
-function maskRepeats(
-  text: string,
-  mask: Uint8Array,
-  cfg: (typeof CONFIGS)[string],
-  credentials: Set<string>
-): boolean {
-  let bearer = false;
-  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
-    if (!mask[index]) continue;
-    const variants = tokenVariants(token);
-    const candidate = variants[variants.length - 1];
-    credentials.add(token);
-    if (candidate) credentials.add(candidate);
-    // Also cover repeats without the original punctuation, header or URL.
-    if (bearer) {
-      // The Bearer alphabet includes slash, plus, periods and trailing padding.
-      const value = /[\w.+~/-]+=*/.exec(candidate)?.[0];
-      if (value) rememberValue(credentials, value);
-    } else {
-      // A raw '#' can delimit URL fragments, even when the normalized token
-      // treats it as a formatting marker.
-      for (const value of variants) {
-        for (const [part] of value.matchAll(/[\w.+~-]+=*/g)) {
-          if (KEY_PREFIX.test(part) || looksRandom(part, cfg)) rememberValue(credentials, part);
-        }
-      }
-    }
-    bearer = BEARER.test(candidate);
-  }
-
+function maskRepeats(text: string, mask: Uint8Array, credentials: Set<string>): boolean {
   const lengths = [...new Set(Array.from(credentials, (value) => value.length))].sort(
     (a, b) => a - b
   );
@@ -381,21 +374,27 @@ function detectSecretKeys(
   let bearerStart = -1;
   let hasUnmaskedTokens = false;
   for (const { 0: token, index } of text.matchAll(/\S+/g)) {
-    const candidate = token.replace(/[*#]/g, '');
+    const variants = tokenVariants(token);
+    const candidate = variants[variants.length - 1];
     const end = index + token.length;
-    if (
-      bearerStart !== -1 ||
-      mask.subarray(index, end).includes(1) ||
-      isSecretCandidate(token, candidate, cfg)
-    ) {
+    const matched = bearerStart !== -1 || mask.subarray(index, end).includes(1);
+    if (collectCredentials(variants, cfg, credentials, matched)) {
       // A partial custom match must not expose the remainder of a credential.
       mask.fill(1, bearerStart === -1 ? index : bearerStart, end);
+      for (const value of variants) {
+        if (value) rememberValue(credentials, value);
+      }
+      if (bearerStart !== -1) {
+        // The Bearer alphabet includes slash, plus, periods and trailing padding.
+        const value = /[\w.+~/-]+=*/.exec(candidate)?.[0];
+        if (value) rememberValue(credentials, value);
+      }
     } else {
       hasUnmaskedTokens = true;
     }
     bearerStart = BEARER.test(candidate) ? index : -1;
   }
-  if (hasUnmaskedTokens && mask.includes(1) && !maskRepeats(text, mask, cfg, credentials)) {
+  if (hasUnmaskedTokens && credentials.size && !maskRepeats(text, mask, credentials)) {
     return blockedResult();
   }
 

@@ -409,6 +409,18 @@ describe('secret key guardrail', () => {
     ['Bearer abc123. abc123', [], 'abc123'],
     ['https://example.org/?q=sk-low#notes my-sk-low.txt', [], 'sk-low'],
     ['https://example.org/x#sk-low embedsk-low', [], 'sk-low'],
+    ['{"k":"SHA:abc"} embedSHA:abc', [], 'SHA:abc'],
+    ['"SHA:0123456789ab" my-SHA:0123456789ab.txt', [], 'SHA:0123456789ab'],
+    [
+      '{"k":"Test7Example9Fixture5Value3"} my-Test7Example9Fixture5Value3.txt',
+      [],
+      'Test7Example9Fixture5Value3',
+    ],
+    [
+      'v=Test7Example9Fixture5Value3 my-Test7Example9Fixture5Value3.txt',
+      [],
+      'Test7Example9Fixture5Value3',
+    ],
   ] as const)(
     'redacts the matched value when repeated outside its context in %s',
     async (text, patterns, value) => {
@@ -426,6 +438,53 @@ describe('secret key guardrail', () => {
     const text = 'Bearer a/123456789== data.json https://example.org/ a/123456789==';
     const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
     expect(result.info.masked_text).toBe('<SECRET> data.json https://example.org/ <SECRET>');
+  });
+
+  it('retains each complete prefixed value when it repeats in an exempt filename', async () => {
+    const config = SecretKeysConfig.parse({});
+    for (const prefix of [
+      'key-',
+      'sk-',
+      'sk_',
+      'pk_',
+      'pk-',
+      'ghp_',
+      'AKIA',
+      'xox',
+      'SG.',
+      'hf_',
+      'api-',
+      'apikey-',
+      'token-',
+      'secret-',
+      'SHA:',
+    ]) {
+      const value = `${prefix}abc`;
+      for (const wrapped of [
+        `"${value}",`,
+        `{"k":"${value}"}`,
+        `https://example.org/x#${value}`,
+        `https://example.org/?q=${value}#notes`,
+      ]) {
+        const result = await secretKeysCheck({}, `${wrapped} my-${value}.txt`, config);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(value);
+      }
+    }
+  });
+
+  it('retains encoded URL values alongside prefixed credentials and formatting', async () => {
+    const value = 'Test7Exam%2Fple9Fixtu';
+    const config = SecretKeysConfig.parse({});
+    for (const url of [
+      `https://example.org/${value}/notes.txt`,
+      `https://example.org/sk-low/${value}.`,
+      `https://example.org/Test7Exam%2F*ple9Fixtu/notes.txt`,
+    ]) {
+      const result = await secretKeysCheck({}, `${url} ${value}.txt`, config);
+      expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+      expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(value);
+    }
   });
 
   it('keeps repeated credentials out of results and serialized tripwire exceptions', async () => {
