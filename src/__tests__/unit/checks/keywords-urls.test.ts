@@ -358,6 +358,152 @@ describe('UrlsConfig', () => {
 
 describe('urls guardrail', () => {
   it.each([
+    ['https://[::]', '[::]'],
+    ['https:\\\\[2001:db8::1]\\docs', '[2001:db8::1]/docs'],
+    ['https://[2001:db8::1]:8443/docs', 'https://[2001:db8:0:0::1]:8443/docs'],
+    ['//[2001:db8::1]/docs', 'https://[2001:db8::1]/docs'],
+    ['//localhost/docs', 'localhost'],
+    ['//3221225985/docs', '192.0.2.1'],
+    ['//0300.0.2.1/docs', '192.0.2.0/24'],
+    ['//0xc0000201/docs', '192.0.2.1'],
+    ['//example.test/docs?next=https://nested.test', 'https://example.test/docs'],
+  ])('checks the entire destination of %s against %s', async (candidate, entry) => {
+    for (const allow of [false, true]) {
+      const result = await urls(
+        {},
+        `See <${candidate}>`,
+        UrlsConfig.parse({ url_allow_list: allow ? [entry] : [] })
+      );
+      expect(result.tripwireTriggered).toBe(!allow);
+      expect(result.info.detected).toEqual([candidate]);
+      expect(result.info[allow ? 'allowed' : 'blocked']).toEqual([candidate]);
+    }
+  });
+
+  it.each(['javascript:[', 'javascript:[1]', 'javascript:[alert(1)]'])(
+    'enforces the scheme before a bracketed payload in %s',
+    async (candidate) => {
+      const result = await urls({}, candidate, UrlsConfig.parse({}));
+      expect(result.info.blocked_reasons).toEqual([`${candidate}: Blocked scheme: javascript`]);
+    }
+  );
+
+  it('keeps the IPv6 closing bracket before sentence punctuation', async () => {
+    const result = await urls(
+      {},
+      'See https://[2001:db8::1], then //[2001:db8::1]:8443.',
+      UrlsConfig.parse({ url_allow_list: ['[2001:db8::1]'] })
+    );
+    expect(result.info.allowed).toEqual(['https://[2001:db8::1]', '//[2001:db8::1]:8443']);
+  });
+
+  it.each(['https://', '//'])('enforces IPv6 restrictions with prefix %s', async (prefix) => {
+    const candidates = [
+      '[2001:db8::2]:8443/docs',
+      '[2001:db8::1]:8444/docs',
+      '[2001:db8::1]:8443/other',
+      'reader@[2001:db8::1]:8443/docs',
+    ].map((host) => prefix + host);
+    const result = await urls(
+      {},
+      candidates.join(' '),
+      UrlsConfig.parse({ url_allow_list: ['https://[2001:db8::1]:8443/docs'] })
+    );
+    expect(result.info.blocked).toEqual(candidates);
+  });
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the canonical path after backslashes in %s',
+    async (host) => {
+      const allowed = `${host}\\docs\\guide`;
+      const blocked = [
+        `${host}/docs\\..\\other`,
+        `${host}/docs\\%2e%2e/other`,
+        `${host}/docs/[foo]\\..\\..\\other`,
+      ];
+      const result = await urls(
+        {},
+        [allowed, ...blocked].join(' '),
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] })
+      );
+      expect(result.info.allowed).toEqual([allowed]);
+      expect(result.info.blocked).toEqual(blocked);
+    }
+  );
+
+  it.each([
+    '[first](https://example.test/docs)[second](https://[2001:db8::1])',
+    'https://example.test/docs,//[2001:db8::1]',
+    '//example.test/docs,https://[2001:db8::1]',
+    'mailto:user@example.test,//[2001:db8::1]',
+  ])('keeps adjacent links separate in %s', async (text) => {
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['example.test'], allowed_schemes: ['mailto', 'https'] })
+    );
+    expect(result.info.allowed).toHaveLength(1);
+    expect(result.info.blocked).toEqual([expect.stringContaining('//[2001:db8::1]')]);
+  });
+
+  it('checks long slash runs before a path segment', async () => {
+    const candidate = `https://example.test/docs${'/'.repeat(100000)}guide`;
+    const result = await urls(
+      {},
+      candidate,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.allowed).toEqual([candidate]);
+  });
+
+  it.each(['192.0.2.1', '192.0.2.0/24', '0.0.0.0/32', '0.0.0.0/0'])(
+    'never matches a DNS name against IPv4 rule %s',
+    async (entry) => {
+      const candidates = [
+        'https://192.0.2.1e0',
+        'https://192.a.2.1e0',
+        'https://192.0.2.test',
+        'https://192.0.example.',
+        '192.0.2.1e0',
+        '192.0.2.1-attacker',
+      ];
+      const result = await urls(
+        {},
+        candidates.join(' '),
+        UrlsConfig.parse({ url_allow_list: [entry], allow_subdomains: true })
+      );
+      expect(result.info.blocked).toEqual(candidates);
+    }
+  );
+
+  it('matches four-label DNS names as domains', async () => {
+    const result = await urls(
+      {},
+      'https://a.b.example.test https://sub.a.b.example.test',
+      UrlsConfig.parse({ url_allow_list: ['a.b.example.test'], allow_subdomains: true })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+  });
+
+  it.each(['a-', 'a.'])('scans past long invalid hostnames made of %s', async (label) => {
+    const result = await urls(
+      {},
+      `${label.repeat(100000)}.1 example.test/path`,
+      UrlsConfig.parse({})
+    );
+    expect(result.info.blocked).toEqual(['example.test/path']);
+  });
+
+  it('leaves prose, punctuation and division alone', async () => {
+    const result = await urls(
+      {},
+      'See [section 1]. Use 6//2 or 6 // 2. ////',
+      UrlsConfig.parse({})
+    );
+    expect(result.info.detected).toEqual([]);
+  });
+
+  it.each([
     'mailto:user@example.com',
     "mailto:'user'@example.com",
     'MAILTO:local',
@@ -497,6 +643,7 @@ describe('urls guardrail', () => {
   );
 
   it.each([
+    ['', 'https'],
     ['-', 'https'],
     ['+', 'https'],
     [' ', 'https'],

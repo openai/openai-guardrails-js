@@ -39,6 +39,14 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.info?.allowed).toContain('https://example.com/help');
   });
 
+  it.each([
+    ['ht\ttps:', '//[2001:db8::1]'],
+    ['java\nscript:', '[1]'],
+  ])('rejects ambiguous %j before brackets', async (prefix, suffix) => {
+    const result = await urls({}, prefix + suffix, config);
+    expect(result.info.blocked).toContain(prefix);
+  });
+
   it.each(['1', '1.', '+', '-.', '123+.-'])(
     'preserves the existing URL boundary after prefix %j',
     async (leading) => {

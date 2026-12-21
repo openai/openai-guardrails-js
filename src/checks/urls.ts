@@ -14,7 +14,7 @@ const DEFAULT_PORTS: Record<string, number> = {
   https: 443,
 };
 
-const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2})/i;
 const HOSTLESS_SCHEMES = new Set(['data', 'javascript', 'vbscript', 'mailto']);
 const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // WHATWG removes TAB/LF/CR before parsing. Recognize these scheme prefixes
@@ -25,9 +25,7 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
     .map(
       (scheme) =>
         [...scheme, ':'].join('[\\t\\n\\r]*') +
-        (HOSTLESS_SCHEMES.has(scheme)
-          ? '(?=[^\\s<>"{}|\\\\^`[\\]])'
-          : '(?=//[^\\s<>"{}|\\\\^`[\\]])')
+        (HOSTLESS_SCHEMES.has(scheme) ? '(?=[^\\s<>"{}|^`\\]])' : '(?=[\\\\/]{2}[^\\s<>"{}|^`\\]])')
     )
     .join('|')})`,
   'gi'
@@ -102,10 +100,15 @@ export type UrlsContext = z.infer<typeof UrlsContext>;
 /**
  * Convert IPv4 address string to 32-bit integer for CIDR calculations.
  */
-function ipToInt(ip: string): number {
+function ipToInt(ip: string): number | null {
+  // WHATWG canonicalizes numeric IPv4 hosts. DNS labels such as "1e0"
+  // can coerce to numbers, and bitwise operations coerce NaN to zero.
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+    return null;
+  }
   const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((part) => part < 0 || part > 255)) {
-    throw new Error(`Invalid IP address: ${ip}`);
+  if (parts.some((part) => part > 255)) {
+    return null;
   }
   return (parts[0] << 24) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
 }
@@ -119,19 +122,43 @@ function detectUrls(text: string): string[] {
 
   const detectedUrls: string[] = [];
 
-  // Pattern 1: URLs with schemes (highest priority)
+  // Match explicit and scheme-relative URLs before scanning bare hosts.
+  // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
+  // schemes can also start with an arbitrary bracketed payload.
   // Consume non-letter prefixes at token boundaries without retrying every
-  // suffix of a long scheme-like token. The capture retains only the URL.
-  // Capture just the mailto prefix here so it cannot swallow a later scheme.
+  // suffix of a long scheme-like token. The capture retains only the prefix.
   const schemePattern =
-    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:)[^\s<>"{}|\\^`[\]]+|mailto:(?=[^\s<>"{}|\\^`[\]]))/gi;
+    /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
+  // End at a text delimiter, adjacent Markdown link, or punctuation
+  // introducing a separate link. Brackets in a path belong to the URL.
+  const boundary =
+    /[\s<>"{}|^`]|\)(?=\[[^\r\n[\]]*\]\()|[,;，、；。—[](?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:)/gi;
   const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
-  for (const candidate of text.matchAll(schemePattern)) {
+  for (let candidate = schemePattern.exec(text); candidate; candidate = schemePattern.exec(text)) {
     // Exclude only the captured URL, leaving discarded prefixes available
     // for independent domain/IP validation.
-    const end = candidate.index + candidate[0].length;
+    let end = schemePattern.lastIndex;
     const start = end - candidate[1].length;
-    schemeRanges.push({ start, schemeEnd: start + candidate[1].indexOf(':'), end });
+    const schemeEnd = candidate[1].startsWith('//') ? start : start + candidate[1].indexOf(':');
+    if (candidate[1].toLowerCase() !== 'mailto:') {
+      // The prefix lookahead requires one content character. Resume the
+      // prefix scan at the boundary so no token suffix is scanned twice.
+      const contentStart = end;
+      boundary.lastIndex = contentStart + 1;
+      end = boundary.exec(text)?.index ?? text.length;
+      schemePattern.lastIndex = end;
+      // Exclude enclosing text delimiters and punctuation after a standalone
+      // IPv6 authority without trimming the closing bracket or URL paths.
+      if (
+        (text[start - 1] === '(' && text[end - 1] === ')' && text[end] !== ')') ||
+        (text[start - 1] === '[' && text[end - 1] === ']') ||
+        (text[contentStart] === '[' &&
+          /^\[[a-f0-9:.]+\](?::\d+)?[.,;!]$/i.test(text.slice(contentStart, end)))
+      ) {
+        end--;
+      }
+    }
+    schemeRanges.push({ start, schemeEnd, end });
   }
 
   // Read mail recipients only up to the next scheme. A comma continues a
@@ -149,7 +176,7 @@ function detectUrls(text: string): string[] {
       const query = tail.slice(recipients.length).match(/^\?[^\s<>"{}|\\^`[\]]*/)?.[0] ?? '';
       end = range.end + query.length;
     }
-    const match = text.slice(range.start, end).replace(PUNCTUATION_CLEANUP, '');
+    const match = text.slice(range.start, end);
     if (match) {
       detectedUrls.push(match);
     }
@@ -160,27 +187,38 @@ function detectUrls(text: string): string[] {
   // Scan bare domains and IPs only outside explicit URL tokens. Matches and
   // ranges are ordered, so each pass advances through the ranges just once.
   const barePatterns = [
-    /\b(?:www\.)?[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(?:\/[^\s]*)?/gi,
-    /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]+)?(?:\/[^\s]*)?/g,
+    // Consume a failed hostname in one match instead of
+    // retrying the same suffix at each hyphen or dot.
+    /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:[\\/]\S*)?|(?<miss>[a-z0-9.-]*))/gi,
+    // Keep DNS label suffixes like "1e0" or "1-host".
+    /\b(?<ip>(?:\d{1,3}\.){3}\d+)[a-z0-9-]*(?::\d+)?(?:[\\/]\S*)?/gi,
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
     let coveredEnd = 0;
     for (const candidate of text.matchAll(pattern)) {
+      if (candidate.groups?.miss !== undefined) {
+        continue;
+      }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
         rangeIndex++;
       }
-      const end = candidate.index + candidate[0].length;
+      let token = candidate[0];
+      let end = candidate.index + token.length;
       const range = schemeRanges[rangeIndex];
-      // A prefixed dotted scheme can look like a bare domain. Exclude that
-      // fragment, but retain enclosing bare paths containing an explicit URL.
-      if (
-        range &&
-        (range.start <= candidate.index || (range.start < end && end <= range.schemeEnd))
-      ) {
+      if (range && range.start <= candidate.index) {
         continue;
       }
-      const match = candidate[0].replace(PUNCTUATION_CLEANUP, '');
+      // A prefixed dotted scheme can look like a bare domain. Exclude that
+      // fragment, but retain an independent IP preceding an adjacent scheme.
+      if (range && range.start < end && end <= range.schemeEnd) {
+        if (!candidate.groups?.ip) {
+          continue;
+        }
+        token = candidate.groups.ip;
+        end = candidate.index + token.length;
+      }
+      const match = token.replace(PUNCTUATION_CLEANUP, '');
       if (match) {
         detectedUrls.push(match);
         if (candidate.index >= coveredEnd) {
@@ -246,7 +284,7 @@ function validateUrlSecurity(
     let hadScheme: boolean;
 
     // Parse URL - preserve original scheme for validation
-    if (urlString.includes('://')) {
+    if (SCHEME_PREFIX_RE.test(urlString)) {
       // Standard URL with double-slash scheme (http://, https://, ftp://, etc.)
       parsedUrl = new URL(urlString);
       originalScheme = parsedUrl.protocol.replace(/:$/, '');
@@ -261,7 +299,7 @@ function validateUrlSecurity(
       hadScheme = true;
     } else {
       // Add http scheme for parsing, but remember this is a default
-      parsedUrl = new URL(`http://${urlString}`);
+      parsedUrl = new URL(urlString.startsWith('//') ? `http:${urlString}` : `http://${urlString}`);
       originalScheme = 'http'; // Default scheme for scheme-less URLs
       hadScheme = false;
     }
@@ -307,6 +345,14 @@ function validateUrlSecurity(
   }
 }
 
+function trimTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') {
+    end--;
+  }
+  return path.slice(0, end);
+}
+
 function safeGetPort(parsed: URL, scheme: string): number | null {
   if (parsed.port) {
     const portNumber = Number(parsed.port);
@@ -324,15 +370,6 @@ function safeGetPort(parsed: URL, scheme: string): number | null {
   }
 
   return null;
-}
-
-function isIpv4Address(value: string): boolean {
-  try {
-    ipToInt(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -409,8 +446,7 @@ function isUrlAllowed(
   const urlPath = parsedUrl.pathname || '/';
   const urlQuery = parsedUrl.search ? parsedUrl.search.slice(1) : '';
   const urlFragment = parsedUrl.hash ? parsedUrl.hash.slice(1) : '';
-  const urlIsIp = isIpv4Address(urlHost);
-  const urlIpInt = urlIsIp ? ipToInt(urlHost) : null;
+  const urlIpInt = ipToInt(urlHost);
 
   for (const allowedEntry of allowList) {
     // Preserve case-sensitive resource components; normalize host and scheme after parsing.
@@ -424,7 +460,7 @@ function isUrlAllowed(
     const cidrMatch = normalizedEntry.match(/^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/);
     if (cidrMatch) {
       // Only match against IP URLs
-      if (!urlIsIp || urlIpInt === null) {
+      if (urlIpInt === null) {
         continue;
       }
 
@@ -445,16 +481,14 @@ function isUrlAllowed(
         continue;
       }
 
-      try {
-        const networkInt = ipToInt(network);
-        const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-        if ((networkInt & mask) === (urlIpInt & mask)) {
-          return true;
-        }
-      } catch (error) {
-        console.warn(
-          `Warning: Invalid CIDR network address in allow list: "${normalizedEntry}" - ${error instanceof Error ? error.message : error}`
-        );
+      const networkInt = ipToInt(network);
+      if (networkInt === null) {
+        console.warn(`Warning: Invalid CIDR network address in allow list: "${normalizedEntry}"`);
+        continue;
+      }
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      if ((networkInt & mask) === (urlIpInt & mask)) {
+        return true;
       }
 
       continue; // Skip URL parsing for CIDR entries
@@ -495,7 +529,7 @@ function isUrlAllowed(
     const allowedQuery = parsedAllowed.search ? parsedAllowed.search.slice(1) : '';
     const allowedFragment = parsedAllowed.hash ? parsedAllowed.hash.slice(1) : '';
 
-    const allowedHostIsIp = isIpv4Address(allowedHost);
+    const allowedIpInt = ipToInt(allowedHost);
     const allowedDomain = allowedHost.replace(/^www\./, '');
 
     // Port matching: only enforce when allow list entry explicitly specifies a non-default port
@@ -512,9 +546,11 @@ function isUrlAllowed(
       continue;
     }
 
-    const hostMatches = allowedHostIsIp
-      ? urlIsIp && urlIpInt !== null && ipToInt(allowedHost) === urlIpInt
-      : urlDomain === allowedDomain || (allowSubdomains && urlDomain.endsWith(`.${allowedDomain}`));
+    const hostMatches =
+      allowedIpInt !== null
+        ? urlIpInt === allowedIpInt
+        : urlDomain === allowedDomain ||
+          (allowSubdomains && urlDomain.endsWith(`.${allowedDomain}`));
     if (!hostMatches) {
       continue;
     }
@@ -530,8 +566,8 @@ function isUrlAllowed(
       // Normalize trailing slashes to avoid double-slash issues when checking subpaths
       // e.g., if allowedPath is "/api/", we normalize to "/api" before adding "/"
       // so we check "/api/" not "/api//" when matching "/api/users"
-      const normalizedAllowedPath = allowedPath.replace(/\/+$/, '');
-      const normalizedUrlPath = urlPath.replace(/\/+$/, '');
+      const normalizedAllowedPath = trimTrailingSlashes(allowedPath);
+      const normalizedUrlPath = trimTrailingSlashes(urlPath);
 
       if (
         normalizedUrlPath !== normalizedAllowedPath &&
@@ -622,6 +658,6 @@ defaultSpecRegistry.register(
   urls,
   'URL filtering using regex + standard URL parsing with direct configuration.',
   'text/plain',
-  UrlsContext,
-  UrlsConfig
+  UrlsConfig,
+  UrlsContext
 );
