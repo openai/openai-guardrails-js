@@ -227,6 +227,8 @@ describe('secret key guardrail', () => {
         'http://Example123.com',
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
+        'https://example.org/quick-start-guide-v2.html',
+        'https://example.org/example-configuration-v2.json',
         'https://Example123_com',
         'http://a',
         'http://.',
@@ -333,6 +335,9 @@ describe('secret key guardrail', () => {
       const root = `https://${'a'.repeat(120)}.example/`;
       for (const url of [
         `${root}path/${value}/notes.txt`,
+        `${root}${value}.json`,
+        `${root}${value}/quick-start-guide-v2.html`,
+        `${root}sk-example-file-v2.json`,
         `${root}sk-low.txt`,
         `${root}?key=${value}`,
         `${root}#${value}`,
@@ -364,6 +369,60 @@ describe('secret key guardrail', () => {
     const result = await secretKeysCheck({}, text, cfg);
     expect(result.info.masked_text).toBe('before <SECRET> and <SECRET> after');
     expect(result.info.detected_secrets).toEqual(['<SECRET>', '<SECRET>']);
+  });
+
+  it('applies custom patterns before exemptions for word-separated file URLs', async () => {
+    const cfg = SecretKeysConfig.parse({ custom_regex: ['quick-start'] });
+    const result = await secretKeysCheck({}, 'https://example.org/quick-start-guide-v2.html', cfg);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.masked_text).toBe('<SECRET>');
+  });
+
+  it('blocks unmaskable full-text assertions and preserves token assertions', async () => {
+    const fullText = await secretKeysCheck(
+      {},
+      'label abc123',
+      SecretKeysConfig.parse({
+        custom_regex: ['(?=label\\s+abc\\d+)'],
+      })
+    );
+    expect(fullText.tripwireTriggered).toBe(true);
+    expect(fullText.info.error).toBeDefined();
+    expect(fullText.info.masked_text).toBe('<SECRET>');
+
+    const token = await secretKeysCheck(
+      {},
+      'abc123 safe abc456',
+      SecretKeysConfig.parse({
+        custom_regex: ['^(?=abc\\d+)'],
+      })
+    );
+    expect(token.info.masked_text).toBe('<SECRET> safe <SECRET>');
+    expect(token.info.error).toBeUndefined();
+  });
+
+  it.each([
+    ['label=abc123 abc123', ['(?<=label=)abc\\d+'], 'abc123'],
+    ['label plain123, plain123', ['label\\s+\\w+'], 'plain123'],
+    ['label "plain123," plain123', ['label\\s+\\S+'], 'plain123'],
+    ['Bearer abc123. abc123', [], 'abc123'],
+  ] as const)(
+    'redacts the matched value when repeated outside its context in %s',
+    async (text, patterns, value) => {
+      const result = await secretKeysCheck(
+        {},
+        text,
+        SecretKeysConfig.parse({ custom_regex: patterns })
+      );
+      expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+      expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(value);
+    }
+  );
+
+  it('keeps slash and padding inside the Bearer credential when finding repeats', async () => {
+    const text = 'Bearer a/123456789== data.json https://example.org/ a/123456789==';
+    const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
+    expect(result.info.masked_text).toBe('<SECRET> data.json https://example.org/ <SECRET>');
   });
 
   it('keeps repeated credentials out of results and serialized tripwire exceptions', async () => {

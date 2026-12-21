@@ -176,6 +176,10 @@ function looksRandom(s: string, cfg: (typeof CONFIGS)[string]): boolean {
   return diversity >= cfg.min_diversity && entropy(s) >= cfg.min_entropy;
 }
 
+function hasAllowedExtension(value: string): boolean {
+  return ALLOWED_EXTENSIONS.includes(value.slice(value.lastIndexOf('.')).toLowerCase());
+}
+
 function isSecretCandidate(
   token: string,
   candidate: string,
@@ -186,42 +190,78 @@ function isSecretCandidate(
 
   // Inspect userinfo, path segments, query values and fragments independently.
   // Padding a credential with a long low-entropy hostname must not dilute its score.
+  const exemptUrl =
+    !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   const url = /https?:\/\/([^/?#]*)(.*)/i.exec(token);
   if (url) {
     const userinfo = url[1].slice(0, url[1].lastIndexOf('@') + 1);
     for (const [part] of (userinfo + url[2]).matchAll(/[^/?#:@&=]+/g)) {
+      // Ordinary word-separated file paths can score highly from separators
+      // and a version suffix. Do not exempt arbitrary keys with an extension.
+      if (
+        exemptUrl &&
+        hasAllowedExtension(part) &&
+        /^[a-z]+(?:[-_][a-z]+)+(?:[-_]v?\d+)?\.[a-z]+$/.test(part)
+      ) {
+        continue;
+      }
       if (looksRandom(part, cfg)) return true;
     }
   }
 
-  if (!cfg.strict_mode) {
-    if (/^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate)) return false;
-    const suffix = candidate.slice(candidate.lastIndexOf('.')).toLowerCase();
-    if (ALLOWED_EXTENSIONS.includes(suffix)) return false;
-  }
+  if (exemptUrl || (!cfg.strict_mode && hasAllowedExtension(candidate))) return false;
 
   return looksRandom(candidate, cfg);
+}
+
+function rememberValue(credentials: Set<string>, value: string): void {
+  credentials.add(value);
+  // A repeated value can appear without quotes or sentence punctuation.
+  let start = 0;
+  let end = value.length;
+  while (start < end && /["'`(<{[]/.test(value[start])) start++;
+  while (end > start && /["'`)>}\].,;:!?]/.test(value[end - 1])) end--;
+  if (start < end && (start > 0 || end < value.length)) credentials.add(value.slice(start, end));
 }
 
 /**
  * Run the full custom scan under one deadline. Only fixed code runs in the VM.
  * Patterns and input are data, never script source.
  */
-function markCustomMatches(text: string, patterns: string[], mask: Uint8Array): void {
-  const regexes = patterns.map((source) => new RegExp(source));
+function markCustomMatches(
+  text: string,
+  patterns: string[],
+  mask: Uint8Array,
+  credentials: Set<string>
+): boolean {
   for (const source of patterns) {
-    for (const match of text.matchAll(new RegExp(source, 'g'))) {
+    const regex = new RegExp(source, 'g');
+    const zeroWidth = new Set<number>();
+    for (const match of text.matchAll(regex)) {
+      if (!match[0]) {
+        zeroWidth.add(match.index);
+        continue;
+      }
+      // Record the actual match before expanding it to whole tokens.
+      for (const [value] of match[0].matchAll(/\S+/g)) rememberValue(credentials, value);
       mask.fill(1, match.index, match.index + match[0].length);
     }
-  }
 
-  // Preserve anchored patterns and marker normalization for individual tokens.
-  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
-    const candidate = token.replace(/[*#]/g, '');
-    if (regexes.some((regex) => regex.test(candidate))) {
-      mask.fill(1, index, index + token.length);
+    // Preserve anchored patterns and marker normalization for individual tokens.
+    for (const { 0: token, index } of text.matchAll(/\S+/g)) {
+      const candidate = token.replace(/[*#]/g, '');
+      let matched = false;
+      for (const match of candidate.matchAll(regex)) {
+        matched = true;
+        if (match[0]) rememberValue(credentials, match[0]);
+        else if (candidate === token) zeroWidth.delete(index + match.index);
+      }
+      if (matched) mask.fill(1, index, index + token.length);
     }
+    // A full-text assertion alone gives no safe span to redact.
+    if (zeroWidth.size) return false;
   }
+  return true;
 }
 
 /**
@@ -230,8 +270,12 @@ function markCustomMatches(text: string, patterns: string[], mask: Uint8Array): 
  * credential length. Bound the total number of code units compared even for
  * many different lengths or one very long token.
  */
-function maskRepeats(text: string, mask: Uint8Array, cfg: (typeof CONFIGS)[string]): boolean {
-  const credentials = new Set<string>();
+function maskRepeats(
+  text: string,
+  mask: Uint8Array,
+  cfg: (typeof CONFIGS)[string],
+  credentials: Set<string>
+): boolean {
   let bearer = false;
   for (const { 0: token, index } of text.matchAll(/\S+/g)) {
     if (!mask[index]) continue;
@@ -239,8 +283,14 @@ function maskRepeats(text: string, mask: Uint8Array, cfg: (typeof CONFIGS)[strin
     credentials.add(token);
     if (candidate) credentials.add(candidate);
     // Also cover repeats without the original punctuation, header or URL.
-    for (const [part] of candidate.matchAll(/[\w.+~-]+=*/g)) {
-      if (bearer || KEY_PREFIX.test(part) || looksRandom(part, cfg)) credentials.add(part);
+    if (bearer) {
+      // The Bearer alphabet includes slash, plus, periods and trailing padding.
+      const value = /[\w.+~/-]+=*/.exec(candidate)?.[0];
+      if (value) rememberValue(credentials, value);
+    } else {
+      for (const [part] of candidate.matchAll(/[\w.+~-]+=*/g)) {
+        if (KEY_PREFIX.test(part) || looksRandom(part, cfg)) rememberValue(credentials, part);
+      }
     }
     bearer = BEARER.test(candidate);
   }
@@ -275,7 +325,7 @@ function blockedResult(): GuardrailResult {
       guardrail_name: 'Secret Keys',
       detected_secrets: [],
       masked_text: MASK,
-      error: 'Secret Keys scan could not complete within its limits',
+      error: 'Secret Keys could not safely complete the scan',
     },
   };
 }
@@ -291,19 +341,22 @@ function detectSecretKeys(
 
   // One byte per UTF-16 code unit lets overlapping matches share a single mask.
   const mask = new Uint8Array(text.length);
+  const credentials = new Set<string>();
   if (customRegex?.length) {
     if (!validPatterns(customRegex)) return blockedResult();
     try {
-      runInNewContext(
-        'markCustomMatches(text, patterns, mask)',
+      const complete = runInNewContext(
+        'markCustomMatches(text, patterns, mask, credentials)',
         {
           markCustomMatches,
           text,
           patterns: customRegex,
           mask,
+          credentials,
         },
         { timeout: PATTERN_TIMEOUT_MS }
       );
+      if (!complete) return blockedResult();
     } catch {
       return blockedResult();
     }
@@ -326,8 +379,9 @@ function detectSecretKeys(
     }
     bearerStart = BEARER.test(candidate) ? index : -1;
   }
-  if (hasUnmaskedTokens && mask.includes(1) && !maskRepeats(text, mask, cfg))
+  if (hasUnmaskedTokens && mask.includes(1) && !maskRepeats(text, mask, cfg, credentials)) {
     return blockedResult();
+  }
 
   const secrets: string[] = [];
   const parts: string[] = [];

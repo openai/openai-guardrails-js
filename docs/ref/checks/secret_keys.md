@@ -26,14 +26,18 @@ text.
   up to 1,024 UTF-16 code units each. Invalid or oversized configurations
   fail validation. Patterns run against the full input and individual
   whitespace-delimited tokens, so patterns such as `"label\\s+\\w+"` can
-  span words and anchored token patterns still work.
+  span words and anchored token patterns still work. A zero-width assertion
+  that matches only across tokens blocks the scan and masks the entire input
+  because it gives no range to redact.
 
 ## Implementation Notes
 
 The check recognizes known prefixes inside common punctuation, quotes, JSON
 and Markdown. It matches `Bearer` and the following token across whitespace.
 For HTTP and HTTPS URLs, the check inspects user information, path segments,
-query values and fragments for random-looking credentials.
+query values and fragments for random-looking credentials. In balanced and
+permissive modes, common word-separated filenames such as
+`quick-start-guide-v2.html` are exempt when they appear in simple URL paths.
 
 In balanced and permissive modes, the filename exemption applies only after
 custom patterns and known key prefixes are checked. A token that starts with
