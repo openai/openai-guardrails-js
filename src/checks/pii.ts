@@ -702,7 +702,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
       const literal = encoded ? value : value.trim();
       const left = encoded ? start : end - value.trimStart().length;
       for (const entity of entities) {
-        if (!mapping[entity] || mapping[entity].has(literal)) continue;
+        if (mapping[entity]?.has(literal)) continue;
         const prior = suppressed.get(literal) ?? {
           starts: new Set<number>(),
           types: new Set<string>(),
@@ -714,7 +714,9 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     }
     if (suppressed.size) {
       for (const value of repeatedPiiLiterals(readings[0].text, suppressed, masks)) {
-        for (const entity of suppressed.get(value)?.types ?? []) mapping[entity].add(value);
+        for (const entity of suppressed.get(value)?.types ?? []) {
+          (mapping[entity] ??= new Set()).add(value);
+        }
       }
     }
     return { mapping, spans };

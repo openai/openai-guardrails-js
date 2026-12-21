@@ -192,6 +192,12 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: '\u2066<EMAIL_ADDRESS>\u2069 / file <EMAIL_ADDRESS>_2025',
     },
     {
+      description: 'the only plaintext email repeated outside an encoded isolate',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      text: '\u2066alice@example.org%20\u2069 / file alice@example.org_2025',
+      expected: '\u2066<EMAIL_ADDRESS>\u2069 / file <EMAIL_ADDRESS>_2025',
+    },
+    {
       description: 'a repeated email before a split between adjacent addresses',
       entities: [PIIEntity.EMAIL_ADDRESS],
       text: 'file alice@example.com_2025 / alice@example.co\u200bm\u200ebob@example.org',
@@ -424,6 +430,14 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069 / <EMAIL_ADDRESS>\u200b<EMAIL_ADDRESS>';
     expect(result.info.checked_text).toBe(expected);
     expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+  });
+
+  it('keeps only the encoded isolate when its plaintext address never repeats', async () => {
+    const text = '\u2066alice@example.org%20\u2069';
+    const result = await pii({}, text, config);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: ['alice@example.org%20'] });
+    expect(result.info.checked_text).toBe('\u2066<EMAIL_ADDRESS_ENCODED>\u2069');
+    expect(client.applyPreflightModifications(text, [result])).toBe('\u2066<EMAIL_ADDRESS>\u2069');
   });
 
   it('keeps a split domain intact before an invalid address', async () => {
