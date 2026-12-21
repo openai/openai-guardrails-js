@@ -104,6 +104,22 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: ['Call+1\u200e', '<PHONE_NUMBER>', 'x<PHONE_NUMBER>y'],
     },
     {
+      description: 'a repeated number at the start of a location continuation',
+      entities: PIIConfig.parse({}).entities,
+      parts: ['Call+1\u200e2125551234 / 12 Main St', '2125551234x567, Boston, MA'],
+      checked: 'Call<PHONE_NUMBER> / <LOCATION>',
+      hidden: ['2125551234', '12 Main St'],
+      expected: ['Call<PHONE_NUMBER> / <LOCATION>', '<US_BANK_NUMBER>x567, Boston, MA'],
+    },
+    {
+      description: 'a repeated phone number inside a location spanning both parts',
+      entities: [PIIEntity.PHONE_NUMBER, PIIEntity.LOCATION],
+      parts: ['Call+1\u200e2125551234 / 12 Main St\u200e', 'call 2125551234x56 at 13 Elm St'],
+      checked: 'Call<PHONE_NUMBER> / <LOCATION>',
+      hidden: ['2125551234', '12 Main St', '13 Elm St'],
+      expected: ['Call<PHONE_NUMBER> / <LOCATION>\u200e', 'call <PHONE_NUMBER>x56 at <LOCATION>'],
+    },
+    {
       description: 'independently encoded SSNs in folded Base64',
       entities: [PIIEntity.US_SSN],
       parts: [ssns[0], `${ssns[1]}\u200e${ssns[2]}`],
@@ -900,7 +916,7 @@ it('checks coverage when direct and shared searches emit matches out of start or
     { start: 3, end: 9 },
     { start: 4, end: 6 },
     { start: 11, end: text.length },
-  ];
+  ].map(({ start, end }) => ({ start, end, firstSpace: end, lastSpace: start }));
   expect(repeatedPiiLiterals(text, [long, 'de', 'abcdef', 'efghi'], spans)).toEqual(
     new Set(['abcdef'])
   );

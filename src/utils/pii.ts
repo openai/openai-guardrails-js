@@ -332,9 +332,21 @@ export function piiMatcher(
   return compilePiiMatcher(mappings).find;
 }
 
+export type PiiCoverage = Range & { firstSpace: number; lastSpace: number };
+
+// Clients join parts with spaces but mask each part separately. An outer
+// mask can be split by a part boundary that leaves the inner value intact.
+export function canSplitMask(outer: PiiCoverage, start: number, end: number) {
+  return start > outer.firstSpace || end <= outer.lastSpace;
+}
+
 // Restore a covered literal only if another occurrence needs masking.
 // Scan once per matcher pass without storing a span for every occurrence.
-export function repeatedPiiLiterals(text: string, literals: Iterable<string>, spans: Range[]) {
+export function repeatedPiiLiterals(
+  text: string,
+  literals: Iterable<string>,
+  spans: PiiCoverage[]
+) {
   const mappings = Object.fromEntries(Array.from(literals, (value) => [value, value]));
   const repeated = new Set<string>();
   let index = 0;
@@ -345,7 +357,8 @@ export function repeatedPiiLiterals(text: string, literals: Iterable<string>, sp
     if (end < previousEnd) index = 0;
     previousEnd = end;
     while (index < spans.length && spans[index].end < end) index++;
-    if (index === spans.length || spans[index].start > start) repeated.add(value);
+    const outer = spans[index];
+    if (!outer || outer.start > start || canSplitMask(outer, start, end)) repeated.add(value);
   });
   return repeated;
 }

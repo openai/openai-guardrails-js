@@ -62,9 +62,11 @@ import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
 import {
+  canSplitMask,
   isolatedLabelMatcher,
   maskPii,
   normalizePii,
+  type PiiCoverage,
   type ReplacementSpan,
   repeatedPiiLiterals,
 } from '../utils/pii';
@@ -595,8 +597,8 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     isolated: boolean;
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
-  type Coverage = { end: number; firstSpace: number; lastSpace: number };
-  const covered = new Map<string, Coverage>();
+  const masks: PiiCoverage[] = [];
+  const covered = new Map<string, PiiCoverage>();
   const suppressed = new Map<string, Set<string>>();
 
   function record(
@@ -608,14 +610,13 @@ function _detections(readings: PiiReading[], encoded: boolean) {
   ) {
     const value = readings[0].text.slice(start, end);
     const literal = encoded ? value : value.trim();
-    let coverage: Coverage | undefined;
+    let coverage: PiiCoverage | undefined;
     let preferred: string | undefined;
     for (const entity of entities) {
       const outer = covered.get(entity);
       if (boundary && outer && outer.end >= end) {
-        // Clients join text parts with a space but mask each separately.
         // Retain independent literals without adding a second mask span.
-        if (start > outer.firstSpace || end <= outer.lastSpace) {
+        if (canSplitMask(outer, start, end)) {
           mapping[entity].add(literal);
         } else if (legacy && !mapping[entity].has(literal)) {
           const types = suppressed.get(literal) ?? new Set<string>();
@@ -629,10 +630,12 @@ function _detections(readings: PiiReading[], encoded: boolean) {
         if (!coverage) {
           const first = value.indexOf(' ');
           coverage = {
+            start,
             end,
             firstSpace: first < 0 ? end : start + first,
             lastSpace: first < 0 ? start : start + value.lastIndexOf(' '),
           };
+          masks.push(coverage);
         }
         covered.set(entity, coverage);
       }
@@ -698,7 +701,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     // Clients also replace independently detected literals in larger tokens.
     // Keep a covered legacy value only if it recurs outside an existing mask.
     if (suppressed.size) {
-      for (const value of repeatedPiiLiterals(readings[0].text, suppressed.keys(), spans)) {
+      for (const value of repeatedPiiLiterals(readings[0].text, suppressed.keys(), masks)) {
         for (const entity of suppressed.get(value) ?? []) mapping[entity].add(value);
       }
     }
