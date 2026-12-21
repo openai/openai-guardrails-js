@@ -1612,6 +1612,80 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['%20', '%0D%0A', '%0a', '%09', '%0B', '%0c'])(
+    'checks links after encoded whitespace %s in mail fields',
+    async (separator) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['[::1]/docs', '192.0.2.1/docs'],
+      });
+      for (const first of ['//[::1]/docs/file', '//3221225985/docs/file']) {
+        for (const field of ['body', 'subject=hello&x-doc']) {
+          for (const [target, blocked] of [
+            ['https://evil.test', 'https://evil.test'],
+            ['//[::2]', '//[::2]'],
+            ['java\tscript:1', 'java\tscript:'],
+          ]) {
+            const text = `mailto:user@example.test?${field}=${first}${separator}${target}`;
+            const result = await urls({}, text, config);
+            expect(result.info.allowed).toContain(first);
+            expect(result.info.blocked).toEqual([blocked]);
+          }
+        }
+      }
+    }
+  );
+
+  it('checks repeated links after encoded mail whitespace and preserves the full path', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['[::1]/docs', 'example.test/docs'],
+    });
+    const first = '//[::1]/docs/file';
+    const second = 'https://example.test/docs/file';
+    const body = `${first}%0D%0A${second}%20${first}`;
+    const result = await urls({}, `mailto:?body=${body}&subject=ok`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([body, first, second]));
+
+    const escaped = `${first}%20https://example.test/../../../../private`;
+    const traversal = await urls({}, `mailto:?body=${escaped}`, {
+      ...config,
+      url_allow_list: ['[::1]/docs', 'example.test'],
+    });
+    expect(traversal.info.blocked).toEqual([escaped]);
+  });
+
+  it.each([
+    '//[::1]/private',
+    '//3221225985/private',
+    'https://example.test/private',
+    'example.test/private',
+    'example.test\\private',
+    '192.0.2.1/private',
+  ])('checks %s before the next link changes the path in the same mail field', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+    });
+    const body = `${first}%20https://example.test/../../../docs`;
+    const result = await urls({}, `mailto:?body=${body}`, config);
+    expect(result.info.allowed).toContain(body);
+    expect(result.info.blocked).toEqual([first]);
+  });
+
+  it('keeps encoded whitespace in ordinary paths and nested encoded mail values', async () => {
+    const web = 'https://example.test/docs/file%20https://nested.test';
+    const field = '//example.test/docs/file%20name%26body=https://nested.test';
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: [web, field],
+    });
+    const result = await urls({}, `${web} mailto:?body=${field}`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([web, field]));
+  });
+
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],
@@ -1620,6 +1694,9 @@ describe('urls guardrail', () => {
     const fields = 'x=//[::1]/docs&y=example.test\\docs&'.repeat(1000);
     const result = await urls({}, `mailto:?subject=hi&${fields}body=https://evil.test`, config);
     expect(result.info.blocked).toEqual(['https://evil.test']);
+    const chain = '//[::1]/docs/file%20'.repeat(1000);
+    const repeated = await urls({}, `mailto:?body=${chain}https://evil.test`, config);
+    expect(repeated.info.blocked).toContain('https://evil.test');
   });
 
   it('keeps ampersands in ordinary web queries and encoded mail field values', async () => {
