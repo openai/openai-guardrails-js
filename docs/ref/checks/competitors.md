@@ -38,4 +38,4 @@ Returns a `GuardrailResult` with the following `info` dictionary:
 ```
 
 `matchedKeywords` lists the detected names. Compare `originalKeywords` with
-`sanitizedKeywords` to see how the check normalized the configured names.
+`sanitizedKeywords` to see which trailing punctuation the check removed.

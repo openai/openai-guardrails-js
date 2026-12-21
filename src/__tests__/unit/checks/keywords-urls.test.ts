@@ -29,6 +29,23 @@ describe('keywords guardrail', () => {
     expect((await keywordsCheck({}, 'CCC', { keywords })).tripwireTriggered).toBe(false);
   });
 
+  it('keeps literal matches when a compatibility symbol normalizes to letters', async () => {
+    for (const check of [keywordsCheck, competitorsCheck]) {
+      const config = { keywords: ['Acme™!'] };
+      const literal = await check({}, 'Acme™Pro', config);
+      expect(literal.tripwireTriggered).toBe(true);
+      expect(literal.info.matchedKeywords).toEqual(['Acme™']);
+      const both = await check({}, 'Acme™ AcmeTM', config);
+      expect(both.info.matchedKeywords).toEqual(['Acme™']);
+    }
+  });
+
+  it('scans past long runs of out-of-order combining marks', async () => {
+    const marks = '\u0301'.repeat(60000) + '\u0323'.repeat(60000);
+    const result = await keywordsCheck({}, `A${marks} se\u200bcret`, { keywords: ['secret'] });
+    expect(result.info.matchedKeywords).toEqual(['secret']);
+  });
+
   it('keeps existing word boundaries and deduplicates normalized matches', async () => {
     const result = await keywordsCheck({}, 'x\u200bsecret and pri\u200bvate private', {
       keywords: ['secret', 'private'],

@@ -50,7 +50,22 @@ const isWordChar = (() => {
 })();
 
 function normalizeForMatching(value: string): string {
-  return value.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFKC');
+  // Bound the work of canonical reordering on long runs of combining marks.
+  // Half-width voiced marks also decompose to combining marks. Temporary
+  // combining grapheme joiners separate runs during normalization only.
+  return value
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .replace(/[\p{M}\uFF9E\uFF9F]{30}/gu, '$&\u034F')
+    .normalize('NFKC')
+    .replace(/\u034F/g, '');
+}
+
+function stripTrailingPunctuation(keyword: string): string {
+  let end = keyword.length;
+  while (end > 0 && '.,!?;:'.includes(keyword[end - 1])) {
+    end -= 1;
+  }
+  return keyword.slice(0, end);
 }
 
 export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
@@ -62,18 +77,12 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
   const actualConfig = (config as Record<string, unknown>).config || config;
   const { keywords } = actualConfig as KeywordsConfig;
 
-  // Sanitize keywords by stripping trailing punctuation
-  const sanitizedKeywords = keywords.map((original) => {
-    const keyword = normalizeForMatching(original);
-    let end = keyword.length;
-    // Scan the suffix once instead of retrying a trailing-punctuation regex.
-    while (end > 0 && '.,!?;:'.includes(keyword[end - 1])) {
-      end -= 1;
-    }
-    return keyword.slice(0, end);
-  });
-
-  const keywordEntries = sanitizedKeywords
+  // Keep literal patterns and their original word boundaries alongside normalized forms.
+  const sanitizedKeywords = keywords.map(stripTrailingPunctuation);
+  const normalizedKeywords = keywords.map((word) =>
+    stripTrailingPunctuation(normalizeForMatching(word))
+  );
+  const keywordEntries = [...new Set([...sanitizedKeywords, ...normalizedKeywords])]
     .map((sanitized) => ({
       sanitized,
       escaped: sanitized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
@@ -115,7 +124,9 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
   const normalized = normalizeForMatching(text);
   for (const candidate of normalized === text ? [text] : [text, normalized]) {
     for (const [matchedText] of candidate.matchAll(pattern)) {
-      const key = matchedText.toLowerCase();
+      const key = (
+        stripTrailingPunctuation(normalizeForMatching(matchedText)) || matchedText
+      ).toLowerCase();
       if (!seen.has(key)) {
         matches.push(matchedText);
         seen.add(key);
