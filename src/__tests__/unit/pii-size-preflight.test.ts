@@ -221,3 +221,23 @@ it('retains a shorter suffix when a crossing match displaces its longer match', 
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
   expect(client.applyPreflightModifications('xyzfoo1', results)).toBe('<FIRST><TAIL>');
 });
+
+it('keeps one span per address with nested prefixes', () => {
+  const addresses = Array.from({ length: 50 }, (_, i) => `a@b.${'x'.repeat(i + 2)}`);
+  const repeated = `${addresses.at(-1)} `.repeat(8_000);
+  const text = `${addresses.join(' ')} ${repeated}`;
+  const mappings = Object.fromEntries(addresses.map((value) => [value, '<EMAIL_ADDRESS>']));
+  expect(piiMatcher(mappings)(text)).toHaveLength(8_050);
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
+  ];
+  expect(client.applyPreflightModifications(text, results)).toBe('<EMAIL_ADDRESS> '.repeat(8_050));
+});
+
+it('retains a shorter prefix when a crossing match displaces its longer match', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const detected = { FIRST: ['o1xyz'], LONG: ['foo1'], HEAD: ['fo'] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
+});

@@ -279,8 +279,17 @@ describe.each([false, true])('unlabeled Base64 with block=%s', (block) => {
         bytes[invalid] = 255;
         const raw = bytes.toString('base64');
         const decode = vi.spyOn(Buffer, 'from');
-        for (const split of [2, raw.length - 3, raw.length - 2, raw.length - 1]) {
-          const text = `${raw.slice(0, split)}\r\n${raw.slice(split)}`;
+        for (const [start, end] of [
+          [2, raw.length],
+          [raw.length - 3, raw.length],
+          [raw.length - 2, raw.length],
+          [raw.length - 1, raw.length],
+          [1, 2],
+          [6_601, 6_602],
+        ]) {
+          const text = [raw.slice(0, start), raw.slice(start, end), raw.slice(end)]
+            .filter(Boolean)
+            .join('\r\n');
           const result = await pii({}, text, config);
           expect(result.tripwireTriggered).toBe(true);
           expect(result.info.encoded_analysis_incomplete).toBe(true);

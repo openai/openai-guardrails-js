@@ -623,12 +623,16 @@ function _hasBase64Prefix(text: string, start: number): boolean {
   return text.slice(Math.max(0, start - 7), start).toLowerCase() === 'base64,';
 }
 
+function _base64Word(token: string): boolean {
+  return token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token);
+}
+
 function _base64Candidate(
   text: string,
   start: number,
   end: number,
   length: number,
-  possibleProse = false
+  allWords = false
 ): EncodedCandidate | undefined {
   if (length % 4 !== 0 || length < 8) return;
   const encodedText = text.slice(start, end);
@@ -643,7 +647,7 @@ function _base64Candidate(
 
   // Count only the payload before compacting folded lines or decoding anything.
   const bytes = (length / 4) * 3 - padding;
-  if (bytes > MAX_DECODED_BYTES && possibleProse && _hasBase64Prefix(text, start)) {
+  if (bytes > MAX_DECODED_BYTES && length < end - start && _hasBase64Prefix(text, start)) {
     // Explicit Base64 can represent binary data. A separate trailing word
     // after a complete payload may be prose, but partial quanta and padding
     // are part of the labeled value regardless of UTF-8 validity.
@@ -658,9 +662,9 @@ function _base64Candidate(
       const prior = encodedText.slice(0, trailing.index).replace(/\s+/g, '');
       if (_decodeBytes(prior, 'base64') !== null) return;
     }
-  } else if (bytes > MAX_DECODED_BYTES && possibleProse) {
-    // A neighboring word at either edge may be prose. Inspect no more
-    // than two quanta at each end before applying the combined size limit.
+  } else if (bytes > MAX_DECODED_BYTES && allWords) {
+    // A run of only ordinary words may be prose. Inspect at most two
+    // quanta at each end before applying the combined size limit.
     let prefix = '';
     let suffix = '';
     for (let i = start; i < end && prefix.length < 8; i++) {
@@ -672,6 +676,26 @@ function _base64Candidate(
     if (!_possibleBase64Text(prefix, true, false) || !_possibleBase64Text(suffix, false, true)) {
       return;
     }
+  } else if (bytes > MAX_DECODED_BYTES && length < end - start) {
+    // A word can be removed only at an edge and only if the rest still
+    // contains complete quartets. Never use an interior word or a binary
+    // byte at the opposite edge as evidence of surrounding prose.
+    const first = /^([A-Za-z]{4,32})\s/.exec(encodedText)?.[1];
+    const last = /\s([A-Za-z]{4,32})$/.exec(encodedText)?.[1];
+    if (
+      first &&
+      first.length % 4 === 0 &&
+      _base64Word(first) &&
+      !_possibleBase64Text(first, true, false)
+    )
+      return;
+    if (
+      last &&
+      last.length % 4 === 0 &&
+      _base64Word(last) &&
+      !_possibleBase64Text(last, false, true)
+    )
+      return;
   }
   _checkDecodedSize('Base64', bytes);
   const decodedText = _decodeBytes(encodedText.replace(/\s+/g, ''), 'base64');
@@ -686,29 +710,28 @@ function* _foldedBase64Candidates(
   start: number,
   end: number,
   length: number,
-  possibleProse: boolean
+  allWords: boolean
 ): Generator<EncodedCandidate> {
-  const whole = _base64Candidate(text, start, end, length, possibleProse);
+  const whole = _base64Candidate(text, start, end, length, allWords);
   if (whole) yield whole;
-  if (!possibleProse) return;
 
   const run = text.slice(start, end);
   const first = /^([A-Za-z]{1,32})\s+/.exec(run);
   const last = /\s([A-Za-z]{1,32})$/.exec(run);
   let lastEnd = end;
-  if (last) {
+  if (last && _base64Word(last[1])) {
     lastEnd = start + last.index;
     while (lastEnd > start && /\s/.test(text[lastEnd - 1])) lastEnd--;
-    const candidate = _base64Candidate(text, start, lastEnd, length - last[1].length, true);
+    const candidate = _base64Candidate(text, start, lastEnd, length - last[1].length, allWords);
     if (candidate) yield candidate;
   }
-  if (first) {
+  if (first && _base64Word(first[1])) {
     const next = start + first[0].length;
     const remaining = length - first[1].length;
-    const candidate = _base64Candidate(text, next, end, remaining, true);
+    const candidate = _base64Candidate(text, next, end, remaining, allWords);
     if (candidate) yield candidate;
-    if (last) {
-      const inner = _base64Candidate(text, next, lastEnd, remaining - last[1].length, true);
+    if (last && _base64Word(last[1])) {
+      const inner = _base64Candidate(text, next, lastEnd, remaining - last[1].length, allWords);
       if (inner) yield inner;
     }
   }
@@ -722,11 +745,10 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
   let start = 0;
   let end = 0;
   let previousLength = 0;
-  let previousWord = false;
   let length = 0;
   let parts = 0;
   let labeled = false;
-  let possibleProse = false;
+  let allWords = true;
   for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
     const token = match[0];
     const folded =
@@ -735,15 +757,14 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       separator.test(text.slice(end, match.index));
     // Padding, digits and symbols are never prose. If the split falls
     // inside a quartet, neither piece is a complete standalone payload.
-    const word = token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token);
+    const word = _base64Word(token);
 
     if (folded && !linesOnly) {
       const pair = _base64Candidate(
         text,
         end - previousLength,
         match.index + token.length,
-        previousLength + token.length,
-        token.length % 4 === 0 && (previousWord || word)
+        previousLength + token.length
       );
       if (pair) yield pair;
     }
@@ -762,16 +783,15 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       !_possibleBase64Text(token.slice(skip, complete), !preceding, false);
     if (!folded || boundary) {
       if (parts > 2) {
-        yield* _foldedBase64Candidates(text, start, end, length, possibleProse);
+        yield* _foldedBase64Candidates(text, start, end, length, allWords);
       }
       length = 0;
       parts = 0;
-      possibleProse = false;
+      allWords = true;
     }
 
     end = match.index + token.length;
     previousLength = token.length;
-    previousWord = word;
     if (!linesOnly) {
       const single = _base64Candidate(text, match.index, end, token.length);
       if (single) yield single;
@@ -779,12 +799,12 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
     if (!boundary) {
       if (!length) start = match.index;
       length += token.length;
-      possibleProse ||= word;
+      allWords &&= word;
       parts++;
     }
   }
   if (parts > 2) {
-    yield* _foldedBase64Candidates(text, start, end, length, possibleProse);
+    yield* _foldedBase64Candidates(text, start, end, length, allWords);
   }
 }
 

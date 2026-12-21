@@ -179,28 +179,53 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   }
 
   return (text) => {
-    // A shorter suffix can only win if a previous match crosses the start
-    // of the longer one. Avoid storing every suffix for nested addresses.
-    const longest = new Map<number, ReplacementSpan>();
-    const alternatives = new Set<number>();
+    // Keep a single longest match at either boundary. Shorter prefixes
+    // and suffixes can win only when another match crosses the longer one.
+    type Match = ReplacementSpan & { nested?: boolean };
+    const starts = new Map<number, Match>();
+    const ends = new Map<number, Match>();
     scan(text, (start, end, replacement) => {
-      const current = longest.get(end);
-      if (current) alternatives.add(end);
-      if (!current || start < current.start) {
-        longest.set(end, { start, end, replacement, priority: 1 });
+      const suffix = ends.get(end);
+      if (suffix && suffix.start <= start) {
+        suffix.nested = true;
+        return;
       }
+      const prefix = starts.get(start);
+      if (prefix && prefix.end >= end) {
+        prefix.nested = true;
+        return;
+      }
+
+      if (prefix) ends.delete(prefix.end);
+      if (suffix) starts.delete(suffix.start);
+      const longest = prefix ?? suffix;
+      if (longest) {
+        longest.nested = true;
+        longest.start = start;
+        longest.end = end;
+        longest.replacement = replacement;
+      }
+      const match = longest ?? { start, end, replacement, priority: 1 };
+      starts.set(start, match);
+      ends.set(end, match);
     });
-    const spans = Array.from(longest.values());
-    if (alternatives.size) {
+    const spans = Array.from(starts.values());
+    if (spans.some((span) => span.nested)) {
       spans.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
       const covered = new Uint8Array(text.length);
+      let rejected: Uint8Array | undefined;
       for (const span of spans) {
-        if (!covered[span.start]) alternatives.delete(span.end);
+        if (span.nested && (covered[span.start] || covered[span.end - 1])) {
+          rejected ??= new Uint8Array(text.length);
+          rejected.fill(1, span.start, span.end);
+        }
         covered.fill(1, span.start, span.end);
       }
-      if (alternatives.size) {
+      if (rejected) {
+        // A match can have grown at both ends, so include alternatives
+        // entirely inside a displaced span even when neither endpoint matches.
         scan(text, (start, end, replacement) => {
-          if (alternatives.has(end) && start !== longest.get(end)?.start) {
+          if (rejected[start] && rejected[end - 1] && starts.get(start)?.end !== end) {
             spans.push({ start, end, replacement, priority: 1 });
           }
         });
