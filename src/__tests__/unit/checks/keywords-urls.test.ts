@@ -359,6 +359,7 @@ describe('UrlsConfig', () => {
 describe('urls guardrail', () => {
   it.each([
     ['https://[::]', '[::]'],
+    ['https://[::ffff:192.0.2.1]/docs', '[::ffff:c000:201]/docs'],
     ['https://[2001:db8::1]//docs', '[2001:db8::1]'],
     ['https:\\\\[2001:db8::1]\\docs', '[2001:db8::1]/docs'],
     ['https://[2001:db8::1]:8443/docs', 'https://[2001:db8:0:0::1]:8443/docs'],
@@ -482,6 +483,44 @@ describe('urls guardrail', () => {
     );
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info.allowed).toEqual(['https://example.test', 'https://example.test/path']);
+  });
+
+  it.each(['[link](', '![image](', '[link]( '])(
+    'checks both the Markdown destination after %j and the continuing path',
+    async (prefix) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const outside = 'https://example.test/private';
+      const inside = 'https://example.test/docs';
+      const rendered = await urls({}, `${prefix}${outside})\\..\\docs`, config);
+      expect(rendered.info.blocked).toEqual([outside]);
+      const continued = `${inside})\\..\\private`;
+      const full = await urls({}, prefix + continued, config);
+      expect(full.info.blocked).toEqual([continued]);
+    }
+  );
+
+  it.each(["['TARGET']", '[(TARGET)]', '\\TARGET', ']TARGET'])(
+    'checks independent schemes after brackets or backslashes in %s',
+    async (wrapper) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['allow.test'] });
+      for (const target of ['https://evil.test', 'mailto:reader@allow.test', 'java\nscript:1']) {
+        const text = `https://allow.test/docs${wrapper.replace('TARGET', target)}`;
+        const result = await urls({}, text, config);
+        expect(result.info.blocked).toContain(
+          target === 'java\nscript:1' ? 'java\nscript:' : target
+        );
+      }
+    }
+  );
+
+  it('keeps prose separators outside bare IPs and Unicode suffixes inside DNS names', async () => {
+    const result = await urls(
+      {},
+      'See 192.0.2.1， then 192.0.2.1、 192.0.2.1。中国 192.0.2.1、',
+      UrlsConfig.parse({ url_allow_list: ['192.0.2.1'] })
+    );
+    expect(result.info.allowed).toEqual(['192.0.2.1']);
+    expect(result.info.blocked).toEqual(['192.0.2.1。中国']);
   });
 
   it.each([

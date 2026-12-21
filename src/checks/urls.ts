@@ -168,13 +168,24 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         overLimit.add(text.slice(outer.start, outer.end));
         outer.rejected = true;
       }
-      const { split, tokenEnd } = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
+      const { split, tokenEnd, destinationEnd } = scanUrlBody(
+        text,
+        start,
+        end,
+        labelDepth > 0,
+        checkFull
+      );
+      if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
+        // Markdown ends at the matching parenthesis even when the rest of
+        // the token would resolve to a different path.
+        detectedUrls.push(text.slice(start, destinationEnd));
+      }
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
         overlapping.push({ start, end: tokenEnd, rejected: false });
-        if (text[split] === '(') {
-          // Rescan a potential Markdown destination, without reporting the
-          // truncated text before the opening parenthesis as a separate URL.
+        if (/[\\[\]]/.test(text[split])) {
+          // The prefix scans resume at brackets and backslashes, but the
+          // URL parser must see the entire token to resolve the destination.
           reportEnd = tokenEnd;
         } else {
           detectedUrls.push(text.slice(start, tokenEnd));
@@ -230,6 +241,15 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       let token = candidate[0];
       let end = candidate.index + token.length;
+      const ip = candidate.groups?.ip;
+      if (
+        ip &&
+        (end === text.length || /\s/.test(text[end])) &&
+        /^[，、；。！？]+$/.test(token.slice(ip.length))
+      ) {
+        token = ip;
+        end = candidate.index + ip.length;
+      }
       const range = schemeRanges[rangeIndex];
       if (range && range.start <= candidate.index) {
         continue;
@@ -272,10 +292,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // Compare the entire match: a leading numeric/dotted prefix can itself
       // resemble a bare domain, but does not make this scheme nested URL content.
       const range = urlRanges[rangeIndex];
-      // A bracket can introduce an independent scheme even when a control
-      // character prevents it from matching the ordinary prefix scan.
-      const preceding = text[candidate.index - 1];
-      if (range && range.start < candidate.index && preceding !== '[' && preceding !== ']') {
+      if (range && range.start < candidate.index) {
         continue;
       }
       if (ASCII_URL_CONTROL_RE.test(prefix)) {
@@ -295,11 +312,18 @@ function scanUrlBody(
   contentStart: number,
   inLabel: boolean,
   checkFull: boolean
-): { split: number | undefined; tokenEnd: number } {
+): { split: number | undefined; tokenEnd: number; destinationEnd: number | undefined } {
   const boundary =
-    /(?<adjacent>(?:[,;，、；。—[]|\](?!\/))(?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|['()[\]]/gi;
-  boundary.lastIndex = contentStart;
-  const opener = text[start - 1];
+    /(?<adjacent>[,;，、；。—](?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/gi;
+  // A bracketed IP is part of the authority, including any embedded
+  // dotted IPv4 address. Leave validation to the URL parser.
+  const ipLiteral = /(?:[^\s<>"{}|^`/\\?#[\]]*@)?\[[a-f0-9:.]+\]/iy;
+  ipLiteral.lastIndex = contentStart;
+  boundary.lastIndex =
+    text[contentStart - 1] !== ':' && ipLiteral.test(text) ? ipLiteral.lastIndex : contentStart;
+  let beforeStart = start;
+  while (beforeStart > 0 && /\s/.test(text[beforeStart - 1])) beforeStart--;
+  const opener = text[beforeStart - 1];
   // A label outside a quoted or angle-delimited destination cannot close
   // that destination. Otherwise a closing wrapper must also end the token
   // or introduce another link, never discard a continuing path.
@@ -309,6 +333,7 @@ function scanUrlBody(
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
+  let destinationEnd: number | undefined;
   let tokenEnd = text.length;
   for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
     if (match[0] === '[') brackets++;
@@ -318,6 +343,9 @@ function scanUrlBody(
     const closesWrapper =
       (match[0] === ']' && label && brackets < 0) ||
       (match[0] === ')' && opener === '(' && parentheses < 0);
+    if (match[0] === ')' && parentheses < 0 && opener === '(' && text[beforeStart - 2] === ']') {
+      destinationEnd ??= match.index;
+    }
     afterWrapper.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
@@ -327,14 +355,10 @@ function scanUrlBody(
       tokenEnd = match.index;
       break;
     }
-    // A new Markdown link or image can start inside a preceding URL token.
-    // Leave its destination visible to both prefix scans while also checking
-    // the original token, which may contain a path traversal across "](".
-    const destination = match[0] === '(' && text[match.index - 1] === ']';
-    if ((match.groups?.adjacent || destination) && match.index > contentStart) {
+    if (match.groups?.resume || (match.groups?.adjacent && match.index > contentStart)) {
       split ??= match.index;
       if (!checkFull) {
-        return { split, tokenEnd: split };
+        return { split, tokenEnd: split, destinationEnd };
       }
     }
   }
@@ -344,7 +368,7 @@ function scanUrlBody(
   ) {
     tokenEnd--;
   }
-  return { split, tokenEnd };
+  return { split, tokenEnd, destinationEnd };
 }
 
 /**
