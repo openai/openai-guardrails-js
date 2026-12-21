@@ -362,6 +362,35 @@ describe('secret key guardrail', () => {
   );
 
   it.each(['balanced', 'permissive'] as const)(
+    'retains complete keys across URL markers without masking ordinary words in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      const ordinary = 'task-list.txt https://example.org/task-list';
+      for (const [url, marked, key] of [
+        ['https://test.test/test#s*k-34ac02', 's*k-34ac02', 'sk-34ac02'],
+        ['https://example.org/s#k-low#usage', 's#k-low', 'sk-low'],
+        ['https://test.test/test#s#k-low#usage', 's#k-low', 'sk-low'],
+        ['https://example.org/sk-**34ac02**', 'sk-**34ac02**', 'sk-34ac02'],
+        ['https://example.org/sk-#34ac02#usage', 'sk-#34ac02', 'sk-34ac02'],
+      ]) {
+        const input = `${url} my-${marked}.txt my-${key}.txt ${ordinary}`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe(`<SECRET> <SECRET> <SECRET> ${ordinary}`);
+        const plainTextError = await checkPlainText(input, {
+          guardrails: [{ name: 'Secret Keys', config }],
+        }).catch((err: unknown) => err);
+        expect(plainTextError).toBeInstanceOf(Error);
+        for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+          const serialized = JSON.stringify(data);
+          expect(serialized).not.toContain(marked);
+          expect(serialized).not.toContain(key);
+        }
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
     'masks values repeated outside an already detected URL in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });

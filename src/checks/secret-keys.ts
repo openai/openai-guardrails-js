@@ -65,7 +65,7 @@ const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)*/y;
 const URL_SCHEME = /https?:\/\//i;
 const URL_COMPONENT = /[^/?#@&=]+/g;
 const PREFIXED_KEY = new RegExp(
-  `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_PREFIX.source}${KEY_TAIL.source}`,
+  `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(${KEY_PREFIX.source})${KEY_TAIL.source}`,
   'gu'
 );
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
@@ -205,6 +205,44 @@ function normalizedWordPath(component: string): string | undefined {
   return undefined;
 }
 
+// A marker immediately before a value leaves a bare prefix in the raw URL.
+// Retaining that prefix alone would mask unrelated words such as "task-list".
+function rememberUrlKey(
+  credentials: Set<string>,
+  text: string,
+  start: number,
+  prefix: string,
+  end: number
+): boolean {
+  if (end === start + prefix.length && /[*#]/.test(text[end])) return false;
+  rememberValue(credentials, text.slice(start, end));
+  return true;
+}
+
+// Joining a split prefix can also erase the separator after its value.
+// These original tails are disjoint because each stops at the next marker.
+function captureOriginalTail(
+  credentials: Set<string>,
+  original: string,
+  offsets: Uint32Array,
+  start: number,
+  prefix: string,
+  includeEmphasis: boolean
+) {
+  const rawStart = offsets[start];
+  const rawEnd = offsets[start + prefix.length] ?? original.length;
+  const split = rawEnd - rawStart > prefix.length;
+  const crossesFragment = split && original.slice(rawStart, rawEnd).includes('#');
+  if (split && (includeEmphasis || crossesFragment)) {
+    KEY_TAIL.lastIndex = rawEnd;
+    KEY_TAIL.test(original);
+    if (KEY_TAIL.lastIndex > rawEnd) {
+      rememberValue(credentials, prefix + original.slice(rawEnd, KEY_TAIL.lastIndex));
+    }
+  }
+  return { rawEnd, crossesFragment };
+}
+
 /**
  * Capture the same values that identify the token, including every matching
  * URL component. A single token can contain more than one credential.
@@ -220,6 +258,7 @@ function collectCredentials(
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   const original = variants[0];
+  let found = alreadyMatched;
   let urlSource = original;
   let originalOffsets: Uint32Array | undefined;
   const scheme = original !== candidate && URL_SCHEME.exec(candidate);
@@ -236,8 +275,17 @@ function collectCredentials(
     if (end - start !== scheme[0].length) {
       urlSource = original.slice(0, start) + scheme[0] + original.slice(end);
     }
+
+    // A component can start with a split key even when its joined form
+    // looks like a word path. Recover boundaries erased by fragment markers.
+    for (const { 0: prefix, index } of candidate.matchAll(EMBEDDED_PREFIX)) {
+      const previous = index === 0 ? 0 : originalOffsets[index - 1] + 1;
+      const markers = original.slice(previous, originalOffsets[index]);
+      if (index && !/[/?@&=:]/.test(candidate[index - 1]) && !markers.includes('#')) continue;
+      captureOriginalTail(credentials, original, originalOffsets, index, prefix, true);
+      found = true;
+    }
   }
-  let found = alreadyMatched;
   let urlForms: Set<string> | undefined;
   for (const token of variants) {
     // Preserve fragment boundaries when normalizing emphasis inside URLs.
@@ -249,12 +297,22 @@ function collectCredentials(
       url && !cfg.strict_mode && token.includes('*')
         ? urlToken.replace(URL_COMPONENT, (part) => normalizedWordPath(part) ?? part)
         : token;
-    for (const [key] of prefixText.matchAll(PREFIXED_KEY)) {
-      // The caller already retains whole tokens. A complete key needs no
-      // further component scanning.
-      if (key === token && variants.length === 1) return true;
-      rememberValue(credentials, key);
-      found = true;
+    // Removing emphasis can reveal a key at the start of a fragment. Keep
+    // that form as well as the one with all formatting markers removed.
+    const prefixForms =
+      url && urlToken !== urlSource && urlToken !== prefixText
+        ? [prefixText, urlToken]
+        : [prefixText];
+    for (const text of prefixForms) {
+      for (const { 0: key, 1: prefix, index } of text.matchAll(PREFIXED_KEY)) {
+        if (key === token && variants.length === 1) return true;
+        if (url) {
+          rememberUrlKey(credentials, text, index, prefix, index + key.length);
+        } else {
+          rememberValue(credentials, key);
+        }
+        found = true;
+      }
     }
 
     if (!found && !exemptUrl && (cfg.strict_mode || !hasAllowedExtension(candidate))) {
@@ -296,25 +354,18 @@ function collectCredentials(
         if (normalizedWordPath(part)) continue;
         let end = 0;
         let markedEnd = 0;
+        let retained = false;
         for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
           const afterPrefix = start + prefix.length;
           if (originalOffsets && urlText === candidate) {
-            const rawStart = originalOffsets[index + start];
-            // The next normalized offset skips markers both within the
-            // prefix and immediately before its value.
-            const rawEnd = originalOffsets[index + afterPrefix] ?? original.length;
-            const split = rawEnd - rawStart > prefix.length;
-            const crossesFragment = split && original.slice(rawStart, rawEnd).includes('#');
-            if (split && (found || !joinedFragment || crossesFragment)) {
-              // Joining a split prefix can also erase the next separator.
-              // These original tails cannot overlap because each stops at
-              // the first marker, including one in or after the next prefix.
-              KEY_TAIL.lastIndex = rawEnd;
-              KEY_TAIL.test(original);
-              if (KEY_TAIL.lastIndex > rawEnd) {
-                rememberValue(credentials, prefix + original.slice(rawEnd, KEY_TAIL.lastIndex));
-              }
-            }
+            const { rawEnd, crossesFragment } = captureOriginalTail(
+              credentials,
+              original,
+              originalOffsets,
+              index + start,
+              prefix,
+              found || !joinedFragment
+            );
             if (joinedFragment && !crossesFragment) {
               // Embedded prefixes can share an alphanumeric run. Scan it
               // once and charge overlapping suffixes to the repeat budget.
@@ -352,14 +403,12 @@ function collectCredentials(
             budget.remaining -= end - start;
             if (budget.remaining < 0) return undefined;
           }
-          // A marker before the value leaves only the bare prefix in this
-          // form. The normalized form records the complete credential.
-          if (end > afterPrefix || !/[*#]/.test(urlText[index + afterPrefix])) {
-            rememberValue(credentials, part.slice(start, end));
+          if (rememberUrlKey(credentials, urlText, index + start, prefix, index + end)) {
+            retained = true;
           }
         }
         if (end) {
-          rememberValue(credentials, part);
+          if (retained) rememberValue(credentials, part);
           found = true;
         }
       }
