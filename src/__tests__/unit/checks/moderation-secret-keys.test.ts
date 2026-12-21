@@ -246,6 +246,9 @@ describe('secret key guardrail', () => {
         'https://example.org/quick-**start**-guide-v2.html?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
         'https://example.org/download?id=task-list&file=my-api-reference.md',
+        'https://example.org/download#id=task-list&file=notes.txt',
+        'https://example.org/download?item=task-123&file=notes.txt',
+        'https://example.org/download#file=my-api-reference.md',
         'https://example.org/reset-token-1234567890?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
         'https://example.org/reset-token-explanation#usage',
@@ -436,25 +439,39 @@ describe('secret key guardrail', () => {
   );
 
   it.each(['balanced', 'permissive'] as const)(
-    'retains short numeric values in fragment assignments in %s mode',
+    'retains numeric keys in query and fragment assignments in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
-      for (const digits of ['1', '123456', '12345678']) {
-        const key = `token-${digits}`;
+      for (const marked of [
+        'token-1',
+        'token-123456',
+        'token-12345678',
+        'to#ken-123456',
+        'token-123#456',
+        'to*ken-123#456',
+        'to#ken-123*456',
+        'token-1#234567890',
+      ]) {
+        const key = marked.replace(/[*#]/g, '');
         for (const [suffix, other] of [
-          [`#access_token=reset-${key}`, 'my-token-654321.txt'],
-          [`?file=my-api-reference.md#id=reset-${key}`, 'my-token-654321.txt'],
-          [`#id=reset-token-654321&access_token=reset-${key}&page=1`, '<SECRET>'],
+          [`#access_token=reset-${marked}`, 'my-token-654321.txt'],
+          [`?access_token=reset-${marked}&file=notes.txt`, 'my-token-654321.txt'],
+          [`#access_token=reset-${marked}&file=notes.txt`, 'my-token-654321.txt'],
+          [`?file=my-api-reference.md#id=reset-${marked}`, 'my-token-654321.txt'],
+          [`#id=reset-token-654321&access_token=reset-${marked}&page=1`, '<SECRET>'],
         ]) {
-          const input = `https://example.org/download${suffix} my-${key}.txt my-token-654321.txt my-api-reference.md`;
+          const input = `https://example.org/download${suffix} my-${marked}.txt my-${key}.txt my-token-654321.txt my-api-reference.md`;
           const result = await secretKeysCheck({}, input, config);
           expect(result.tripwireTriggered).toBe(true);
-          expect(result.info.masked_text).toBe(`<SECRET> <SECRET> ${other} my-api-reference.md`);
+          expect(result.info.masked_text).toBe(
+            `<SECRET> <SECRET> <SECRET> ${other} my-api-reference.md`
+          );
           const plainTextError = await checkPlainText(input, {
             guardrails: [{ name: 'Secret Keys', config }],
           }).catch((err: unknown) => err);
           expect(plainTextError).toBeInstanceOf(Error);
           for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+            expect(JSON.stringify(data)).not.toContain(marked);
             expect(JSON.stringify(data)).not.toContain(key);
           }
         }

@@ -61,6 +61,7 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/u;
 const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
+const NUMERIC_KEY_SUFFIX = new RegExp(`(?:^|[-_])${KEY_PREFIX.source}\\d+$`, 'u');
 const URL_SCHEME = /https?:\/\//i;
 const URL_PARTS = /https?:\/\/([^/?#]*)(.*)/i;
 const URL_COMPONENT = /[^/?#@&=]+/g;
@@ -347,7 +348,8 @@ function collectCredentials(
 
   // A filename in the query must not exempt a key in the path. Check the
   // whole URL once and retain every embedded value for repeat masking.
-  if (urlForms && KEY_PREFIX.test(candidate) && (found || looksRandom(candidate, cfg))) {
+  if (urlForms && KEY_PREFIX.test(candidate)) {
+    const inspectUrl = found || looksRandom(candidate, cfg);
     const joinedFragment = !urlForms.has(candidate);
     urlForms.add(candidate);
     for (const urlText of urlForms) {
@@ -359,18 +361,24 @@ function collectCredentials(
       const fragmentStart = urlText.indexOf('#', pathStart);
       // Keep colons intact for the SHA: prefix.
       for (const { 0: part, index } of urlText.matchAll(URL_COMPONENT)) {
+        // The '=' survives joining split keys even when '#' is removed.
+        // A filename in another parameter cannot exempt a numeric key.
+        const assigned = urlText[index - 1] === '=';
+        const numericKey = assigned && NUMERIC_KEY_SUFFIX.test(part);
+        if (!inspectUrl && !numericKey) continue;
         // A detected component can resemble a versioned path. Always keep
         // its embedded keys, including those in fragment values.
-        if (index >= pathStart && !credentials.has(part) && normalizedWordPath(part)) {
+        if (
+          !numericKey &&
+          index >= pathStart &&
+          !credentials.has(part) &&
+          normalizedWordPath(part)
+        ) {
           const inQuery =
             queryStart !== -1 &&
             index > queryStart &&
             (fragmentStart === -1 || index < fragmentStart);
-          // In a flagged URL, fragment assignments carry values like query
-          // parameters. Leave ordinary named anchors and filenames alone.
-          const fragmentValue =
-            fragmentStart !== -1 && index > fragmentStart && urlText[index - 1] === '=';
-          if (!found || !(inQuery || fragmentValue) || hasAllowedExtension(part)) continue;
+          if (!found || !(inQuery || assigned) || hasAllowedExtension(part)) continue;
         }
         let end = 0;
         let retained = false;
@@ -401,7 +409,7 @@ function collectCredentials(
               prefix,
               found || !joinedFragment
             );
-            if (joinedFragment && !crossesFragment) {
+            if (joinedFragment && !crossesFragment && !numericKey) {
               // Use the complete key tail so punctuation next to a fragment
               // marker cannot truncate a credential or its repeated value.
               const value = original.slice(rawEnd, originalOffsets[index + end - 1] + 1);
