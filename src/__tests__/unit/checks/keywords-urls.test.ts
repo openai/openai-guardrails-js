@@ -628,6 +628,42 @@ describe('urls guardrail', () => {
   );
 
   it.each([
+    ["https://example.test/docs/user's/../../private", 'example.test/docs'],
+    ["https://example.test/docs/user's\\..\\..\\private", 'example.test/docs'],
+    ["//example.test/docs/x'()/../../private", 'example.test/docs'],
+    ["https://example.test/docs/x';tag:value/../../private", 'example.test/docs'],
+    ["https://example.test'@3221225985/path", 'example.test'],
+  ])('keeps an apostrophe within the quoted URL %s', async (link, entry) => {
+    const result = await urls({}, `'${link}'`, UrlsConfig.parse({ url_allow_list: [entry] }));
+    expect(result.info.blocked).toContain(link);
+  });
+
+  it.each(["<a href='URL'>link</a>", "<img src = ' URL'>"])(
+    'checks the actual single-quoted attribute in %s before a continuing path',
+    async (wrapper) => {
+      const outside = 'https://example.test/private';
+      const text = wrapper.replace('URL', `${outside}'/../docs`);
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual([outside]);
+    }
+  );
+
+  it('allows complete quoted paths and separate list entries', async () => {
+    const first = "https://example.test/docs/O'Brien";
+    const second = 'https://example.test/guide';
+    const config = UrlsConfig.parse({ url_allow_list: [first, second] });
+    for (const text of [`See '${first}'.`, `['${first}','${second}']`, `<img src='${second}'/>`]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(false);
+      expect(result.info.allowed).toEqual([first, second].filter((link) => text.includes(link)));
+    }
+  });
+
+  it.each([
     'https://example.test/docs/x)[y](z)\\..\\..\\private',
     '<https://example.test/docs)[label](bar)/../private>',
     '[link](https://example.test/docs/x(foo)[y](z)\\..\\..\\private)',

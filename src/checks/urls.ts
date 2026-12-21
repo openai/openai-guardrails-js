@@ -186,8 +186,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         checkFull
       );
       if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
-        // Markdown ends at the matching parenthesis even when the rest of
-        // the token would resolve to a different path.
+        // A Markdown destination or quoted HTML attribute can end before
+        // the rest of the token resolves to a different path.
         detectedUrls.push(text.slice(start, destinationEnd));
       }
       end = split ?? tokenEnd;
@@ -352,12 +352,22 @@ function scanUrlBody(
   let beforeStart = start;
   while (beforeStart > 0 && /\s/.test(text[beforeStart - 1])) beforeStart--;
   const opener = text[beforeStart - 1];
+  let beforeQuote = beforeStart - 1;
+  while (beforeQuote > 0 && /\s/.test(text[beforeQuote - 1])) beforeQuote--;
+  const quotedAttribute = opener === "'" && text[beforeQuote - 1] === '=';
   // A label outside a quoted or angle-delimited destination cannot close
   // that destination. Otherwise a closing wrapper must also end the token
   // or introduce another link, never discard a continuing path.
   const label = inLabel && !/["'<`(]/.test(opener);
   const afterWrapper =
     /$|[\s<>"{}|^`()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
+  // Apostrophes can also be part of a path or authority. Only close prose
+  // quotes at the end of a token or before the next link in a list.
+  const afterQuote = new RegExp(
+    /[)\],;.!?，、；。！？—]*(?:$|[\s<>"{}|^`])|\/>/.source +
+      `|[,;，、；。！？—](?='?${URL_PREFIX_RE.source})`,
+    'iy'
+  );
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
@@ -371,13 +381,18 @@ function scanUrlBody(
     const closesWrapper =
       (match[0] === ']' && label && brackets < 0) ||
       (match[0] === ')' && opener === '(' && parentheses < 0);
-    if (match[0] === ')' && parentheses < 0 && opener === '(' && text[beforeStart - 2] === ']') {
+    const quote = match[0] === "'" && opener === "'";
+    if (
+      (match[0] === ')' && parentheses < 0 && opener === '(' && text[beforeStart - 2] === ']') ||
+      (quote && quotedAttribute)
+    ) {
       destinationEnd ??= match.index;
     }
     afterWrapper.lastIndex = match.index + 1;
+    afterQuote.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
-      (match[0] === "'" && opener === "'") ||
+      (quote && afterQuote.test(text)) ||
       (closesWrapper && afterWrapper.test(text))
     ) {
       tokenEnd = match.index;
