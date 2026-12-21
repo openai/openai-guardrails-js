@@ -1349,6 +1349,40 @@ describe('urls guardrail', () => {
     );
   });
 
+  it.each([
+    '//192.0.2.1/private',
+    '//[::1]/private',
+    'https://example.test/private',
+    'https://example.test\\private',
+    '192.0.2.1/private',
+    'example.test\\private',
+  ])('checks %s before a later mail field changes its path', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1/docs', '[::1]/docs', 'example.test/docs'],
+    });
+    const body = 'https://example.test/../../../docs';
+    const combined = `${first}&body=${body}`;
+    const result = await urls({}, `mailto:to@example.test?subject=FYI,${combined}`, config);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([combined, body]));
+    expect(result.info.blocked).toEqual([first]);
+  });
+
+  it.each(['//192.0.2.2', 'https://evil.test'])(
+    'checks %s before a mail recipient changes its host',
+    async (first) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['example.test'],
+        block_userinfo: false,
+      });
+      const combined = `${first}&cc=reader@example.test`;
+      const result = await urls({}, `mailto:reader@example.test?subject=FYI,${combined}`, config);
+      expect(result.info.allowed).toContain(combined);
+      expect(result.info.blocked).toEqual([first]);
+    }
+  );
+
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],

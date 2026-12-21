@@ -296,6 +296,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
         overlapping.push({ start, end: reportEnd, rejected: false });
+        // A later mail field can change the host or canonical path. Check
+        // the field's own destination as well as the full ambiguous link.
+        if (context.resume !== undefined && context.resume < tokenEnd) {
+          detectedUrls.push(text.slice(start, context.resume));
+        }
         const adjacentEnd = body.adjacentEnds[0];
         if (adjacentEnd !== undefined) {
           detectedUrls.push(text.slice(start, reportEnd));
@@ -450,6 +455,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         );
         if (++extendedPath.count <= MAX_OVERLAPPING_URLS) {
           match = text.slice(candidate.index, extendedPath.end);
+          if (resume !== undefined && resume < extendedPath.end) {
+            detectedUrls.push(text.slice(candidate.index, resume));
+          }
           const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
           if (adjacentEnd !== undefined) {
             detectedUrls.push(text.slice(candidate.index, adjacentEnd));
