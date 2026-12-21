@@ -504,10 +504,13 @@ describe('urls guardrail', () => {
   });
 
   it.each([
+    'https://example.test/private',
     'https://example.test/private\\x',
+    'example.test/private/x',
+    'example.test/private\\x',
     'example.test/docs\\..',
     'example.test\\docs\\..',
-    '//example.test/private/[x]',
+    '//example.test/private/[x]/x',
     'https://[::1]/private/{x}',
     '192.0.2.1/private/|x',
   ])('checks %s before a link that changes the combined path', async (first) => {
@@ -515,16 +518,34 @@ describe('urls guardrail', () => {
       url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
     });
     for (const second of [
-      'https://example.test/../../../../docs',
-      '//example.test/../../../../docs',
-      'example.test/../../../../docs',
+      'https://example.test/../../../../../../docs',
+      '//example.test/../../../../../../docs',
+      'example.test/../../../../../../docs',
     ]) {
-      const text = `${first},${second}`;
-      const result = await urls({}, text, config);
-      expect(result.info.allowed).toEqual(expect.arrayContaining([text, second]));
-      expect(result.info.blocked).toEqual([first]);
+      for (const separator of [',', '|', '^', '`', '{', '}', '[', ']', "'", '(', ')', '\\']) {
+        // A bare name after a backslash can be an ordinary filename.
+        if (separator === '\\' && second.startsWith('example.test')) continue;
+        const text = first + separator + second;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed, text).toEqual(expect.arrayContaining([text, second]));
+        expect(result.info.blocked, text).toEqual([first]);
+      }
     }
   });
+
+  it.each(['example.test/private/x', 'example.test/private\\x', '//example.test/private/'])(
+    'checks %s before a parenthesized adjacent destination',
+    async (first) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const second = 'https://example.test/../../../../docs/file';
+      for (const label of ['', '[x]', '![x]']) {
+        const text = `${first}${label}(${second})`;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed, text).toEqual(expect.arrayContaining([text, second]));
+        expect(result.info.blocked, text).toEqual([first]);
+      }
+    }
+  );
 
   it('checks each bare path before the next adjacent link', async () => {
     const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
@@ -535,6 +556,17 @@ describe('urls guardrail', () => {
     const result = await urls({}, text, config);
     expect(result.info.allowed).toEqual([text, `${second};${last}`, last]);
     expect(result.info.blocked).toEqual([first, second]);
+  });
+
+  it('keeps a bracketed filename in a bare path', async () => {
+    const link = 'example.test/docs/array[logo.png]';
+    const result = await urls(
+      {},
+      link,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.detected).toEqual([link]);
+    expect(result.tripwireTriggered).toBe(false);
   });
 
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
@@ -562,6 +594,7 @@ describe('urls guardrail', () => {
         url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
       });
       for (const path of [
+        '\\logo.png',
         '\\images/logo.png',
         '/x[0]/logo.png',
         '?images[]=logo.png',
@@ -773,7 +806,7 @@ describe('urls guardrail', () => {
         const text = `https://example.test/docs${label}(${target})`;
         const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
         expect(result.info.blocked).toEqual([target]);
-        expect(result.info.allowed).toEqual([text]);
+        expect(result.info.allowed).toEqual([text, 'https://example.test/docs']);
       }
     }
   );

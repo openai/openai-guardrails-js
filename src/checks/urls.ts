@@ -54,10 +54,21 @@ const IP_BEFORE_HOST_RE = new RegExp(
   `(?:^|${BARE_SEPARATOR_RE.source})(${BARE_IP_SOURCE})(?=${BARE_SEPARATOR_RE.source}.)`,
   'g'
 );
+// A backslash can introduce another scheme, but a dotted name following
+// one may be a filename in the current path.
+const WRAPPED_HOST_PREFIX = `(?<![?#=&])${BARE_SEPARATOR_RE.source}`;
+const WRAPPED_SCHEME_SOURCE = `(?:${WRAPPED_HOST_PREFIX}|\\\\)(?=${ADJACENT_SCHEME_SOURCE})`;
 const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
-  `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}|(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
-  `(?<delimiter>[${URL_DELIMITERS}])|(?<resume>${URL_RESUME_RE.source})|['()]`;
+  `${WRAPPED_SCHEME_SOURCE}|${WRAPPED_HOST_PREFIX}(?=(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
+  `(?<delimiter>[${URL_DELIMITERS}])|${URL_RESUME_RE.source}|['()]`;
+// Stop consuming a bare path before a wrapped destination. A bracketed
+// filename without its own path can still belong to the current URL.
+const BARE_PATH_END_RE = new RegExp(
+  /[\s<>"{}|^`,;，、；。！？—]/.source +
+    `|${WRAPPED_SCHEME_SOURCE}|${WRAPPED_HOST_PREFIX}(?=${BARE_HOST_SOURCE}[\\\\/])`,
+  'i'
+);
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
   if (value === undefined || value === null) {
@@ -341,10 +352,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // inside an explicit URL must not swallow the next independent link.
       const hostEnd = end;
       if (text[end] === '/') {
-        const path = text.slice(end).match(/^[^\s<>"{}|^`,;，、；。！？—]*/)?.[0] ?? '';
-        end += path.length;
+        const pathEnd = text.slice(end).search(BARE_PATH_END_RE);
+        end = pathEnd === -1 ? text.length : end + pathEnd;
         pattern.lastIndex = end;
-        token += path;
+        token += text.slice(hostEnd, end);
         // Preserve the enclosing bare link for path<https://... without a
         // closing angle bracket. Keep the scanner at the delimiter.
         if (
@@ -470,6 +481,7 @@ function scanUrlBody(
     'iy'
   );
   let brackets = 0;
+  let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
   const adjacentEnds: number[] = [];
@@ -480,7 +492,12 @@ function scanUrlBody(
       boundary.lastIndex = ipLiteral.lastIndex;
       continue;
     }
-    if (match[0] === '[') brackets++;
+    if (match[0] === '[') {
+      if (brackets === 0) {
+        labelStart = text[match.index - 1] === '!' ? match.index - 1 : match.index;
+      }
+      brackets++;
+    }
     if (match[0] === ']') brackets--;
     if (match[0] === '(') parentheses++;
     if (match[0] === ')') parentheses--;
@@ -508,14 +525,15 @@ function scanUrlBody(
       match.groups?.adjacent &&
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && text[contentStart - 1] === ':');
-    if (match.groups?.resume || adjacent) {
+    if (URL_RESUME_RE.test(match[0]) || adjacent) {
       // A path can resume prefix scanning before its first adjacent link.
       // Keep the link boundaries separately so overlapping bare paths can
       // each use their own first separator without rescanning the token.
-      // An appended Markdown destination does not end a URL at its label.
-      const afterLabel = split !== undefined && match[0] === '(' && text[match.index - 1] === ']';
-      if (adjacent && !afterLabel) {
-        adjacentEnds.push(match.index);
+      // An appended link or image starts at its label or image marker.
+      if (adjacent) {
+        const afterLabel = match[0] === '(' && text[match.index - 1] === ']' && brackets === 0;
+        const end = afterLabel && labelStart !== undefined ? labelStart : match.index;
+        if (end > contentStart) adjacentEnds.push(end);
       }
       split ??= match.index;
       if (!checkFull) {

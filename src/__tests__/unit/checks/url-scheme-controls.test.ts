@@ -75,7 +75,7 @@ describe('URL Filter control-bearing scheme prefixes', () => {
       const config = UrlsConfig.parse({ url_allow_list: ['example.com', '192.0.2.1'] });
       for (const text of [link, `<${link}>`]) {
         const result = await urls({}, text, config);
-        expect(result.info.allowed).toEqual([`${host}\\docs[x](java`]);
+        expect(result.info.allowed).toEqual([`${host}\\docs`, `${host}\\docs[x](java`]);
         expect(result.info.blocked).toEqual(['java\tscript:']);
       }
     }
