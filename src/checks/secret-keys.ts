@@ -205,16 +205,16 @@ function normalizedWordPath(component: string): string | undefined {
   return undefined;
 }
 
-// A marker immediately before a value leaves a bare prefix in the raw URL.
+// A marker in or after a prefix can leave just the prefix in the raw token.
 // Retaining that prefix alone would mask unrelated words such as "task-list".
-function rememberUrlKey(
+function rememberKey(
   credentials: Set<string>,
   text: string,
   start: number,
   prefix: string,
   end: number
 ): boolean {
-  if (end === start + prefix.length && /[*#]/.test(text[end])) return false;
+  if (end <= start + prefix.length && /[*#]/.test(text[end])) return false;
   rememberValue(credentials, text.slice(start, end));
   return true;
 }
@@ -262,12 +262,14 @@ function collectCredentials(
   let urlSource = original;
   let originalOffsets: Uint32Array | undefined;
   const scheme = original !== candidate && URL_SCHEME.exec(candidate);
-  if (scheme) {
+  if (scheme || (original !== candidate && KEY_PREFIX.test(candidate))) {
     originalOffsets = new Uint32Array(candidate.length);
     let offset = 0;
     for (let i = 0; i < original.length; i++) {
       if (original[i] !== '#' && original[i] !== '*') originalOffsets[offset++] = i;
     }
+  }
+  if (scheme && originalOffsets) {
     // Restore only the scheme. Preserve separators and fragment boundaries
     // in the rest of the URL for component scanning and repeat masking.
     const start = originalOffsets[scheme.index];
@@ -306,10 +308,9 @@ function collectCredentials(
     for (const text of prefixForms) {
       for (const { 0: key, 1: prefix, index } of text.matchAll(PREFIXED_KEY)) {
         if (key === token && variants.length === 1) return true;
-        if (url) {
-          rememberUrlKey(credentials, text, index, prefix, index + key.length);
-        } else {
-          rememberValue(credentials, key);
+        rememberKey(credentials, text, index, prefix, index + key.length);
+        if (!url && originalOffsets && text === candidate) {
+          captureOriginalTail(credentials, original, originalOffsets, index, prefix, true);
         }
         found = true;
       }
@@ -403,7 +404,7 @@ function collectCredentials(
             budget.remaining -= end - start;
             if (budget.remaining < 0) return undefined;
           }
-          if (rememberUrlKey(credentials, urlText, index + start, prefix, index + end)) {
+          if (rememberKey(credentials, urlText, index + start, prefix, index + end)) {
             retained = true;
           }
         }
@@ -583,8 +584,13 @@ function detectSecretKeys(
         if (value) rememberValue(credentials, value);
         if (bearerStart !== -1) {
           // A formatting marker can also separate a Bearer value from a comment.
-          const bearerValue = /[\w.+~/-]+=*/.exec(value)?.[0];
-          if (bearerValue) rememberValue(credentials, bearerValue);
+          const bearerValue = /[\w.+~/-]+=*/.exec(value);
+          if (bearerValue) {
+            const { 0: key, index: start } = bearerValue;
+            const match = KEY_PREFIX.exec(unwrappedValue(candidate));
+            const prefix = match?.index === 0 ? match[0] : '';
+            rememberKey(credentials, value, start, prefix, start + key.length);
+          }
         }
       }
     } else {

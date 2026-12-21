@@ -795,6 +795,26 @@ describe('secret key guardrail', () => {
     expect(result.info.masked_text).toBe('<SECRET> <SECRET> and <SECRET> <SECRET>');
   });
 
+  it.each(['balanced', 'permissive'] as const)(
+    'keeps complete formatted keys without masking words containing the prefix in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      const ordinary = 'task-list.txt https://example.org/task-list';
+      for (const marked of [
+        'sk-**34ac02**',
+        '"sk-**34ac02**"',
+        'Bearer sk-**34ac02**',
+        'Bearer s*k-**34ac02**',
+        'sk-#34ac02#notes',
+      ]) {
+        const input = `${marked} my-sk-34ac02.txt ${ordinary}`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.info.masked_text).toBe(`<SECRET> <SECRET> ${ordinary}`);
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('34ac02');
+      }
+    }
+  );
+
   it('masks dense repeated and distinct keys without dropping occurrences', async () => {
     const tokens = Array.from({ length: 20_000 }, (_, i) => (i % 2 ? 'sk-low' : `sk-${i}`));
     const result = await secretKeysCheck({}, tokens.join(' '), SecretKeysConfig.parse({}));
