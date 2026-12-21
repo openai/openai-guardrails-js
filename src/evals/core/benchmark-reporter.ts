@@ -9,6 +9,22 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { SampleResult } from './types';
 
+// Escape path separators and reserved filename characters on both POSIX and Windows.
+// Escape literal percent signs too, so "org/model" and "org%2Fmodel" stay distinct.
+function filenameLabel(label: string): string {
+  return label.replace(/[%<>:"/\\|?*\p{Cc}]/gu, (char) =>
+    char === '*' ? '%2A' : encodeURIComponent(char)
+  );
+}
+
+function childPath(parent: string, name: string): string {
+  const destination = path.join(parent, name);
+  if (path.dirname(path.resolve(destination)) !== path.resolve(parent)) {
+    throw new Error('Benchmark output must be a direct child of its destination directory');
+  }
+  return destination;
+}
+
 /**
  * Reports benchmark results with specialized output format.
  */
@@ -44,25 +60,36 @@ export class BenchmarkReporter {
     latencyIterations: number
   ): Promise<string> {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19).replace('T', '_');
-    const benchmarkDir = path.join(this.outputDir, `benchmark_${guardrailName}_${timestamp}`);
+    const guardrailLabel = filenameLabel(guardrailName);
+    const outputDir = path.normalize(this.outputDir);
+    const target = childPath(outputDir, `benchmark_${guardrailLabel}_${timestamp}`);
+    await fs.mkdir(outputDir, { recursive: true });
 
-    await fs.mkdir(benchmarkDir, { recursive: true });
+    // Never follow an existing run directory or symlink, even for same-second runs.
+    let benchmarkDir = target;
+    try {
+      await fs.mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      benchmarkDir = await fs.mkdtemp(`${target}-`);
+    }
 
     // Create subdirectories
     const resultsDir = path.join(benchmarkDir, 'results');
     const graphsDir = path.join(benchmarkDir, 'graphs');
-    await fs.mkdir(resultsDir, { recursive: true });
-    await fs.mkdir(graphsDir, { recursive: true });
+    await fs.mkdir(resultsDir);
+    await fs.mkdir(graphsDir);
 
     try {
       // Save per-model results
       for (const [modelName, results] of Object.entries(resultsByModel)) {
-        const modelResultsFile = path.join(
+        const modelLabel = filenameLabel(modelName);
+        const modelResultsFile = childPath(
           resultsDir,
-          `eval_results_${guardrailName}_${modelName}.jsonl`
+          `eval_results_${guardrailLabel}_${modelLabel}.jsonl`
         );
         await this.saveResultsJsonl(results, modelResultsFile);
-        console.info(`Model ${modelName} results saved to ${modelResultsFile}`);
+        console.info(`Model ${modelLabel} results saved to ${modelResultsFile}`);
       }
 
       // Save combined data
@@ -223,7 +250,7 @@ export class BenchmarkReporter {
         details: result.details || {},
       })
     );
-    await fs.writeFile(filepath, lines.join('\n'), 'utf-8');
+    await fs.writeFile(filepath, lines.join('\n'), { flag: 'wx' });
   }
 
   private async saveMetricsJson(

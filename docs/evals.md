@@ -114,19 +114,26 @@ results/
 ```
 
 ### Benchmark Mode {#benchmark-mode_1}
+
+Benchmark runs create a fresh directory under `--output-dir`. If the directory
+name already exists, the reporter adds a random suffix. Use the path returned by
+`BenchmarkReporter.saveBenchmarkResults()` or printed by the CLI to locate the run.
+
+Guardrail and model names keep their original spelling in report contents.
+In paths, the reporter percent-encodes separators, reserved filename characters,
+control characters and literal percent signs. For example, the model `org/model`
+appears as `org%2Fmodel` in its JSONL filename.
+
 ```
 results/
-└── benchmark_{guardrail}_YYYYMMDD_HHMMSS/
+└── benchmark_{guardrail}_YYYY-MM-DD_HH-MM-SS/
     ├── results/
     │   ├── eval_results_{guardrail}_{model}.jsonl
     │   ├── performance_metrics.json
-    │   ├── latency_results.json
-    │   └── benchmark_summary_tables.txt
+    │   └── latency_results.json
     ├── graphs/
-    │   ├── {guardrail}_roc_curves.png
-    │   ├── {guardrail}_basic_metrics.png
-    │   ├── {guardrail}_advanced_metrics.png
-    │   └── latency_comparison.png
+    │   └── visualizations_placeholder.txt
+    ├── benchmark_summary_tables.txt
     └── benchmark_summary.txt
 ```
 
