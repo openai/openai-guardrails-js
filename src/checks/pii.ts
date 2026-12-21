@@ -61,7 +61,13 @@
 import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
-import { isolatedLabelMatcher, maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
+import {
+  isolatedLabelMatcher,
+  maskPii,
+  normalizePii,
+  type ReplacementSpan,
+  repeatedPiiLiterals,
+} from '../utils/pii';
 
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
 const MAX_DECODED_BYTES = 10_000;
@@ -535,6 +541,7 @@ interface PiiReading {
   text: string;
   offsets?: Uint32Array;
   boundaries?: Uint8Array;
+  legacy?: boolean;
 }
 
 // Removing invisible characters can also remove a word boundary, for
@@ -568,7 +575,7 @@ function _piiReadings(text: string): PiiReading[] {
       offsets[i] = offsets[i - 1] + 1 - offsets[i];
     }
     if (boundaries) readings[0].boundaries = boundaries;
-    readings.push({ text: alternate, offsets });
+    readings.push({ text: alternate, offsets, legacy: alternate === legacy });
   }
   return readings;
 }
@@ -584,13 +591,21 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     end: number;
     entities: string[];
     boundary: boolean;
+    legacy: boolean;
     isolated: boolean;
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
-  type Coverage = { start: number; end: number; firstSpace: number; lastSpace: number };
+  type Coverage = { end: number; firstSpace: number; lastSpace: number };
   const covered = new Map<string, Coverage>();
+  const suppressed = new Map<string, Set<string>>();
 
-  function record(start: number, end: number, entities: string[], boundary: boolean) {
+  function record(
+    start: number,
+    end: number,
+    entities: string[],
+    boundary: boolean,
+    legacy = false
+  ) {
     const value = readings[0].text.slice(start, end);
     const literal = encoded ? value : value.trim();
     let coverage: Coverage | undefined;
@@ -598,18 +613,14 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     for (const entity of entities) {
       const outer = covered.get(entity);
       if (boundary && outer && outer.end >= end) {
-        // Both phone matches require the complete ten-digit number. A
-        // suffix ending at the same digit can omit the country prefix.
-        const domesticPhone =
-          !encoded &&
-          entity === PIIEntity.PHONE_NUMBER &&
-          start > outer.start &&
-          end === outer.end &&
-          readings[0].text[outer.start] === '+';
         // Clients join text parts with a space but mask each separately.
         // Retain independent literals without adding a second mask span.
-        if (domesticPhone || start > outer.firstSpace || end <= outer.lastSpace) {
+        if (start > outer.firstSpace || end <= outer.lastSpace) {
           mapping[entity].add(literal);
+        } else if (legacy && !mapping[entity].has(literal)) {
+          const types = suppressed.get(literal) ?? new Set<string>();
+          types.add(entity);
+          suppressed.set(literal, types);
         }
         continue;
       }
@@ -618,7 +629,6 @@ function _detections(readings: PiiReading[], encoded: boolean) {
         if (!coverage) {
           const first = value.indexOf(' ');
           coverage = {
-            start,
             end,
             firstSpace: first < 0 ? end : start + first,
             lastSpace: first < 0 ? start : start + value.lastIndexOf(' '),
@@ -653,6 +663,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
       end: offsets?.[end] ?? end,
       entities,
       boundary,
+      legacy: !!reading.legacy,
       isolated: /[\u2066-\u2068]/.test(reading.text[start - 1]) && reading.text[end] === '\u2069',
     };
     hits.push(hit);
@@ -681,8 +692,15 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     }
     // Visit containing spans first so only the furthest-reaching match
     // per entity is needed to check coverage of a boundary reading.
-    for (const { start, end, entities, boundary } of hits) {
-      record(start, end, entities, boundary);
+    for (const { start, end, entities, boundary, legacy } of hits) {
+      record(start, end, entities, boundary, legacy);
+    }
+    // Clients also replace independently detected literals in larger tokens.
+    // Keep a covered legacy value only if it recurs outside an existing mask.
+    if (suppressed.size) {
+      for (const value of repeatedPiiLiterals(readings[0].text, suppressed.keys(), spans)) {
+        for (const entity of suppressed.get(value) ?? []) mapping[entity].add(value);
+      }
     }
     return { mapping, spans };
   }

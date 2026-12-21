@@ -7,7 +7,7 @@ import { GuardrailTripwireTriggered } from '../../exceptions';
 import { defaultSpecRegistry } from '../../registry';
 import { Chat } from '../../resources/chat/chat';
 import { Responses } from '../../resources/responses/responses';
-import { piiMatcher } from '../../utils/pii';
+import { piiMatcher, repeatedPiiLiterals } from '../../utils/pii';
 
 class PreflightClient extends GuardrailsBaseClient {
   constructor(resource: OpenAI, block: boolean, entities: PIIEntity[] = [PIIEntity.EMAIL_ADDRESS]) {
@@ -147,9 +147,33 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: 'Call<PHONE_NUMBER> / direct <PHONE_NUMBER>x567',
     })),
     {
-      description: 'a CVV without masking a repeated fragment',
+      description: 'a repeated domestic number between two direction marks',
+      entities: [PIIEntity.PHONE_NUMBER],
+      text: 'Call+1\u200e2125551234\u200e12 / direct 2125551234x12',
+      expected: 'Call<PHONE_NUMBER> / direct <PHONE_NUMBER>x12',
+    },
+    {
+      description: 'an email repeated in a filename',
+      entities: PIIConfig.parse({}).entities,
+      text: 'Email\u200ealice@example.org / file alice@example.org_2024',
+      expected: '<EMAIL_ADDRESS> / file <EMAIL_ADDRESS>_2024',
+    },
+    {
+      description: 'a bank number repeated before its longer match',
+      entities: [PIIEntity.US_BANK_NUMBER],
+      text: 'repeated x123456789y / id 123456789\u200e12',
+      expected: 'repeated x<US_BANK_NUMBER>y / id <US_BANK_NUMBER>',
+    },
+    {
+      description: 'a shorter CVV independently matched before a direction mark',
       entities: [PIIEntity.CVV],
       text: 'CVV: 123\u200e4 / code 123x',
+      expected: 'CVV: <CVV> / code <CVV>x',
+    },
+    {
+      description: 'a CVV without masking a repeated zero-width fragment',
+      entities: [PIIEntity.CVV],
+      text: 'CVV: 123\u200b4 / code 123x',
       expected: 'CVV: <CVV> / code 123x',
     },
     {
@@ -867,6 +891,19 @@ it.each([
   indexOf.mockRestore();
   expect(searches).toHaveLength(0);
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
+});
+
+it('checks coverage when direct and shared searches emit matches out of start order', () => {
+  const long = 'z'.repeat(9_000);
+  const text = `abcdefghij|${long}`;
+  const spans = [
+    { start: 3, end: 9 },
+    { start: 4, end: 6 },
+    { start: 11, end: text.length },
+  ];
+  expect(repeatedPiiLiterals(text, [long, 'de', 'abcdef', 'efghi'], spans)).toEqual(
+    new Set(['abcdef'])
+  );
 });
 
 it('retains overlapping opportunities for long values searched directly', () => {

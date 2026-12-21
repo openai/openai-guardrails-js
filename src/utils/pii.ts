@@ -325,12 +325,34 @@ function* literalPositions(text: string, key: string): Generator<number> {
   }
 }
 
-// Match client mappings even outside their original detection context. Build
-// failure links once (Aho–Corasick) instead of rescanning the message for
-// every distinct value. Use UTF-16 offsets throughout, as String.slice does.
+// Match client mappings even outside their original detection context.
 export function piiMatcher(
   mappings: Record<string, string>
 ): (normalized: string, original?: string) => ReplacementSpan[] {
+  return compilePiiMatcher(mappings).find;
+}
+
+// Restore a covered literal only if another occurrence needs masking.
+// Scan once per matcher pass without storing a span for every occurrence.
+export function repeatedPiiLiterals(text: string, literals: Iterable<string>, spans: Range[]) {
+  const mappings = Object.fromEntries(Array.from(literals, (value) => [value, value]));
+  const repeated = new Set<string>();
+  let index = 0;
+  let previousEnd = 0;
+  compilePiiMatcher(mappings).alternatives(text, (start, end, value) => {
+    // Each direct search and the shared scan emit in end order. The first
+    // span reaching that end has the earliest start, even for nested spans.
+    if (end < previousEnd) index = 0;
+    previousEnd = end;
+    while (index < spans.length && spans[index].end < end) index++;
+    if (index === spans.length || spans[index].start > start) repeated.add(value);
+  });
+  return repeated;
+}
+
+// Build failure links once (Aho–Corasick) instead of rescanning the message
+// for every distinct value. Use UTF-16 offsets throughout, as String.slice does.
+function compilePiiMatcher(mappings: Record<string, string>) {
   const terms = new Map<string, string>();
   for (const [value, replacement] of Object.entries(mappings)) {
     const key = normalizePii(value);
@@ -413,7 +435,7 @@ export function piiMatcher(
 
   function scan(text: string, emit: EmitMatch, includeOther = false) {
     for (const [key, replacement] of direct) {
-      const alone = !terms.size && direct.length === 1;
+      const alone = !includeOther && !terms.size && direct.length === 1;
       let end = 0;
       let tail = -1;
       for (const start of literalPositions(text, key)) {
@@ -571,10 +593,11 @@ export function piiMatcher(
     return spans;
   }
 
-  return (normalized, original) => {
+  function find(normalized: string, original?: string) {
     const spans = findMatches(normalized);
     return original && spans.length
       ? isolateMappings(original, normalized, spans, mappings, findMatches, alternatives)
       : spans;
-  };
+  }
+  return { find, alternatives };
 }
