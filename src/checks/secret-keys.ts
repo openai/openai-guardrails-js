@@ -334,10 +334,10 @@ function collectCredentials(
     const parts = url ? components.matchAll(/[^/?#:@&=]+/g) : token.matchAll(/[\w.%+~-]+=*/g);
     for (const { 0: part, index } of parts) {
       if (part === token) continue;
-      // A port or query can disable the whole-URL exemption. Keep ordinary
-      // paths exempt without extending it to user info or query values.
+      // Only ordinary paths are exempt. User info, queries and fragments
+      // can contain credentials even when the whole URL looks ordinary.
       const inPath = !!url && index >= userInfo.length && (pathEnd === -1 || index < pathEnd);
-      if ((exemptUrl || (!cfg.strict_mode && inPath)) && normalizedWordPath(part)) continue;
+      if (!cfg.strict_mode && inPath && normalizedWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;

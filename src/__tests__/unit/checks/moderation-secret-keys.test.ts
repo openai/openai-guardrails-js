@@ -375,6 +375,7 @@ describe('secret key guardrail', () => {
         `https://example.org/download?id=${component}`,
         `https://example.org/download?id=${component}&file=my-api-reference.md`,
         `https://example.org/download?id=${component}#usage`,
+        `https://example.org/download#${component}`,
         `https://example.org/download#id=${component}`,
         `https://example.org/download#access_token=${component}`,
         `https://example.org/download?file=my-api-reference.md#id=${component}`,
