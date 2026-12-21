@@ -1263,6 +1263,79 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual(['https://other.test']);
   });
 
+  it.each([
+    '//3221225985/docs',
+    '//[::1]/docs',
+    'https://example.test/docs',
+    'example.test/docs',
+    '192.0.2.1/docs',
+    'example.test\\docs',
+  ])('stops %s at the end of its mail field', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]', 'example.test'],
+    });
+    for (const target of ['https://evil.test', '//[::2]', 'evil.test', '192.0.2.2']) {
+      for (const prefix of ['', 'example.test/docs|']) {
+        const text = `${prefix}mailto:to@example.test?subject=${first}&body=${target}`;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed).toContain(first);
+        expect(result.info.blocked).toEqual([target]);
+      }
+    }
+  });
+
+  it('checks each mail field independently across multiple URLs', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]', 'example.test'],
+    });
+    const first = 'MAILTO:?subject=//[::1]&x-doc=example.test/docs&x-guide=https://example.test';
+    const allowed = await urls({}, first, config);
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toEqual(
+      expect.arrayContaining(['//[::1]', 'example.test/docs', 'https://example.test'])
+    );
+    const text = `${first}&x-extra=//evil.test/docs&body=192.0.2.2`;
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['//evil.test/docs', '192.0.2.2']);
+  });
+
+  it('keeps checking independent mail fields past the overlap limit', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['[::1]', 'example.test'],
+    });
+    const fields = 'x=//[::1]/docs&y=example.test\\docs&'.repeat(1000);
+    const result = await urls({}, `mailto:?subject=hi&${fields}body=https://evil.test`, config);
+    expect(result.info.blocked).toEqual(['https://evil.test']);
+  });
+
+  it('keeps ampersands in ordinary web queries and encoded mail field values', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test'],
+    });
+    const web = 'https://example.test/docs?subject=one&body=https://nested.test';
+    const field = '//example.test/docs%26body=https://nested.test';
+    const result = await urls({}, `${web} mailto:to@example.test?subject=${field}`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([web, field]));
+  });
+
+  it('keeps ampersands in destinations following a mail link', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const mail = 'mailto:to@example.test?subject=hi';
+    const link = 'https://example.test/docs/ok&foo=/../../private';
+    for (const text of [`[mail](${mail})[web](${link})`, `${mail},${link}`, `${mail}|${link}`]) {
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual([link]);
+    }
+  });
+
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(
     'retains the explicit %s scheme for policy validation',
     async (scheme) => {

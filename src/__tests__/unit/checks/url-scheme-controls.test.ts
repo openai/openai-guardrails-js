@@ -111,6 +111,19 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.info?.blocked).toEqual([]);
   });
 
+  it.each(['//[::1]/docs', 'example.com/docs', 'example.com?x=1', '192.0.2.1/docs'])(
+    'checks a control-bearing scheme in the mail field after %s',
+    async (first) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['[::1]', 'example.com', '192.0.2.1'],
+      });
+      const text = `mailto:to@example.com?subject=${first}&body=java\tscript:1`;
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual(['java\tscript:']);
+    }
+  );
+
   it.each(['example.com/pkg.js/a', '192.0.2.1/docs', 'example.com?next=foo.test/a'])(
     'keeps controls after the closing delimiter of %s visible',
     async (host) => {
