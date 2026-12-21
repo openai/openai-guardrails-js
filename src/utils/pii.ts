@@ -114,37 +114,41 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
 
 type Range = Pick<ReplacementSpan, 'start' | 'end'>;
 
-// A break inside the local part or domain may produce a crossing email
-// that starts or ends inside the isolate. Index complete addresses by the
-// shared @ so crossings on either side are recognized in any visit order.
+// A break inside the local part or domain may produce a crossing email.
+// Both callers visit candidates from right to left. Keep the first isolated
+// @ (or %40) at or after the candidate start without scanning its text.
 export function isolatedLabelMatcher(text: string, emails: Range[]) {
-  const addresses = new Map<number, Range>();
+  const markers: { start: number; end: number; address: Range }[] = [];
   for (const address of emails) {
     for (const mark of text.slice(address.start, address.end).matchAll(/@|%40/g)) {
-      addresses.set(address.start + mark.index, address);
+      const start = address.start + mark.index;
+      markers.push({ start, end: start + mark[0].length, address });
     }
   }
+  markers.sort((a, b) => a.start - b.start);
+  let next = markers.length;
 
   // Only alphabetic text outside an isolate can be treated as a label.
-  // Digits or punctuation can belong to the identifier itself.
-  function letters(start: number, end: number): boolean {
-    return !/[^A-Za-z]/.test(text.slice(start, end));
+  // Record the start of each run once for all overlapping candidates.
+  const letters = new Uint32Array(text.length + 1);
+  for (let i = 0; i < text.length; i++) {
+    letters[i + 1] = /[A-Za-z]/.test(text[i]) ? letters[i] : i + 1;
   }
 
   return (outer: Range, inner: Range | undefined, email: boolean): boolean => {
     if (inner && outer.start <= inner.start && outer.end >= inner.end) {
-      return letters(outer.start, inner.start) && letters(inner.end, outer.end);
+      return letters[inner.start] <= outer.start && letters[outer.end] <= inner.end;
     }
-    if (!email || !addresses.size) return false;
-    for (const mark of text.slice(outer.start, outer.end).matchAll(/@|%40/g)) {
-      const address = addresses.get(outer.start + mark.index);
-      if (!address) continue;
-      if (outer.start < address.start && outer.end < address.end) {
-        return letters(outer.start, address.start);
-      }
-      if (outer.start > address.start && outer.end > address.end) {
-        return letters(address.end, outer.end);
-      }
+    if (!email) return false;
+    while (next && markers[next - 1].start >= outer.start) next--;
+    const marker = markers[next];
+    if (!marker || marker.end > outer.end) return false;
+    const { address } = marker;
+    if (outer.start < address.start && outer.end < address.end) {
+      return letters[address.start] <= outer.start;
+    }
+    if (outer.start > address.start && outer.end > address.end) {
+      return letters[outer.end] <= address.end;
     }
     return false;
   };

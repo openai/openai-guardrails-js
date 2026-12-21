@@ -1250,6 +1250,9 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   const queryLiteral = urlLiteral('&=#');
   const valueLiteral = urlLiteral('&#');
   const fragmentLiteral = urlLiteral('');
+  const dataHeader = /data:[^:,\s<>]*,/iy;
+  const dataLiteral = urlLiteral('#');
+  let payloadStart = -1;
   function scan(start: number, characters: RegExp) {
     let i = start;
     let escapes = 0;
@@ -1274,7 +1277,7 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   function checkSize(start: number, end: number, escapes: number) {
     // Only standalone candidates can be followed by sentence punctuation.
     // Periods count in explicit URL components, including a final path.
-    if (!/[=/?#&]/.test(text[start - 1]) && !/[=/?#&]/.test(text[end])) {
+    if (start !== payloadStart && !/[=/?#&]/.test(text[start - 1]) && !/[=/?#&]/.test(text[end])) {
       while (text[end - 1] === '.') end--;
       // Preserve balanced prose punctuation around a standalone value.
       if ((start || end < text.length) && (text[start] === '(' || text[start] === "'")) {
@@ -1296,6 +1299,14 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
     if (/[?&]/.test(previous)) characters = queryLiteral;
     if (previous === '=') characters = valueLiteral;
     if (previous === '#') characters = fragmentLiteral;
+    // The first comma in a data URI separates the media type and its
+    // parameters from the payload. Continue inspecting metadata separately.
+    if (characters === componentLiteral && start > payloadStart) {
+      dataHeader.lastIndex = start;
+      if (dataHeader.test(text)) payloadStart = dataHeader.lastIndex;
+    }
+    if (start < payloadStart) characters = componentLiteral;
+    if (start === payloadStart) characters = dataLiteral;
     const { end, escapes } = scan(start, characters);
     i = end + 1;
     if (!escapes) continue;

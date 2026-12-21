@@ -705,6 +705,39 @@ it('retains a shorter prefix when a crossing match displaces its longer match', 
   expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
 });
 
+it.each([true, false])(
+  'bounds scans of crossing emails with a related isolate=%s',
+  async (related) => {
+    const n = 80;
+    const addresses = Array.from(
+      { length: n },
+      (_, i) => `${'x'.repeat(i + 1)}@a.${'y'.repeat(n - i + 1)}`
+    );
+    const left = 'x'.repeat(n - 1);
+    const right = 'y'.repeat(n);
+    const crossing = `${left}${related ? '\u2066x@a.yy\u2069' : 'x@a.yy'}${right}_ `;
+    const text = `${addresses.join(' ')} ${crossing.repeat(n)}${related ? '' : '\u2066a@b.co\u2069'}`;
+    const normalized = text.replace(/[\u2066\u2069]/g, '');
+    const result = await pii({}, text, PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS] }));
+    const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+    const slices = vi.spyOn(String.prototype, 'slice');
+    const masked = client.applyPreflightModifications(text, [result]);
+    const scanned = slices.mock.calls.reduce(
+      (total, [start, end], i) =>
+        slices.mock.contexts[i] === normalized
+          ? total + (end ?? normalized.length) - (start ?? 0)
+          : total,
+      0
+    );
+    slices.mockRestore();
+    expect(scanned).toBeLessThanOrEqual(3 * text.length);
+    const tail = related
+      ? `${left}\u2066<EMAIL_ADDRESS>\u2069${right}_ `.repeat(n)
+      : `${'<EMAIL_ADDRESS>y_ '.repeat(n)}\u2066<EMAIL_ADDRESS>\u2069`;
+    expect(masked).toBe('<EMAIL_ADDRESS> '.repeat(n) + tail);
+  }
+);
+
 it('limits replay across different lengths at the same winner edge', async () => {
   const n = 40;
   const digits = '1'.repeat(4 * n);

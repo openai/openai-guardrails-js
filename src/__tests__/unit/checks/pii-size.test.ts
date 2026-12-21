@@ -241,6 +241,40 @@ it.each([false, true])(
   }
 );
 
+it.each([false, true])(
+  'counts data URI payloads separately from metadata with block=%s',
+  async (block) => {
+    const config = PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+      block,
+    });
+    const headers = [
+      'data:,',
+      'data:text/plain,',
+      'data:text/plain;charset=utf-8,',
+      'DATA:;charset=UTF-8,',
+    ];
+    const limit = '%78'.repeat(10_000);
+    for (const header of headers) {
+      const allowed = await pii({}, header + limit, config);
+      expect(allowed.tripwireTriggered).toBe(false);
+      expect(allowed.info.checked_text).toBe(header + limit);
+      const email = await pii({}, `${header}alice%40example.org`, config);
+      expect(email.info.checked_text).toBe(`${header}<EMAIL_ADDRESS_ENCODED>`);
+    }
+
+    const decode = vi.spyOn(globalThis, 'URLSearchParams');
+    for (const header of headers) {
+      const result = await pii({}, `${header}${limit}%78`, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+      expect(result.info.error).toContain('URL decoded content too large (10001 bytes)');
+    }
+    expect(decode).not.toHaveBeenCalled();
+  }
+);
+
 it('counts URL segments, query fields and standalone tokens separately', async () => {
   const piece = '%20'.repeat(6_000);
   const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true });
