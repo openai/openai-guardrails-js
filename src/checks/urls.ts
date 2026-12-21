@@ -193,6 +193,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     String.raw`^(?:${mailbox.source}(?:,${mailbox.source})*|[\p{L}\p{M}\p{N}._+-]+)`,
     'u'
   );
+  // Encoded domains and IP literals need not match the reporting grammar.
+  // Find the raw query marker before a fragment, path or token boundary.
+  const mailQueryBoundary = /[?#\\/\s<>"]/g;
   // A link after punctuation might own the rest of its path, including
   // ampersands. Resume mail-field detection at the next raw &name= even
   // when the full link extends beyond it.
@@ -217,10 +220,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // Each ordered pass through the text advances its own cursor.
   function mailCursor() {
     let index = 0;
-    return (start: number): { kind: 'url' | 'mailField'; resume?: number } => {
+    return (start: number): { kind: 'url' | 'mailField'; resume?: number; nextQuery?: number } => {
       while (index < mailFields.length && mailFields[index].end <= start) index++;
       const range = mailFields[index];
-      if (!range || start < range.queryStart) return { kind: 'url' };
+      if (!range) return { kind: 'url' };
+      if (start < range.queryStart) return { kind: 'url', nextQuery: range.queryStart };
       return start < range.start ? { kind: 'url', resume: range.start } : { kind: 'mailField' };
     };
   }
@@ -254,11 +258,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     }
     const inLabel = labelDepth > 0;
     if (candidate[1].toLowerCase() === 'mailto:') {
-      // A raw '&' separates mail fields. Bound URLs in each field so a
-      // destination in one cannot hide the next. Scan each query only once.
+      // Advance even on a miss so adjacent mailto: prefixes never repeat
+      // the same search for a query.
       if (start >= queryEnd) {
-        const queryStart = end + (text.slice(end).match(mailRecipients)?.[0].length ?? 0);
-        if (text[queryStart] === '?') recordMailFields(start, queryStart, inLabel);
+        mailQueryBoundary.lastIndex = end;
+        queryEnd = mailQueryBoundary.exec(text)?.index ?? text.length;
+        if (text[queryEnd] === '?') recordMailFields(start, queryEnd, inLabel);
       }
     } else {
       // A nested URL can have its own ambiguous authority or path. Keep
@@ -409,7 +414,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       // Only consume paths for standalone hosts. A domain-like path segment
       // inside an explicit URL must not swallow the next independent link.
-      const { kind, resume } = bareMail(candidate.index);
+      const { kind, resume, nextQuery } = bareMail(candidate.index);
       const inMailQuery = kind === 'mailField';
       const hostEnd = end;
       if (text[end] === '/') {
@@ -487,7 +492,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           const tailPattern = inMailQuery
             ? /^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`&]*/
             : /^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`]*/;
-          const tail = text.slice(end, resume).match(tailPattern);
+          // A bare name in a partially recognized recipient cannot own
+          // the mail query or hide control-bearing schemes in its fields.
+          const tail = text.slice(end, resume ?? nextQuery).match(tailPattern);
           coveredEnd = end + (tail?.[0].length ?? 0);
           urlRanges.push({ start: candidate.index, end: coveredEnd });
         }

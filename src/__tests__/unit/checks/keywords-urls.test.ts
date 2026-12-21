@@ -1285,6 +1285,37 @@ describe('urls guardrail', () => {
     }
   });
 
+  it.each([
+    'user@example.%E4%B8%AD%E5%9B%BD',
+    'user@%65xample%2Etest',
+    'user@[IPv6:2001:db8::1]',
+    'user@%5BIPv6:2001:db8::1%5D',
+    'to@example.test,user@[IPv6:2001:db8::1]',
+  ])('checks mail fields after the recipient %s', async (recipient) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]'],
+    });
+    for (const first of ['//3221225985/docs', '//[::1]/docs']) {
+      const mail = `mailto:${recipient}?subject=${first}`;
+      const web = await urls({}, `${mail}&body=https://evil.test`, config);
+      expect(web.info.allowed).toContain(first);
+      expect(web.info.blocked).toEqual(['https://evil.test']);
+      const control = await urls({}, `${mail}&body=java\tscript:1`, config);
+      expect(control.info.blocked).toEqual(['java\tscript:']);
+    }
+  });
+
+  it('checks both a bare name in an encoded recipient and the control-bearing body', async () => {
+    const text = 'mailto:user@%65xample.test?subject=//3221225985/docs&body=java\tscript:1';
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['65xample.test', 'java\tscript:']);
+  });
+
   it('checks each mail field independently across multiple URLs', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],
@@ -1403,6 +1434,9 @@ describe('urls guardrail', () => {
     const result = await urls({}, `${web} mailto:to@example.test?subject=${field}`, config);
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info.allowed).toEqual(expect.arrayContaining([web, field]));
+    const adjacent = await urls({}, `mailto:to@example.test,${web}`, config);
+    expect(adjacent.tripwireTriggered).toBe(false);
+    expect(adjacent.info.allowed).toContain(web);
   });
 
   it('keeps ampersands in destinations following a mail link', async () => {
