@@ -843,10 +843,10 @@ describe('urls guardrail', () => {
     }
   );
 
-  it.each(['https://example.test', '//example.test'])(
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
     'checks the complete Markdown destination on %s across text delimiters',
     async (host) => {
-      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
       for (const segment of ['a>b', 'a<b', 'a"b', 'a(b>c(d))']) {
         const link = `${host}/docs/${segment}/../../private`;
         for (const text of [`[link](${link})`, `![image]( ${link} "title")`]) {
@@ -857,16 +857,19 @@ describe('urls guardrail', () => {
     }
   );
 
-  it('keeps the Markdown title and adjacent link outside the allowed path', async () => {
-    const link = 'https://example.test/docs/a(b>c)/file';
-    const blocked = '//example.test/private';
-    const config = UrlsConfig.parse({ url_allow_list: [link] });
-    for (const suffix of ['', ' "title"', " 'title'", '\n(title)']) {
-      const result = await urls({}, `[x](${link}${suffix})[y](${blocked})`, config);
-      expect(result.info.allowed).toEqual([link]);
-      expect(result.info.blocked).toEqual([blocked]);
+  it.each(['https://example.test', 'example.test', '192.0.2.1'])(
+    'keeps the Markdown title and adjacent link outside the allowed path on %s',
+    async (host) => {
+      const link = `${host}/docs/a(b>c)/file`;
+      const blocked = '//example.test/private';
+      const config = UrlsConfig.parse({ url_allow_list: [link] });
+      for (const suffix of ['', ' "title"', " 'title'", '\n(title)']) {
+        const result = await urls({}, `[x](${link}${suffix})[y](${blocked})`, config);
+        expect(result.info.allowed).toEqual([link]);
+        expect(result.info.blocked).toEqual([blocked]);
+      }
     }
-  });
+  );
 
   it('keeps separate hosts visible after an internal Markdown delimiter', async () => {
     const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
@@ -874,18 +877,21 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual(['evil.test']);
   });
 
-  it('bounds overlapping and unclosed Markdown destinations without losing the final link', async () => {
-    const prefix = '[x](//example.test/docs/a>'.repeat(10000);
-    const text = `${prefix}[y](https://evil.test)`;
-    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
-    const result = await urls({}, text, config);
-    expect(result.info.blocked).toEqual(['https://evil.test']);
-    const nested = await urls({}, text + ')'.repeat(10000), config);
-    expect(nested.info.blocked).toContain('https://evil.test');
-    expect(nested.info.blocked_reasons).toContainEqual(
-      expect.stringContaining('More than 16 overlapping URL interpretations')
-    );
-  });
+  it.each(['//example.test', 'example.test', '192.0.2.1'])(
+    'bounds overlapping and unclosed Markdown destinations on %s without losing the final link',
+    async (host) => {
+      const prefix = `[x](${host}/docs/a>`.repeat(10000);
+      const text = `${prefix}[y](https://evil.test)`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test', '192.0.2.1'] });
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual(['https://evil.test']);
+      const nested = await urls({}, text + ')'.repeat(10000), config);
+      expect(nested.info.blocked).toContain('https://evil.test');
+      expect(nested.info.blocked_reasons).toContainEqual(
+        expect.stringContaining('More than 16 overlapping URL interpretations')
+      );
+    }
+  );
 
   it.each(["['TARGET']", '[(TARGET)]', '\\TARGET', ']TARGET'])(
     'checks independent schemes after brackets or backslashes in %s',
@@ -1768,6 +1774,33 @@ describe('urls guardrail', () => {
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info.allowed).toEqual(expect.arrayContaining([web, path, field]));
   });
+
+  it.each([
+    ['example.test', '\\'],
+    ['192.0.2.1', '\\'],
+    ['https://example.test/docs', '[x='],
+    ['//example.test/docs', '[x='],
+  ])(
+    'enforces the overlap limit after removing the mail wrapper around %s',
+    async (link, separator) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['example.test', '192.0.2.1'],
+      });
+      const mail = 'mailto:user@example.test?body=%20%28';
+      const links = Array<string>(16).fill(link).join(separator);
+      const allowed = await urls({}, `${mail}${links})`, config);
+      expect(allowed.tripwireTriggered).toBe(false);
+      const outer = Array<string>(18).fill(link).join(separator);
+      for (const close of [')', '%29']) {
+        const result = await urls({}, mail + outer + close, config);
+        expect(result.info.blocked).toContain(outer);
+        expect(result.info.blocked_reasons).toContain(
+          `${outer}: More than 16 overlapping URL interpretations`
+        );
+      }
+    }
+  );
 
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({

@@ -371,7 +371,22 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // "[See https://example.test]". Each character is visited at most once.
   let labelDepth = 0;
   let labelCursor = 0;
-  const overlapping: { start: number; end: number; rejected: boolean }[] = [];
+  // Bound simultaneous full destinations independently in each scan.
+  // Keep the reported URL as the rejection key, even if a mail wrapper
+  // or an attribute changed it from the original span.
+  type Overlap = { end: number; target: string; rejected?: boolean };
+  function canCheckFull(active: Overlap[], start: number): boolean {
+    for (let index = active.length - 1; index >= 0; index--) {
+      if (active[index].end <= start) active.splice(index, 1);
+    }
+    if (active.length < MAX_OVERLAPPING_URLS) return true;
+    if (!active[0].rejected) {
+      overLimit.add(active[0].target);
+      active[0].rejected = true;
+    }
+    return false;
+  }
+  const overlapping: Overlap[] = [];
   const schemeRanges: {
     start: number;
     schemeEnd: number;
@@ -418,17 +433,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // A nested URL can have its own ambiguous authority or path. Keep
       // checking complete destinations until the overlap limit, then block
       // the enclosing token and continue looking for individual links.
-      for (let index = overlapping.length - 1; index >= 0; index--) {
-        if (overlapping[index].end <= start) {
-          overlapping.splice(index, 1);
-        }
-      }
-      const checkFull = overlapping.length < MAX_OVERLAPPING_URLS;
-      if (!checkFull && !overlapping[0].rejected) {
-        const outer = overlapping[0];
-        overLimit.add(text.slice(outer.start, outer.end));
-        outer.rejected = true;
-      }
+      const checkFull = canCheckFull(overlapping, start);
       const context = schemeMail(start);
       const body = scanUrlBody(text, start, end, {
         ...context,
@@ -457,15 +462,19 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       reportEnd = Math.max(tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && (split !== undefined || markdownEnd !== undefined)) {
-        overlapping.push({ start, end: reportEnd, rejected: false });
         // A later mail field can change the host or canonical path. Check
         // the field's own destination as well as the full ambiguous link.
         if (context.resume !== undefined && context.resume < tokenEnd) {
           detectedUrls.push(text.slice(start, context.resume));
         }
         const adjacentEnd = body.adjacentEnds[0];
+        const full = text.slice(start, reportEnd);
+        overlapping.push({
+          end: reportEnd,
+          target: adjacentEnd === undefined ? mailTarget(start, full) : full,
+        });
         if (adjacentEnd !== undefined) {
-          detectedUrls.push(text.slice(start, reportEnd));
+          detectedUrls.push(full);
           reportEnd = adjacentEnd;
           tokenEnd = adjacentEnd;
         }
@@ -512,8 +521,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}|(?<miss>[a-z0-9.-]*))/gi,
     new RegExp(`\\b(?<ip>${BARE_IP_SOURCE})`, 'g'),
   ];
-  type ExtendedPath = { end: number; outer: string; count: number; adjacentEnds: number[] };
+  type ExtendedPath = { end: number; adjacentEnds: number[] };
   for (const pattern of barePatterns) {
+    const bareOverlaps: Overlap[] = [];
     let rangeIndex = 0;
     const bareMail = mailCursor();
     let continuationEnd = 0;
@@ -603,7 +613,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
       }
       let match = token.replace(PUNCTUATION_CLEANUP, '');
-      let extendedPath = extendedPaths[kind];
+      let extendedPath: ExtendedPath | undefined;
       let combined = false;
       // Resolve the same complete path as an explicit URL. Find its end
       // once and bound the number of overlapping suffixes we validate.
@@ -612,6 +622,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         (end > hostEnd &&
           (end === resume || mailLinks.has(end) || BARE_SEPARATOR_RE.test(text[end])))
       ) {
+        extendedPath = extendedPaths[kind];
         if (!extendedPath || end >= extendedPath.end) {
           const body = scanUrlBody(text, candidate.index, hostEnd, {
             kind,
@@ -621,8 +632,6 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           });
           extendedPath = {
             end: body.tokenEnd,
-            outer: text.slice(candidate.index, body.tokenEnd),
-            count: 0,
             adjacentEnds: body.adjacentEnds,
           };
           extendedPaths[kind] = extendedPath;
@@ -633,40 +642,45 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           range?.start ?? text.length,
           resume ?? text.length
         );
-        if (++extendedPath.count <= MAX_OVERLAPPING_URLS) {
-          match = text.slice(candidate.index, extendedPath.end);
-          if (resume !== undefined && resume < extendedPath.end) {
-            detectedUrls.push(text.slice(candidate.index, resume));
-          }
-          const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
-          if (adjacentEnd !== undefined) {
-            combined = true;
-            detectedUrls.push(
-              mailTarget(candidate.index, text.slice(candidate.index, adjacentEnd))
-            );
-          }
-        } else {
-          overLimit.add(extendedPath.outer);
+      }
+      const markdownEnd = markdownEnds.get(candidate.index);
+      const checkFull =
+        (extendedPath !== undefined || markdownEnd !== undefined) &&
+        canCheckFull(bareOverlaps, candidate.index);
+      if (checkFull && extendedPath) {
+        match = text.slice(candidate.index, extendedPath.end);
+        if (resume !== undefined && resume < extendedPath.end) {
+          detectedUrls.push(text.slice(candidate.index, resume));
+        }
+        const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
+        if (adjacentEnd !== undefined) {
+          combined = true;
+          detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, adjacentEnd)));
         }
       }
       if (match) {
         const imageEnd = images.candidates.get(candidate.index);
-        const attributeEnd =
+        const destinationEnd =
           imageEnd ??
           images.sources.get(candidate.index) ??
-          quotedAttributeEnd(text, candidate.index);
-        if (attributeEnd !== undefined) {
-          const value = text.slice(candidate.index, attributeEnd);
+          quotedAttributeEnd(text, candidate.index) ??
+          (checkFull ? markdownEnd : undefined);
+        if (destinationEnd !== undefined) {
+          const value = text.slice(candidate.index, destinationEnd);
           if (imageEnd === undefined && value.length + 1 < match.length) {
             detectedUrls.push(value);
           } else {
-            if (extendedPath?.outer === match) {
-              extendedPath.outer = value;
-            }
             match = value;
           }
         }
-        detectedUrls.push(combined ? match : mailTarget(candidate.index, match));
+        const target = combined ? match : mailTarget(candidate.index, match);
+        detectedUrls.push(target);
+        if (checkFull) {
+          bareOverlaps.push({
+            end: Math.max(extendedPath?.end ?? 0, candidate.index + match.length),
+            target,
+          });
+        }
         if (candidate.index >= coveredEnd) {
           // Extend containment only, leaving extraction and validation unchanged.
           // Scan each token's query/fragment or port tail once per bare pattern,
