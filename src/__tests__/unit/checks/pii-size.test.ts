@@ -208,6 +208,7 @@ it.each([false, true])(
         `first=1&${form}`,
         new URLSearchParams([[value('*'), '1']]).toString(),
         new URLSearchParams({ q: key }).toString(),
+        encodeURIComponent(`@@@${'.'.repeat(bytes - 3)}`),
         path,
         `<${path}>`,
         `${path}/rest`,

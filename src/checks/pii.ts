@@ -1275,12 +1275,17 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
     return { end: i, escapes };
   }
   function checkSize(start: number, end: number, escapes: number) {
-    // Only standalone candidates can be followed by sentence punctuation.
-    // Periods count in explicit URL components, including a final path.
-    if (start !== payloadStart && !/[=/?#&]/.test(text[start - 1]) && !/[=/?#&]/.test(text[end])) {
+    // Count terminal periods in explicit URL components and when the
+    // encoded value occupies the whole input. Only trim them in prose.
+    if (
+      (start > 0 || end < text.length) &&
+      start !== payloadStart &&
+      !/[=/?#&]/.test(text[start - 1]) &&
+      !/[=/?#&]/.test(text[end])
+    ) {
       while (text[end - 1] === '.') end--;
       // Preserve balanced prose punctuation around a standalone value.
-      if ((start || end < text.length) && (text[start] === '(' || text[start] === "'")) {
+      if (text[start] === '(' || text[start] === "'") {
         const close = text[start] === '(' ? ')' : "'";
         const last = text[end - 1] === '!' ? end - 2 : end - 1;
         if (text[last] === close) {
