@@ -194,18 +194,25 @@ it('uses native search for many unusually long values', () => {
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });
 
-it('keeps only one span per address when other values are suffixes', () => {
-  const addresses = Array.from({ length: 200 }, (_, i) => `${'x'.repeat(i + 1)}@example.org`);
+it.each([200, 400])('keeps one span per address with %i nested suffixes', (count) => {
+  const addresses = Array.from({ length: count }, (_, i) => `${'x'.repeat(i + 1)}@example.org`);
   const repeated = `${addresses.at(-1)} `.repeat(4_000);
   const text = `${addresses.join(' ')} ${repeated}`;
   const mappings = Object.fromEntries(addresses.map((value) => [value, '<EMAIL_ADDRESS>']));
-  expect(piiMatcher(mappings)(text)).toHaveLength(4_200);
+  const indexOf = vi.spyOn(String.prototype, 'indexOf');
+  const spans = piiMatcher(mappings)(text);
+  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  indexOf.mockRestore();
+  expect(searches).toHaveLength(0);
+  expect(spans).toHaveLength(count + 4_000);
 
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const results = [
     { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
   ];
-  expect(client.applyPreflightModifications(text, results)).toBe('<EMAIL_ADDRESS> '.repeat(4_200));
+  expect(client.applyPreflightModifications(text, results)).toBe(
+    '<EMAIL_ADDRESS> '.repeat(count + 4_000)
+  );
 });
 
 it('retains a shorter suffix when a crossing match displaces its longer match', () => {

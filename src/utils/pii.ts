@@ -113,8 +113,9 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   // units, at most sqrt(N) terms can be long enough for a native search.
   let totalLength = 0;
   for (const key of terms.keys()) totalLength += key.length;
-  // Keep ordinary addresses in the matcher even for small dictionaries.
-  const threshold = terms.size === 1 ? 0 : Math.max(256, Math.sqrt(totalLength));
+  // Reserve per-value scans for unusually large values. Keeping even long
+  // addresses in the matcher lets nested suffixes share a single pass.
+  const threshold = terms.size === 1 ? 0 : Math.max(8_192, Math.sqrt(totalLength));
   const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
   for (const [key] of direct) terms.delete(key);
   // State zero is the root. One sparse transition table avoids allocating

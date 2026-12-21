@@ -733,9 +733,9 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       previousLength &&
       (text[end - 1] !== '=' || token === '=') &&
       separator.test(text.slice(end, match.index));
-    // Short fragments and ordinary words are ambiguous at a fold.
-    const word =
-      token.length < 4 || (token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token));
+    // Padding, digits and symbols are never prose. If the split falls
+    // inside a quartet, neither piece is a complete standalone payload.
+    const word = token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token);
 
     if (folded && !linesOnly) {
       const pair = _base64Candidate(
@@ -743,7 +743,7 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
         end - previousLength,
         match.index + token.length,
         previousLength + token.length,
-        previousWord || word
+        token.length % 4 === 0 && (previousWord || word)
       );
       if (pair) yield pair;
     }

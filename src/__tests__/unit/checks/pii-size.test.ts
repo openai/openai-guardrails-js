@@ -263,3 +263,32 @@ describe('explicit Base64 size checks', () => {
     expect(result.info.checked_text).toBe(text);
   });
 });
+
+describe.each([false, true])('unlabeled Base64 with block=%s', (block) => {
+  it.each([10_001, 10_002])(
+    'blocks %i binary bytes before probing UTF-8 at incomplete quartets',
+    async (size) => {
+      const config = PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+        block,
+      });
+      for (const invalid of [0, size - 1]) {
+        const bytes = Buffer.alloc(size, 'x');
+        bytes.write(' alice@example.org ', 100);
+        bytes[invalid] = 255;
+        const raw = bytes.toString('base64');
+        const decode = vi.spyOn(Buffer, 'from');
+        for (const split of [2, raw.length - 3, raw.length - 2, raw.length - 1]) {
+          const text = `${raw.slice(0, split)}\r\n${raw.slice(split)}`;
+          const result = await pii({}, text, config);
+          expect(result.tripwireTriggered).toBe(true);
+          expect(result.info.encoded_analysis_incomplete).toBe(true);
+          expect(result.info.error).toContain(`${size} bytes`);
+        }
+        expect(decode).not.toHaveBeenCalled();
+        decode.mockRestore();
+      }
+    }
+  );
+});
