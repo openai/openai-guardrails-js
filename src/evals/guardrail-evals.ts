@@ -264,11 +264,9 @@ export class GuardrailEval {
       throw new Error('No stages were successfully evaluated');
     }
 
-    // Note: JsonResultsReporter.save_multi_stage would need to be implemented
-    // For now, save each stage separately
     for (const [stage, results] of Object.entries(allResults)) {
       const stageMetrics = allMetrics[stage] as ReturnType<typeof calculator.calculate>;
-      await reporter.save(results, stageMetrics, this.outputDir);
+      await reporter.save(results, stageMetrics, this.outputDir, stage);
     }
 
     console.info(`Evaluation completed. Results saved to: ${this.outputDir}`);
