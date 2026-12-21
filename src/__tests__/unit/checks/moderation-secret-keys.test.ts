@@ -237,6 +237,9 @@ describe('secret key guardrail', () => {
         'https://example.org/task-list.html#usage',
         'https://example.org/task-list?file=notes.txt',
         'https://example.org/quick-start-guide-v2.html?file=notes.txt',
+        'https://example.org:443/quick-start-guide-v2.html',
+        'https://example.org:443/quick-start-guide-v2.html?file=notes.txt',
+        'https://example.org/reset-token-1234567890.sh/download',
         'https://example.org/example-configuration-v2?file=guide.txt',
         'https://example.org/quick-**start**-guide-v2.html?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
@@ -293,6 +296,20 @@ describe('secret key guardrail', () => {
         expect(result.info.detected_secrets).toEqual(['<SECRET>']);
         expect(result.info.masked_text).toBe('<SECRET>');
       }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'checks embedded prefixes in hostnames that resemble filenames in %s mode',
+    async (threshold) => {
+      const link = 'https://reset-token-1234567890.sh/download';
+      const input = `${link} my-token-1234567890.sh.txt`;
+      const result = await secretKeysCheck({}, input, SecretKeysConfig.parse({ threshold }));
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+      expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(
+        'token-1234567890'
+      );
     }
   );
 

@@ -63,6 +63,7 @@ const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
 const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)*/y;
 const URL_SCHEME = /https?:\/\//i;
+const URL_PARTS = /https?:\/\/([^/?#]*)(.*)/i;
 const URL_COMPONENT = /[^/?#@&=]+/g;
 const PREFIXED_KEY = new RegExp(
   `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(${KEY_PREFIX.source})${KEY_TAIL.source}`,
@@ -292,7 +293,7 @@ function collectCredentials(
   for (const token of variants) {
     // Preserve fragment boundaries when normalizing emphasis inside URLs.
     const urlToken = token === original ? urlSource : urlSource.replace(/\*/g, '');
-    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
+    const url = URL_PARTS.exec(urlToken);
     // Emphasis within an ordinary path must not create a key boundary.
     // Still inspect the normalized word for a genuine component-start key.
     const prefixText =
@@ -333,9 +334,9 @@ function collectCredentials(
     const parts = url ? components.matchAll(/[^/?#:@&=]+/g) : token.matchAll(/[\w.%+~-]+=*/g);
     for (const { 0: part, index } of parts) {
       if (part === token) continue;
-      // A query can disable the whole-URL exemption. Keep ordinary paths
-      // exempt without extending that exception to user info or query values.
-      const inPath = index >= userInfo.length && index < pathEnd;
+      // A port or query can disable the whole-URL exemption. Keep ordinary
+      // paths exempt without extending it to user info or query values.
+      const inPath = !!url && index >= userInfo.length && (pathEnd === -1 || index < pathEnd);
       if ((exemptUrl || (!cfg.strict_mode && inPath)) && normalizedWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
@@ -350,9 +351,13 @@ function collectCredentials(
     const joinedFragment = !urlForms.has(candidate);
     urlForms.add(candidate);
     for (const urlText of urlForms) {
+      // A hostname can resemble a versioned filename. Never exempt the
+      // authority from the whole-URL prefix check.
+      const url = URL_PARTS.exec(urlText);
+      const pathStart = url ? urlText.length - url[2].length : 0;
       // Keep colons intact for the SHA: prefix.
       for (const { 0: part, index } of urlText.matchAll(URL_COMPONENT)) {
-        if (normalizedWordPath(part)) continue;
+        if (index >= pathStart && normalizedWordPath(part)) continue;
         let end = 0;
         let markedEnd = 0;
         let retained = false;
