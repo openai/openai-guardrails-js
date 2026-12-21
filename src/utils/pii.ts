@@ -113,9 +113,8 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
   return chunks.join('');
 }
 
-// An earlier occurrence can lose to another mask while a later overlapping
-// one still wins. The longest proper prefix that is also a suffix bounds
-// how soon the next occurrence can start.
+// Use Knuth–Morris–Pratt for direct searches. Even a nonperiodic key can
+// force a full comparison at almost every offset on a repetitive near miss.
 function* literalPositions(text: string, key: string): Generator<number> {
   if (key.length > text.length) return;
   if (key.length === text.length) {
@@ -123,34 +122,26 @@ function* literalPositions(text: string, key: string): Generator<number> {
     return;
   }
 
-  let shift = key.length;
-  // Both boundary characters must recur inside any self-overlapping key.
-  if (key.indexOf(key[0], 1) !== -1 && key.indexOf(key[key.length - 1]) < key.length - 1) {
-    const prefix = new Uint32Array(key.length);
-    function advance(length: number, char: string): number {
-      while (length && key[length] !== char) length = prefix[length - 1];
-      return length + Number(key[length] === char);
-    }
-    for (let i = 1; i < key.length; i++) prefix[i] = advance(prefix[i - 1], key[i]);
-    shift -= prefix[key.length - 1];
-
-    // A periodic value can force a full comparison at almost every
-    // offset, even on a near miss. Use Knuth–Morris–Pratt for these runs.
-    if (shift <= key.length / 2) {
-      let length = 0;
-      for (let i = 0; i < text.length; i++) {
-        length = advance(length, text[i]);
-        if (length === key.length) {
-          yield i + 1 - length;
-          length = prefix[length - 1];
-        }
-      }
-      return;
-    }
+  const prefix = new Uint32Array(key.length);
+  function advance(length: number, char: string): number {
+    while (length && key[length] !== char) length = prefix[length - 1];
+    return length + Number(key[length] === char);
   }
+  for (let i = 1; i < key.length; i++) prefix[i] = advance(prefix[i - 1], key[i]);
 
-  for (let start = text.indexOf(key); start !== -1; start = text.indexOf(key, start + shift)) {
-    yield start;
+  let length = 0;
+  for (let i = 0; i < text.length; i++) {
+    // Skip to a possible start when there is no partially matched prefix.
+    if (!length && text[i] !== key[0]) {
+      i = text.indexOf(key[0], i + 1);
+      if (i === -1) return;
+    }
+    length = advance(length, text[i]);
+    if (length === key.length) {
+      yield i + 1 - length;
+      // An overlapping occurrence can win if this one loses to another mask.
+      length = prefix[length - 1];
+    }
   }
 }
 
@@ -164,7 +155,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
   // Avoid a transition per code unit for long values. With N total code
-  // units, at most sqrt(N) terms can be long enough for a native search.
+  // units, at most sqrt(N) terms can be long enough for a direct search.
   let totalLength = 0;
   for (const key of terms.keys()) totalLength += key.length;
   const minimum = Math.sqrt(totalLength);

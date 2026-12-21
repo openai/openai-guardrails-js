@@ -164,7 +164,7 @@ it('masks literal suffixes, repeats and contextual values embedded in larger tok
   );
 });
 
-it('handles a single long value without building a per-character matcher', () => {
+it('masks repeated copies of a single long value', () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const email = `${'x'.repeat(100_000)}@example.org`;
   const results = [
@@ -174,6 +174,23 @@ it('handles a single long value without building a per-character matcher', () =>
     '<EMAIL_ADDRESS>, <EMAIL_ADDRESS>'
   );
 });
+
+it.each(['x', 'y'])(
+  'avoids repeated full comparisons on long email near misses ending in %s',
+  async (last) => {
+    const run = 'x'.repeat(64_000);
+    const address = `${run}@b.${run.slice(1)}${last}`;
+    const text = `${run}${run} ${address}`;
+    const result = await pii({}, text, PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS] }));
+    const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+    const indexOf = vi.spyOn(String.prototype, 'indexOf');
+    const masked = client.applyPreflightModifications(text, [result]);
+    const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
+    indexOf.mockRestore();
+    expect(searches.every(([key]) => key.length === 1)).toBe(true);
+    expect(masked).toBe(`${run}${run} <EMAIL_ADDRESS>`);
+  }
+);
 
 it('keeps unusually long and ordinary values in the same mask', () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
@@ -196,7 +213,7 @@ it('keeps unusually long and ordinary values in the same mask', () => {
 it.each([
   [25, 40_000],
   [125, 8_000],
-])('uses native search for %i values with %i-character runs', (count, length) => {
+])('skips to possible starts for %i values with %i-character runs', (count, length) => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const addresses = Array.from(
     { length: count },
@@ -210,7 +227,7 @@ it.each([
   const masked = client.applyPreflightModifications(text, results);
   const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
   indexOf.mockRestore();
-  expect(new Set(searches.map(([key]) => key))).toEqual(new Set(addresses));
+  expect(new Set(searches.map(([key]) => key))).toEqual(new Set(['u']));
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });
 
@@ -229,7 +246,7 @@ it('shares a scan across many addresses with long single-child paths', () => {
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });
 
-it('retains overlapping opportunities for long values searched natively', () => {
+it('retains overlapping opportunities for long values searched directly', () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const group = '4'.repeat(4_096);
   const prefix = 'x'.repeat(8_192) + group;
@@ -259,9 +276,9 @@ it('masks periodic locations without rescanning overlapping intervals', async ()
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const indexOf = vi.spyOn(String.prototype, 'indexOf');
   const masked = client.applyPreflightModifications(text, [result]);
-  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
   indexOf.mockRestore();
-  expect(searches).toHaveLength(0);
+  expect(searches.every(([key]) => key.length === 1)).toBe(true);
   expect(masked).toBe(expected);
 });
 

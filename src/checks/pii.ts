@@ -917,17 +917,13 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   // consecutive single line breaks without absorbing prose or blank lines.
   if (/[\r\n]/.test(text)) yield* _base64Candidates(text, true);
 
-  // Scan each mixed token once. A valid %HH escape and a literal ASCII
-  // character each represent one byte. Malformed escapes delimit candidates.
+  // A valid %HH escape and a literal ASCII character each represent one
+  // byte. Malformed escapes delimit candidates.
   const percentEscape = /%[0-9A-Fa-f]{2}/y;
   const literal = /[A-Za-z0-9._@+-]+/y;
-  // encodeURIComponent and URLSearchParams can leave ! ~ * ' ( ) unescaped.
-  // Count them inside explicit components, but keep the matching boundaries.
   const componentLiteral = /[A-Za-z0-9._@+!~*'()-]+/y;
-  for (let i = 0; i < text.length; ) {
-    const start = i;
-    const explicit = /[=/?#&]/.test(text[start - 1]);
-    const characters = explicit ? componentLiteral : literal;
+  function scan(start: number, characters: RegExp) {
+    let i = start;
     let escapes = 0;
     while (i < text.length) {
       characters.lastIndex = i;
@@ -937,26 +933,41 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       escapes++;
       i += 3;
     }
-    if (escapes > 0) {
-      // A period before a URL delimiter belongs to the path segment.
-      // In prose, exclude unescaped sentence punctuation from the size.
-      let end = i;
-      if (text[start - 1] !== '=' && !/[/?#&]/.test(text[end])) {
-        while (text[end - 1] === '.') end--;
-      }
-      _checkDecodedSize('URL', end - start - 2 * escapes);
-      // Only split the component once its decoded size is known to fit.
-      for (const part of text.slice(start, end).matchAll(/[^!~*'()]+/g)) {
-        if (!part[0].includes('%')) continue;
-        const offset = start + part.index;
-        let last = offset + part[0].length;
+    return { end: i, escapes };
+  }
+  function checkSize(start: number, end: number, escapes: number) {
+    // Exclude sentence punctuation, but keep periods in query keys and
+    // values or before a URL delimiter.
+    if (text[start - 1] !== '=' && !/[=/?#&]/.test(text[end])) {
+      while (text[end - 1] === '.') end--;
+    }
+    _checkDecodedSize('URL', end - start - 2 * escapes);
+  }
+  for (let i = 0; i < text.length; ) {
+    const start = i;
+    const { end, escapes } = scan(start, componentLiteral);
+    i = end + 1;
+    if (!escapes) continue;
+    // encodeURIComponent and URLSearchParams can leave ! ~ * ' ( ) unescaped.
+    // Count the complete component before decoding any part. A following =
+    // identifies a form key even when the query has no leading question mark.
+    if (/[=/?#&]/.test(text[start - 1]) || text[end] === '=') {
+      checkSize(start, end, escapes);
+    }
+    // Keep independent matches separated by punctuation in both URL values
+    // and ordinary prose. Check each token before copying it.
+    for (let offset = start; offset < end; ) {
+      const part = scan(offset, literal);
+      if (part.escapes) {
+        checkSize(offset, part.end, part.escapes);
+        let last = part.end;
         if (text[offset - 1] !== '=') {
           while (text[last - 1] === '.') last--;
         }
         yield _urlCandidate(offset, text.slice(offset, last));
       }
+      offset = part.end + 1;
     }
-    i++;
   }
 }
 

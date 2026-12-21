@@ -183,7 +183,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  'counts periods before URL delimiters and unescaped literals with block=%s',
+  'counts periods and unescaped literals in URL paths, keys and values with block=%s',
   async (block) => {
     const config = PIIConfig.parse({
       entities: [PIIEntity.EMAIL_ADDRESS],
@@ -192,9 +192,16 @@ it.each([false, true])(
     });
     function examples(bytes: number) {
       const path = `https://example.invalid/path/${'%78'.repeat(bytes - 1)}.`;
+      const key = `${'@'.repeat(bytes - 1)}.`;
+      const form = new URLSearchParams([[key, '1']]).toString();
       const value = (separator: string) =>
         `${'@'.repeat(5_000)}${separator}${'@'.repeat(bytes - 5_001)}`;
       return [
+        `?${form}`,
+        form,
+        `first=1&${form}`,
+        new URLSearchParams([[value('*'), '1']]).toString(),
+        new URLSearchParams({ q: key }).toString(),
         `${path}/rest`,
         `${path}?key=ok`,
         `${path}#fragment`,
@@ -232,8 +239,8 @@ it('preserves URL component separators between independent encoded matches', asy
   });
 });
 
-it('counts only the decoded URL candidate before sentence punctuation', async () => {
-  const text = `${'%78'.repeat(10_000)}.`;
+it('counts only independent URL candidates before sentence punctuation', async () => {
+  const text = `${'%78'.repeat(10_000)}. (${'%78'.repeat(10_000)})!`;
   const result = await pii(
     {},
     text,
