@@ -355,9 +355,19 @@ function collectCredentials(
       // authority from the whole-URL prefix check.
       const url = URL_PARTS.exec(urlText);
       const pathStart = url ? urlText.length - url[2].length : 0;
+      const queryStart = urlText.indexOf('?', pathStart);
+      const fragmentStart = urlText.indexOf('#', pathStart);
       // Keep colons intact for the SHA: prefix.
       for (const { 0: part, index } of urlText.matchAll(URL_COMPONENT)) {
-        if (index >= pathStart && normalizedWordPath(part)) continue;
+        if (index >= pathStart && normalizedWordPath(part)) {
+          // A numeric query value can look like a versioned path. Retain its
+          // embedded keys while leaving unrelated filename parameters alone.
+          const inQuery =
+            queryStart !== -1 &&
+            index > queryStart &&
+            (fragmentStart === -1 || index < fragmentStart);
+          if (!found || !inQuery || (hasAllowedExtension(part) && !credentials.has(part))) continue;
+        }
         let end = 0;
         let markedEnd = 0;
         let retained = false;

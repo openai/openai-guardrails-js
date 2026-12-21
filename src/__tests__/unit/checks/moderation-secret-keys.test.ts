@@ -243,6 +243,8 @@ describe('secret key guardrail', () => {
         'https://example.org/example-configuration-v2?file=guide.txt',
         'https://example.org/quick-**start**-guide-v2.html?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
+        'https://example.org/download?id=task-list&file=my-api-reference.md',
+        'https://example.org/reset-token-1234567890?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
         'https://example.org/reset-token-explanation#usage',
         'https://example.org/reset-token-explanation#section2',
@@ -359,6 +361,27 @@ describe('secret key guardrail', () => {
         expect(result.tripwireTriggered).toBe(true);
         expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
         expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(credential);
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'retains numeric keys from query values without masking filename parameters in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      const key = 'token-1234567890';
+      for (const suffix of ['', '&file=my-api-reference.md', '#usage']) {
+        const input = `https://example.org/download?id=reset-${key}${suffix} my-${key}.txt my-api-reference.md`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET> my-api-reference.md');
+        const plainTextError = await checkPlainText(input, {
+          guardrails: [{ name: 'Secret Keys', config }],
+        }).catch((err: unknown) => err);
+        expect(plainTextError).toBeInstanceOf(Error);
+        for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+          expect(JSON.stringify(data)).not.toContain(key);
+        }
       }
     }
   );
