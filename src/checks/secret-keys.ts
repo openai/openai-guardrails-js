@@ -334,10 +334,11 @@ function collectCredentials(
     const parts = url ? components.matchAll(/[^/?#:@&=]+/g) : token.matchAll(/[\w.%+~-]+=*/g);
     for (const { 0: part, index } of parts) {
       if (part === token) continue;
-      // Only ordinary paths are exempt. User info, queries and fragments
-      // can contain credentials even when the whole URL looks ordinary.
+      // Keep word paths and ordinary anchors exempt. A fragment containing
+      // a key prefix still needs checking even if the whole URL is exempt.
       const inPath = !!url && index >= userInfo.length && (pathEnd === -1 || index < pathEnd);
-      if (!cfg.strict_mode && inPath && normalizedWordPath(part)) continue;
+      const ordinaryAnchor = exemptUrl && !KEY_PREFIX.test(part);
+      if (!cfg.strict_mode && (inPath || ordinaryAnchor) && normalizedWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;

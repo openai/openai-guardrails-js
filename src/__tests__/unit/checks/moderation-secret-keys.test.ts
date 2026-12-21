@@ -230,6 +230,8 @@ describe('secret key guardrail', () => {
         'https://example.org/task-list',
         'https://example.org/task-list#section2',
         'https://example.org/task-list#123',
+        'https://example.org/download#example-configuration-v2',
+        'https://example.org/download#quick-start-guide-v2',
         'https://example.org/**ta**sk-list',
         'https://example.org/**reset**-token-v2.html',
         'ht*tp#s://example.org/t*a*sk-list#section2',
