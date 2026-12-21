@@ -43,11 +43,13 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 // Keep control-bearing prefixes visible to the separate ambiguity check.
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
 const BARE_IP_SOURCE = /(?:\d{1,3}\.){3}\d+/.source;
+const BARE_IP_RE = new RegExp(`^${BARE_IP_SOURCE}$`);
 const BARE_HOST_SOURCE = String.raw`(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|${BARE_IP_SOURCE})`;
 // These characters can occur in a path. Resume looking for independent
 // schemes here without truncating the token sent to the URL parser.
 const URL_RESUME_RE = /[\\[\]{}|^`]/;
 const BARE_SEPARATOR_RE = /[,;，、；。！？—'()[\]{}|^`]/;
+const IMAGE_PART_END_RE = /[,\s<>"\\/:?#]/;
 // This runs only on a scanned host, including its internationalized labels.
 // A separator with more host text after it can also end a standalone IP.
 const IP_BEFORE_HOST_RE = new RegExp(
@@ -179,11 +181,12 @@ function imageCandidateEnds(text: string) {
   const sources = new Map<number, number>();
   // A fallback image src can use the same filename. Its value still
   // follows the normal single-attribute checks, without descriptors.
-  const source = /<img(?=[\s/])[^<>]*?[\s/]src\s*=\s*(["'])\s*/gi;
+  const source = /<img(?=[\s/])[^<>]*?[\s/]src\s*=\s*(["'])[\t\n\f\r ]*/gi;
   for (const match of text.matchAll(source)) {
     const start = match.index + match[0].length;
-    const end = text.indexOf(match[1], start);
-    if (end >= 0) sources.set(start, end);
+    let end = text.indexOf(match[1], start);
+    while (end > start && /[\t\n\f\r ]/.test(text[end - 1])) end--;
+    if (end > start) sources.set(start, end);
   }
 
   const attribute = /(?:^|[\s/])(?:image)?srcset\s*=\s*(["'])/gi;
@@ -330,7 +333,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const { split } = body;
       const imageEnd = images.candidates.get(start);
       tokenEnd = Math.min(body.tokenEnd, imageEnd ?? text.length);
-      const destinationEnd = imageEnd ?? quotedAttributeEnd(text, start) ?? body.destinationEnd;
+      const destinationEnd =
+        imageEnd ??
+        images.sources.get(start) ??
+        quotedAttributeEnd(text, start) ??
+        body.destinationEnd;
       if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
         // A Markdown destination or quoted HTML attribute can end before
         // the rest of the token resolves to a different path.
@@ -518,7 +525,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       if (match) {
         const imageEnd = images.candidates.get(candidate.index);
-        const attributeEnd = imageEnd ?? quotedAttributeEnd(text, candidate.index);
+        const attributeEnd =
+          imageEnd ??
+          images.sources.get(candidate.index) ??
+          quotedAttributeEnd(text, candidate.index);
         if (attributeEnd !== undefined) {
           const value = text.slice(candidate.index, attributeEnd);
           if (imageEnd === undefined && value.length + 1 < match.length) {
@@ -693,8 +703,7 @@ function scanUrlBody(
     if (
       (match[0] === '[' || imageComma) &&
       name &&
-      /[a-z]$/i.test(name) &&
-      /[\w-]/.test(text[match.index - 1]) &&
+      !BARE_IP_RE.test(name) &&
       kind === 'url' &&
       !hostless &&
       adjacentEnds.length === 0
@@ -702,15 +711,20 @@ function scanUrlBody(
       const nameEnd = match.index + name.length + 1;
       const bracketed =
         match[0] === '[' &&
+        /[\w-]/.test(text[match.index - 1]) &&
         text.startsWith('//', contentStart - 2) &&
         text[nameEnd] === ']' &&
         text[nameEnd + 1] !== '(';
-      // The host pattern can stop within a filename such as 200.jp2.
-      // Read just this comma-delimited part of the image path once.
+      // Read each comma-delimited part up to a URL boundary. Filenames
+      // can include Unicode and punctuation on either side of the comma.
       let imageSuffix = false;
-      if (imageComma) {
+      if (
+        imageComma &&
+        !IMAGE_PART_END_RE.test(text[match.index - 1]) &&
+        text.startsWith(name, match.index + 1)
+      ) {
         let end = match.index + 1;
-        while (end < imageEnd && /[\w.%-]/.test(text[end])) end++;
+        while (end < imageEnd && !IMAGE_PART_END_RE.test(text[end])) end++;
         imageSuffix = end === imageEnd || (end < imageEnd && /[,?#]/.test(text[end]));
       }
       // Advance once through the path and stop at a query, fragment or backslash.

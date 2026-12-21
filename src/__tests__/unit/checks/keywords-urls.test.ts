@@ -1009,6 +1009,10 @@ describe('urls guardrail', () => {
     ],
     ['https://images.test/fit/320,200.jpg', 'https://images.test/fit/640,400.jpg'],
     ['https://images.test/fit/320,200.jp2', 'https://images.test/fit/640,400.jpg'],
+    ['https://images.test/fit/café,small.jpg', 'https://images.test/fit/café,large.jpg'],
+    ['https://images.test/banner,small.fr-été.jpg', 'https://images.test/banner,large.fr-été.jpg'],
+    ['//images.test/cafe\u0301,small.jpg', '//images.test/📷,large.jpg'],
+    ['//images.test/cover+,small.jpg@2x', '//images.test/cover~,large.png-📷'],
     ['//images.test/thumbnail,small.jpg,retina', '//images.test/thumbnail,large.jpg,retina'],
     ['//images.test/fit/320,200.jpg', '//images.test/fit/640,400.jpg'],
     ['//images.test/fit/320,200.jpg?v=1', '//images.test/fit/640,400.jpg#image'],
@@ -1022,21 +1026,28 @@ describe('urls guardrail', () => {
     expect(blocked.info.blocked).toEqual([second]);
   });
 
-  it.each(['<img src="FIRST"', "<IMG alt='sample' SRC = 'FIRST'"])(
-    'keeps the complete fallback image path in %s',
-    async (image) => {
-      const first = 'https://images.test/fit/320,200.jpg';
-      const second = 'https://images.test/fit/640,400.jpg';
-      const text = `${image.replace('FIRST', first)} srcset="${first} 1x, ${second} 2x">`;
-      const config = UrlsConfig.parse({ url_allow_list: [first, second] });
-      const result = await urls({}, text, config);
-      expect(result.info.detected).toEqual([first, second]);
-      expect(result.tripwireTriggered).toBe(false);
-    }
-  );
+  it.each([
+    '<img src="FIRST"',
+    "<IMG alt='sample' SRC = 'FIRST'",
+    '<img src="FIRST "',
+    "<img src=' \tFIRST \r\n'",
+  ])('keeps the complete fallback image path in %s', async (image) => {
+    const first = 'https://images.test/fit/320,200.jpg';
+    const second = 'https://images.test/fit/640,400.jpg';
+    const text = `${image.replace('FIRST', first)} srcset="${first} 1x, ${second} 2x">`;
+    const config = UrlsConfig.parse({ url_allow_list: [first, second] });
+    const result = await urls({}, text, config);
+    expect(result.info.detected).toEqual([first, second]);
+    expect(result.tripwireTriggered).toBe(false);
+  });
 
   it.each([
     ['https://example.test/docs/thumb,evil.test', 'evil.test'],
+    [
+      '<img src=" https://example.test/docs/café,small.jpg\\..\\..\\private ">',
+      'https://example.test/docs/café,small.jpg\\..\\..\\private',
+    ],
+    ['<img src="https://example.test/docs/café,(evil.test)">', 'evil.test'],
     ['<a href="https://example.test/docs/thumb,evil.test">open</a>', 'evil.test'],
     ['<script src="https://example.test/docs/thumb,evil.test"></script>', 'evil.test'],
     ['<img src="https://example.test/docs/thumb,small.jp2,evil.test/path">', 'evil.test/path'],
