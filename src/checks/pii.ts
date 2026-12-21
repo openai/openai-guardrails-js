@@ -223,6 +223,7 @@ interface EncodedCandidate {
   encodedText: string;
   decodedText: string;
   literalPlus?: string;
+  boundaries?: Map<number, number>;
 }
 
 class EncodedPiiSizeError extends Error {}
@@ -316,7 +317,12 @@ const KNOWN_BIC_BODY = new RegExp(
   `(?:${KNOWN_BIC_PREFIXES.join('|')})[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?`
 );
 
-const EMAIL_BODY = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const STREET_SUFFIX =
+  /Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Place|Pl|Court|Ct|Way|Highway|Hwy|Parkway|Pkwy|Circle|Cir|Trail|Trl|Terrace|Ter/;
+const STREET_ADDRESS = new RegExp(`\\d{1,6}\\s[A-Za-z0-9\\s]+(?:${STREET_SUFFIX.source})\\b`, 'gi');
+const CITY_ADDRESS = /\d{1,6}\s[A-Za-z0-9\s]+,[A-Za-z\s]+,\s*[A-Z]{2}/g;
+const EMAIL_DOMAIN = /@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const EMAIL_BODY = new RegExp(`[A-Za-z0-9._%+-]+${EMAIL_DOMAIN.source}`);
 const SSN_BODY = /\d{3}-\d{2}-\d{4}|\d{9}/;
 const URL_BODY =
   /https?:\/\/(?:[-\w.])+(?::[0-9]+)?(?:\/(?:[\w/_.])*(?:\?(?:[\w&=%.])*)?(?:#(?:[\w.])*)?)?/g;
@@ -347,15 +353,7 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
   [PIIEntity.IP_ADDRESS]: [_identifier(/(?:[0-9]{1,3}\.){3}[0-9]{1,3}/)],
   [PIIEntity.NRP]: [{ regex: /\b[A-Za-z]+ [A-Za-z]+\b/g }],
   // _locationMatches verifies the boundary before the house number.
-  [PIIEntity.LOCATION]: [
-    {
-      regex:
-        /\d{1,6}\s[A-Za-z0-9\s]+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Place|Pl|Court|Ct|Way|Highway|Hwy|Parkway|Pkwy|Circle|Cir|Trail|Trl|Terrace|Ter)\b/gi,
-    },
-    {
-      regex: /\d{1,6}\s[A-Za-z0-9\s]+,[A-Za-z\s]+,\s*[A-Z]{2}\b/g,
-    },
-  ],
+  [PIIEntity.LOCATION]: [{ regex: STREET_ADDRESS }, { regex: CITY_ADDRESS }],
   [PIIEntity.PERSON]: [{ regex: /\b[A-Z][a-z]+ [A-Z][a-z]+\b/g }],
   [PIIEntity.PHONE_NUMBER]: [_identifier(/(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/)],
   [PIIEntity.MEDICAL_LICENSE]: [_identifier(/[A-Z]{2}\d{6}/)],
@@ -431,6 +429,10 @@ function* _locationMatches(
   pattern: RegExp
 ): Generator<RegExpExecArray> {
   const regex = new RegExp(pattern.source, pattern.flags.replace('g', 'y'));
+  const suffix =
+    boundaries && pattern === STREET_ADDRESS
+      ? new RegExp(`(?<=${STREET_SUFFIX.source})`, 'iy')
+      : undefined;
   let previousEnd = 0;
 
   for (const run of text.matchAll(/[A-Za-z0-9\s]+/g)) {
@@ -451,9 +453,29 @@ function* _locationMatches(
         continue;
       }
       regex.lastIndex = start;
-      const match = regex.exec(text);
+      let match = regex.exec(text);
+      if (pattern === CITY_ADDRESS) {
+        // The state code has a fixed end. Check either word boundary.
+        const end = regex.lastIndex;
+        if (match && !boundaries?.[end] && end < text.length && /\w/.test(text[end])) break;
+      } else if (boundaries && suffix) {
+        // Only the last eligible street ending can extend the greedy
+        // match. Check bounded suffixes before trying the body once.
+        for (let end = runEnd; end > (match ? regex.lastIndex : start); end--) {
+          if (!boundaries[end]) continue;
+          suffix.lastIndex = end;
+          if (!suffix.test(text)) continue;
+          regex.lastIndex = 0;
+          const extended = regex.exec(text.slice(start, end));
+          if (extended) {
+            extended.index += start;
+            match = extended;
+          }
+          break;
+        }
+      }
       if (match) {
-        previousEnd = regex.lastIndex;
+        previousEnd = start + match[0].length;
         yield match;
       }
       break;
@@ -706,35 +728,78 @@ function* _boundaryMatches(
       if (!match[1]) continue;
       // An adjacent filename can itself contain dots. Keep the last
       // original boundary after a dot and at least two TLD letters.
-      const address = match[1];
-      let letters = -1;
+      const domain = match[1].indexOf('@');
       let end = 0;
-      for (let i = address.indexOf('@') + 2; i < address.length; i++) {
-        if (address[i] === '.') letters = 0;
-        else if (letters >= 0 && /[A-Za-z]/.test(address[i])) letters++;
-        else letters = -1;
-        if (letters >= 2 && boundaries[match.index + i + 1]) end = match.index + i + 1;
+      for (const offset of _emailEndings(
+        match[1].slice(domain),
+        match.index + domain,
+        boundaries
+      )) {
+        end = offset;
       }
       if (end) yield [match.index, end];
     }
   }
 }
 
+function* _emailEndings(domain: string, start: number, boundaries: Uint8Array) {
+  let letters = -1;
+  for (let i = 2; i < domain.length; i++) {
+    if (domain[i] === '.') letters = 0;
+    else if (letters >= 0 && /[A-Za-z]/.test(domain[i])) letters++;
+    else letters = -1;
+    if (letters >= 2 && boundaries[start + i + 1]) yield start + i + 1;
+  }
+}
+
+// A stripped separator between two addresses can join the next local
+// part to the previous domain. Inspect each pair of adjacent domains once,
+// splitting only after a complete TLD and before another address.
+function _emailBreaks({ text, boundaries }: PiiReading): number[] {
+  const splits: number[] = [];
+  if (!boundaries) return splits;
+  let previous: RegExpExecArray | undefined;
+  for (const match of text.matchAll(new RegExp(EMAIL_DOMAIN.source, 'g'))) {
+    const after = match.index + match[0].length;
+    const validEnd =
+      after === text.length ||
+      !/\w/.test(text[after]) ||
+      !_emailEndings(match[0], match.index, boundaries).next().done;
+    if (previous && validEnd) {
+      let local = match.index;
+      while (local > previous.index + 1 && /[A-Za-z0-9._%+-]/.test(text[local - 1])) local--;
+      for (const end of _emailEndings(previous[0], previous.index, boundaries)) {
+        if (local <= end && end < match.index && /\w/.test(text[end])) {
+          splits.push(end);
+          break;
+        }
+      }
+    }
+    previous =
+      match.index > 0 && /[A-Za-z0-9._%+-]/.test(text[match.index - 1]) ? match : undefined;
+  }
+  return splits;
+}
+
 function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) {
   const findings = _detections(readings, false);
+  const breaks = entities.includes(PIIEntity.EMAIL_ADDRESS) ? _emailBreaks(readings[0]) : [];
   for (const reading of readings) {
-    const { text } = reading;
     const seen = new Set<string>();
-    for (const entity of entities) {
+    function collect(entity: PIIEntity, from: number, to: number) {
+      const text = reading.text.slice(from, to);
+      const segment: PiiReading = { text };
+      if (reading.boundaries) segment.boundaries = reading.boundaries.subarray(from, to + 1);
       for (const definition of DEFAULT_PII_PATTERNS[entity] ?? []) {
-        const regex = new RegExp(definition.regex.source, definition.regex.flags);
         const matches =
-          entity === PIIEntity.LOCATION ? _locationMatches(reading, regex) : text.matchAll(regex);
+          entity === PIIEntity.LOCATION
+            ? _locationMatches(segment, definition.regex)
+            : text.matchAll(definition.regex);
         for (const match of matches) {
           const value = match[definition.group ?? 0];
           if (!value) continue;
           const relativeIndex = definition.group != null ? match[0].indexOf(value) : 0;
-          const start = match.index + relativeIndex;
+          const start = from + match.index + relativeIndex;
           const end = start + value.length;
           const key = `${entity}:${start}:${end}`;
           if (seen.has(key)) continue;
@@ -742,9 +807,24 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
           findings.add(reading, start, end, [entity]);
         }
       }
-      for (const [start, end] of _boundaryMatches(reading, entity)) {
-        findings.add(reading, start, end, [entity], true);
+      for (const [start, end] of _boundaryMatches(segment, entity)) {
+        findings.add(reading, from + start, from + end, [entity], true);
       }
+    }
+    for (const entity of entities) {
+      let from = 0;
+      if (entity === PIIEntity.EMAIL_ADDRESS) {
+        for (const split of breaks) {
+          let to = split;
+          if (reading.offsets) {
+            to = from;
+            while (reading.offsets[to] < split) to++;
+          }
+          collect(entity, from, to);
+          from = to;
+        }
+      }
+      collect(entity, from, reading.text.length);
     }
   }
   return findings.result();
@@ -755,20 +835,31 @@ function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
   for (const reading of readings) {
     function record(candidate: EncodedCandidate): boolean {
       const matched = new Set<string>();
+      let first = Infinity;
+      let last = 0;
       for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
         if (!decoded) continue;
         const detection = _collectPlainDetections(_piiReadings(decoded), config.entities);
         for (const entity of Object.keys(detection.mapping)) matched.add(entity);
+        if (candidate.boundaries) {
+          for (const span of detection.spans) {
+            first = Math.min(first, span.start);
+            last = Math.max(last, span.end);
+          }
+        }
       }
       if (!matched.size) return false;
       const entities = config.entities.filter((entity) => matched.has(entity));
-      findings.add(reading, candidate.start, candidate.end, entities);
+      const start = candidate.boundaries?.get(first) ?? candidate.start;
+      const end = candidate.boundaries?.get(last) ?? candidate.end;
+      findings.add(reading, start, end, entities);
       return true;
     }
 
     for (const candidate of _findEncodedCandidates(reading.text)) {
       if (!record(candidate) && candidate.encodedText.includes('%')) {
-        _checkEscapedRuns(candidate, record);
+        const alternate = _urlWithBoundaries(candidate, reading.boundaries);
+        if (!alternate || !record(alternate)) _checkEscapedRuns(candidate, record);
       }
     }
   }
@@ -1063,6 +1154,36 @@ function _urlCandidate(start: number, encodedText: string): EncodedCandidate {
       new URLSearchParams(`v=${encodedText.replace(/\+/g, '%2B')}`).get('v') ?? '';
   }
   return candidate;
+}
+
+// Restore original boundaries within an already size-checked mixed token.
+// Keep escapes intact and decode each piece once. Record the corresponding
+// source offsets so an unrelated label or suffix can stay outside the mask.
+function _urlWithBoundaries(
+  candidate: EncodedCandidate,
+  boundaries?: Uint8Array
+): EncodedCandidate | undefined {
+  const { start, end, encodedText } = candidate;
+  if (!boundaries?.subarray(start + 1, end).includes(1)) return;
+  const offsets = new Map<number, number>();
+  const decoded: string[] = [];
+  const literal: string[] = [];
+  let from = 0;
+  let length = 0;
+  for (let i = 0; i < encodedText.length; ) {
+    i += encodedText[i] === '%' ? 3 : 1;
+    if (i < encodedText.length && !boundaries[start + i]) continue;
+    const part = _urlCandidate(start + from, encodedText.slice(from, i));
+    decoded.push(part.decodedText);
+    literal.push(part.literalPlus ?? part.decodedText);
+    length += normalizePii(part.decodedText).length;
+    offsets.set(length, start + i);
+    from = i;
+  }
+  if (decoded.length === 1) return;
+  const result = { ...candidate, decodedText: decoded.join('\u2063'), boundaries: offsets };
+  if (candidate.literalPlus) result.literalPlus = literal.join('\u2063');
+  return result;
 }
 
 // An adjacent literal can erase a word boundary when decoding a mixed token.

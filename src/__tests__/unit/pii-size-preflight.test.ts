@@ -215,6 +215,63 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     );
   });
 
+  it.each([
+    ['alice\u2063%40example.org\u2063123', 'alice%40example.org'],
+    ['ali\u2063ce%4\u20630example.org\u2063123', 'alice%40example.org'],
+    ['alice+\u2063%40example.org\u2063123', 'alice+%40example.org'],
+  ])('keeps original boundaries across mixed percent escapes in %s', async (text, value) => {
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [value] });
+    expect(result.info.checked_text).toBe('<EMAIL_ADDRESS_ENCODED>\u2063123');
+    expect(client.applyPreflightModifications(text, [result])).toBe('<EMAIL_ADDRESS>\u2063123');
+  });
+
+  it('keeps adjacent email addresses separate even when both domains are split', async () => {
+    const text =
+      'alice@example.org\u2063bob@pri\u2063vate.example\u2063eve@oth\u2063er.org\u2063123';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: ['alice@example.org', 'bob@private.example', 'eve@other.org'],
+    });
+    const expected = '<EMAIL_ADDRESS>\u2063<EMAIL_ADDRESS>\u2063<EMAIL_ADDRESS>\u2063123';
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+  });
+
+  it('keeps a split domain intact before an invalid address', async () => {
+    const text = 'alice@example.or\u2063g@private.example1';
+    const result = await pii({}, text, config);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: ['alice@example.org'] });
+    expect(result.info.checked_text).toBe('<EMAIL_ADDRESS>@private.example1');
+    expect(client.applyPreflightModifications(text, [result])).toBe(result.info.checked_text);
+  });
+
+  it.each([
+    ['12 Ma\u2063in St', '12 Main Stnext'],
+    ['12 Ma\u2063in St, Springfield, I\u2063L', '<LOCATION>, Springfield, ILnext'],
+    ['12 Ma\u2063in, Springfield, IL', '12 Main, Springfield, ILnext'],
+  ])('restores the end boundary of %s', async (value, joinedMask) => {
+    const options = PIIConfig.parse({
+      block,
+      entities: [PIIEntity.LOCATION],
+      detect_encoded_pii: true,
+    });
+    const text = `${value}\u2063next`;
+    const result = await pii({}, text, options);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.checked_text).toBe('<LOCATION>\u2063next');
+    expect(client.applyPreflightModifications(text, [result])).toBe('<LOCATION>\u2063next');
+    const encoded = Buffer.from(text).toString('base64');
+    const hidden = await pii({}, encoded, options);
+    expect(hidden.tripwireTriggered).toBe(block);
+    expect(hidden.info.checked_text).toBe('<LOCATION_ENCODED>');
+    expect(client.applyPreflightModifications(encoded, [hidden])).toBe('<LOCATION>');
+    const joined = await pii({}, `${value.replaceAll('\u2063', '')}next`, options);
+    expect(joined.info.checked_text).toBe(joinedMask);
+  });
+
   it('keeps the last eligible email ending before a filename', async () => {
     const text = 'alice\u2063@example.or\u2063g\u20631.mp3';
     const result = await pii({}, text, config);
@@ -587,6 +644,35 @@ it('retains a shorter prefix when a crossing match displaces its longer match', 
   const detected = { FIRST: ['o1xyz'], LONG: ['foo1'], HEAD: ['fo'] };
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
   expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
+});
+
+it('limits replay across different lengths at the same winner edge', async () => {
+  const n = 40;
+  const digits = '1'.repeat(4 * n);
+  const addresses = [];
+  for (let j = 2; j <= n; j++) {
+    const suffix = `@${digits}.${'y'.repeat(j)}`;
+    addresses.push('x'.repeat(2 * n - 2 * j + 2) + suffix, `x${suffix}`);
+  }
+  const crossing = `a@b.${'z'.repeat(4 * n + 4)}${'x'.repeat(2 * n)}@${digits}.${'y'.repeat(n)}_ |`;
+  const text = `CVV: 111 |${addresses.join(' ')} ${crossing.repeat(n)}`;
+  const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS, PIIEntity.CVV] });
+  const result = await pii({}, text, config);
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const slices = vi.spyOn(String.prototype, 'slice');
+  const masked = client.applyPreflightModifications(text, [result]);
+  const searched = slices.mock.calls.reduce(
+    (total, [start, end], i) =>
+      slices.mock.contexts[i] === text ? total + (end ?? text.length) - (start ?? 0) : total,
+    0
+  );
+  slices.mockRestore();
+  // Two sides per accepted match plus one pass for output construction.
+  expect(searched).toBeLessThanOrEqual(3 * text.length);
+  const tail = `<EMAIL_ADDRESS>${'<CVV>'.repeat(Math.floor(digits.length / 3))}_ |`;
+  expect(masked).toBe(
+    `CVV: <CVV> |${'<EMAIL_ADDRESS> '.repeat(addresses.length)}${tail.repeat(n)}`
+  );
 });
 
 it('resolves a chain of displaced email suffixes without full-message replays', async () => {

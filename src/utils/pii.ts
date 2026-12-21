@@ -407,11 +407,14 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
 
     const winners: Match[] = [];
     const coverage = new Uint32Array(text.length);
+    const revisited = new Set<number>();
     function revisit(start: number, end: number) {
       for (const match of longestMatches(text.slice(start, end)).values()) {
         match.start += start;
         match.end += start;
-        enqueue(match);
+        const existing = outer.get(match.start);
+        if (existing?.end === match.end) existing.nested ||= !!match.nested;
+        else enqueue(match);
       }
     }
 
@@ -433,23 +436,23 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
         if (outer.get(span.start)?.end !== span.end) spans.push(span);
       }
 
-      // The gaps are start-sorted and shorter than this batch. Merge
-      // overlapping gaps so periodic values need only one local search.
-      let left = 0;
-      let right = 0;
+      // At a winner's edge, even a later, shorter loser can expose at
+      // most length - 1 characters. Search that whole window once. Each
+      // winner pays for at most its own length on each side, and winners
+      // are disjoint. No other winner can fit entirely inside the window.
       for (const span of displaced) {
         const first = coverage[span.start];
         const last = coverage[span.end - 1];
-        const start = first ? winners[first - 1].end : span.start;
-        const end = last ? winners[last - 1].start : span.end;
-        if (start >= end) continue;
-        if (start > right) {
-          if (left < right) revisit(left, right);
-          left = start;
-        }
-        right = Math.max(right, end);
+        if (first && first === last) continue;
+        const edge = first ? winners[first - 1].end : winners[last - 1].start;
+        if (revisited.has(edge)) continue;
+        revisited.add(edge);
+        let start = first ? edge : Math.max(0, edge - length + 1);
+        let end = first ? Math.min(text.length, edge + length - 1) : edge;
+        if (coverage[start]) start = winners[coverage[start] - 1].end;
+        if (coverage[end - 1]) end = winners[coverage[end - 1] - 1].start;
+        if (start < end) revisit(start, end);
       }
-      if (left < right) revisit(left, right);
     }
     return spans;
   };
