@@ -41,8 +41,11 @@ describe('URL Filter control-bearing scheme prefixes', () => {
 
   it.each([
     ['ht\ttps:', '//[2001:db8::1]'],
+    ['ht\ttps:', '//{user}@[::1]/docs'],
+    ['ft\np:', '//|user@3221225985/docs'],
+    ['java\nscript:', '{}'],
     ['java\nscript:', '[1]'],
-  ])('rejects ambiguous %j before brackets', async (prefix, suffix) => {
+  ])('rejects ambiguous %j before punctuation', async (prefix, suffix) => {
     const result = await urls({}, prefix + suffix, config);
     expect(result.info.blocked).toContain(prefix);
   });

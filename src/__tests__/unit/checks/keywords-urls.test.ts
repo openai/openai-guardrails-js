@@ -414,6 +414,29 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual(candidates);
   });
 
+  it.each(['{user}', '}user', '|user', '^user', '`user', ']user'])(
+    'checks userinfo starting with punctuation in %s',
+    async (user) => {
+      const entries = ['example.test', '[::1]', '192.0.2.1'];
+      for (const link of [`https://${user}@[::1]/docs`, `//${user}@3221225985/docs`]) {
+        const result = await urls(
+          {},
+          `https://example.test/docs,${link}`,
+          UrlsConfig.parse({ url_allow_list: entries })
+        );
+        expect(result.info.blocked_reasons).toContain(
+          `${link}: Contains userinfo (potential credential injection)`
+        );
+        const allowed = await urls(
+          {},
+          link,
+          UrlsConfig.parse({ url_allow_list: entries, block_userinfo: false })
+        );
+        expect(allowed.info.allowed).toEqual([link]);
+      }
+    }
+  );
+
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
     'checks the canonical path after backslashes in %s',
     async (host) => {
@@ -917,6 +940,30 @@ describe('urls guardrail', () => {
       UrlsConfig.parse({ url_allow_list: ['a.b.example.test'], allow_subdomains: true })
     );
     expect(result.tripwireTriggered).toBe(false);
+  });
+
+  it.each(['，', '、', '；', '。', '！', '？', '—'])(
+    'checks an IP before a bare host separated by %s even when subdomains are allowed',
+    async (separator) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test'], allow_subdomains: true });
+      for (const host of ['www.example.test', '北.example.test', 'www。example.test']) {
+        const text = `192.0.2.1${separator}${host}`;
+        const result = await urls({}, text, config);
+        expect(result.info.blocked).toContain('192.0.2.1');
+        expect(result.info.detected).toContain(text);
+      }
+    }
+  );
+
+  it('checks each separated IP and keeps the complete DNS interpretation', async () => {
+    const text = '192.0.2.1，192.0.2.2、www.example.test';
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['192.0.2.1', 'example.test'] })
+    );
+    expect(result.info.allowed).toContain('192.0.2.1');
+    expect(result.info.blocked).toEqual(['192.0.2.2', text]);
   });
 
   it.each(['a-', 'a.'])('scans past long invalid hostnames made of %s', async (label) => {

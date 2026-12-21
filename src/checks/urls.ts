@@ -17,9 +17,13 @@ const DEFAULT_PORTS: Record<string, number> = {
 // Bound the total work of checking overlapping interpretations of a token.
 const MAX_OVERLAPPING_URLS = 16;
 const SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2})/i;
-// Use the same prefix for standalone links and those following punctuation.
-const URL_PREFIX_RE =
-  /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
+// Use the same token boundaries for standalone, adjacent and control-bearing
+// schemes. Punctuation such as a brace can start a URL's userinfo.
+const URL_DELIMITERS = '\\s<>"';
+const URL_PREFIX_RE = new RegExp(
+  String.raw`(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*://|(?:https?|ftp):[\\/]{2}|(?<![0-9/])//(?=/*[^/${URL_DELIMITERS}])|data:|javascript:|vbscript:|mailto:)(?=[^${URL_DELIMITERS}])`,
+  'gi'
+);
 const HOSTLESS_SCHEMES = new Set(['data', 'javascript', 'vbscript', 'mailto']);
 const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // WHATWG removes TAB/LF/CR before parsing. Recognize these scheme prefixes
@@ -30,7 +34,7 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
     .map(
       (scheme) =>
         [...scheme, ':'].join('[\\t\\n\\r]*') +
-        (HOSTLESS_SCHEMES.has(scheme) ? '(?=[^\\s<>"{}|^`\\]])' : '(?=[\\\\/]{2}[^\\s<>"{}|^`\\]])')
+        `(?=${HOSTLESS_SCHEMES.has(scheme) ? '' : '[\\\\/]{2}'}[^${URL_DELIMITERS}])`
     )
     .join('|')})`,
   'gi'
@@ -38,15 +42,22 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 // A new link after punctuation can be wrapped in parentheses or quotes.
 // Keep control-bearing prefixes visible to the separate ambiguity check.
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
-const BARE_HOST_SOURCE = /(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|(?:\d{1,3}\.){3}\d)/.source;
+const BARE_IP_SOURCE = /(?:\d{1,3}\.){3}\d+/.source;
+const BARE_HOST_SOURCE = String.raw`(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|${BARE_IP_SOURCE})`;
 // These characters can occur in a path. Resume looking for independent
 // schemes here without truncating the token sent to the URL parser.
 const URL_RESUME_RE = /[\\[\]{}|^`]/;
 const BARE_SEPARATOR_RE = /[,;，、；。！？—'()[\]{}|^`]/;
+// This runs only on a scanned host, including its internationalized labels.
+// A separator with more host text after it can also end a standalone IP.
+const IP_BEFORE_HOST_RE = new RegExp(
+  `(?:^|${BARE_SEPARATOR_RE.source})(${BARE_IP_SOURCE})(?=${BARE_SEPARATOR_RE.source}.)`,
+  'g'
+);
 const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
   `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}|(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
-  `(?<delimiter>[\\s<>"])|(?<resume>${URL_RESUME_RE.source})|['()]`;
+  `(?<delimiter>[${URL_DELIMITERS}])|(?<resume>${URL_RESUME_RE.source})|['()]`;
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
   if (value === undefined || value === null) {
@@ -262,7 +273,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     // Consume a failed hostname in one match instead of
     // retrying the same suffix at each hyphen or dot.
     /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}|(?<miss>[a-z0-9.-]*))/gi,
-    /\b(?<ip>(?:\d{1,3}\.){3}\d+)/g,
+    new RegExp(`\\b(?<ip>${BARE_IP_SOURCE})`, 'g'),
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
@@ -307,6 +318,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         if (!trailing) {
           token += suffix;
           end = pattern.lastIndex;
+          // Unicode punctuation may belong to a DNS name or separate bare
+          // hosts. Check each preceding IP as well as the complete name.
+          for (const adjacent of token.matchAll(IP_BEFORE_HOST_RE)) {
+            detectedUrls.push(adjacent[1]);
+          }
         }
       }
       // A prefixed dotted scheme can look like a bare domain. Exclude that
