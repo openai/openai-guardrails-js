@@ -1625,6 +1625,8 @@ describe('urls guardrail', () => {
             ['https://evil.test', 'https://evil.test'],
             ['//[::2]', '//[::2]'],
             ['java\tscript:1', 'java\tscript:'],
+            ['www.evil.test/path', 'www.evil.test/path'],
+            ['192.0.2.2/path', '192.0.2.2/path'],
           ]) {
             const text = `mailto:user@example.test?${field}=${first}${separator}${target}`;
             const result = await urls({}, text, config);
@@ -1656,6 +1658,39 @@ describe('urls guardrail', () => {
     expect(traversal.info.blocked).toEqual([escaped]);
   });
 
+  it('keeps exact bare hostnames visible at each position in the same mail field', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs'],
+    });
+    const domain = 'example.test/docs/file';
+    const ip = '192.0.2.1/docs/file';
+    const body = `%0A${domain}%20${ip}%0D%0A${domain}`;
+    const result = await urls({}, `mailto:?subject=ok&body=${body}`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([domain, ip]));
+    const last = await urls({}, `mailto:?body=${body}%09evil.test/path`, config);
+    expect(last.info.blocked).toEqual(['evil.test/path']);
+  });
+
+  it.each(['//[::1]', '//3221225985', 'example.test', '192.0.2.1'])(
+    'checks both interpretations of %s before a bare link in a mail field',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['[::1]/docs', 'example.test/docs', '192.0.2.1/docs', 'public.test'],
+      });
+      const first = `${host}/private`;
+      const combined = `${first}%0D%0Apublic.test/../../docs`;
+      const result = await urls({}, `mailto:?body=${combined}`, config);
+      expect(result.info.allowed).toContain(combined);
+      expect(result.info.blocked).toEqual([first]);
+      const traversal = `${host}/docs/file%20public.test/../../private`;
+      const escaped = await urls({}, `mailto:?body=${traversal}`, config);
+      expect(escaped.info.blocked).toEqual([traversal]);
+    }
+  );
+
   it.each([
     '//[::1]/private',
     '//3221225985/private',
@@ -1676,14 +1711,16 @@ describe('urls guardrail', () => {
 
   it('keeps encoded whitespace in ordinary paths and nested encoded mail values', async () => {
     const web = 'https://example.test/docs/file%20https://nested.test';
+    const path = 'https://example.test/docs/file%20www.nested.test';
     const field = '//example.test/docs/file%20name%26body=https://nested.test';
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],
-      url_allow_list: [web, field],
+      url_allow_list: [web, path, field],
     });
-    const result = await urls({}, `${web} mailto:?body=${field}`, config);
+    const text = `${web} ${path} mailto:?body=${field}&subject=intro%0A${field}`;
+    const result = await urls({}, text, config);
     expect(result.tripwireTriggered).toBe(false);
-    expect(result.info.allowed).toEqual(expect.arrayContaining([web, field]));
+    expect(result.info.allowed).toEqual(expect.arrayContaining([web, path, field]));
   });
 
   it('keeps checking independent mail fields past the overlap limit', async () => {
@@ -1694,9 +1731,13 @@ describe('urls guardrail', () => {
     const fields = 'x=//[::1]/docs&y=example.test\\docs&'.repeat(1000);
     const result = await urls({}, `mailto:?subject=hi&${fields}body=https://evil.test`, config);
     expect(result.info.blocked).toEqual(['https://evil.test']);
-    const chain = '//[::1]/docs/file%20'.repeat(1000);
-    const repeated = await urls({}, `mailto:?body=${chain}https://evil.test`, config);
-    expect(repeated.info.blocked).toContain('https://evil.test');
+    for (const [link, target] of [
+      ['//[::1]/docs/file%20', 'https://evil.test'],
+      ['example.test/docs/file%0D%0A', 'evil.test/path'],
+    ]) {
+      const repeated = await urls({}, `mailto:?body=${link.repeat(1000)}${target}`, config);
+      expect(repeated.info.blocked).toContain(target);
+    }
   });
 
   it('keeps ampersands in ordinary web queries and encoded mail field values', async () => {

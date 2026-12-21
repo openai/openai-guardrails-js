@@ -42,11 +42,13 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 // A new link after punctuation can be wrapped in parentheses or quotes.
 // Keep control-bearing prefixes visible to the separate ambiguity check.
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
+const MAIL_SPACE_RE = /(?:%(?:20|0[9a-d]))+/gi;
 const MAIL_PREFIX_RE = new RegExp(`^${ADJACENT_SCHEME_SOURCE}`, 'i');
-type MailPrefix = { prefix: string; end: number };
+type MailPrefix = { prefix?: string; end: number };
 const BARE_IP_SOURCE = /(?:\d{1,3}\.){3}\d+/.source;
 const BARE_IP_RE = new RegExp(`^${BARE_IP_SOURCE}$`);
 const BARE_HOST_SOURCE = String.raw`(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|${BARE_IP_SOURCE})`;
+const MAIL_HOST_RE = new RegExp(`^${BARE_HOST_SOURCE}`, 'i');
 // These characters can occur in a path. Resume looking for independent
 // schemes here without truncating the token sent to the URL parser.
 const URL_RESUME_RE = /[\\[\]{}|^`]/;
@@ -284,13 +286,16 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     const tail = text.slice(queryStart, queryEnd);
     // Encoded ASCII whitespace can separate links in a mail field. Look
     // for a prefix from its actual start so the hex digits cannot become
-    // part of the scheme or prevent recognition of a scheme-relative URL.
-    for (const space of tail.matchAll(/(?:%(?:20|0[9a-d]))+/gi)) {
+    // part of a scheme or hostname or hide a scheme-relative URL.
+    for (const space of tail.matchAll(MAIL_SPACE_RE)) {
       const index = queryStart + space.index;
       const after = index + space[0].length;
-      const next = MAIL_PREFIX_RE.exec(text.slice(after));
+      const rest = text.slice(after);
+      const next = MAIL_PREFIX_RE.exec(rest);
       if (next) {
         mailLinks.set(index, { prefix: next[1] ?? next[2], end: after + next[0].length });
+      } else if (MAIL_HOST_RE.test(rest)) {
+        mailLinks.set(index, { end: after });
       }
     }
     let from = queryStart;
@@ -332,7 +337,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     let prefix = candidate[1];
     if (candidate[0] === '%') {
       const next = mailLinks.get(candidate.index);
-      if (!next) continue;
+      if (!next?.prefix) continue;
       prefix = next.prefix;
       if (ASCII_URL_CONTROL_RE.test(prefix)) {
         detectedUrls.push(prefix);
@@ -445,6 +450,14 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
 
   const urlRanges: { start: number; end: number }[] = [...schemeRanges];
 
+  // Preserve offsets while keeping the last hex digits of an encoded
+  // separator out of the next bare hostname. Validate the original text.
+  const bareText = mailLinks.size
+    ? text.replace(MAIL_SPACE_RE, (space, index) =>
+        mailLinks.has(index) ? ' '.repeat(space.length) : space
+      )
+    : text;
+
   // Scan bare domains and IPs only outside explicit URL tokens. Matches and
   // ranges are ordered, so each pass advances through the ranges just once.
   const barePatterns = [
@@ -463,7 +476,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     // A path outside a mail link can span the full token. Its cached end
     // cannot be reused for a bare URL inside a single mail field.
     const extendedPaths: { url?: ExtendedPath; mailField?: ExtendedPath } = {};
-    for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
+    for (let candidate = pattern.exec(bareText); candidate; candidate = pattern.exec(bareText)) {
       if (candidate.groups?.miss !== undefined) {
         continue;
       }
@@ -481,7 +494,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // A contained name belongs only to its own URL. A later mail query must
       // remain visible even when the full enclosing token includes it.
       const preceding = text[candidate.index - 1];
+      const afterMailSpace = bareText[candidate.index - 1] !== preceding;
       if (
+        !afterMailSpace &&
         (candidate.index < continuationEnd ||
           (candidate.index < bareContinuationEnd && preceding !== '\\')) &&
         (!BARE_SEPARATOR_RE.test(preceding) || containedNames.has(candidate.index))
@@ -494,10 +509,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         // Only bare IPs need to consume continuing DNS labels. An IP inside
         // a mail recipient must leave the next address visible after Unicode
         // punctuation. Advance past each suffix once, including IDNA labels.
-        const suffix = text.slice(end).match(/^(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?/u)?.[0] ?? '';
+        const suffix =
+          bareText.slice(end).match(/^(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?/u)?.[0] ?? '';
         pattern.lastIndex += suffix.length;
         const trailing =
-          (pattern.lastIndex === text.length || /\s/.test(text[pattern.lastIndex])) &&
+          (pattern.lastIndex === text.length || /\s/.test(bareText[pattern.lastIndex])) &&
           /^[，、；。！？]+$/.test(suffix);
         if (!trailing) {
           token += suffix;
@@ -524,7 +540,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const inMailQuery = kind === 'mailField';
       const hostEnd = end;
       if (text[end] === '/') {
-        const pathEnd = text
+        const pathEnd = bareText
           .slice(end, resume)
           .search(inMailQuery ? MAIL_PATH_END_RE : BARE_PATH_END_RE);
         end = pathEnd === -1 ? (resume ?? text.length) : end + pathEnd;
@@ -546,7 +562,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // once and bound the number of overlapping suffixes we validate.
       if (
         text[end] === '\\' ||
-        (end > hostEnd && (end === resume || BARE_SEPARATOR_RE.test(text[end])))
+        (end > hostEnd &&
+          (end === resume || mailLinks.has(end) || BARE_SEPARATOR_RE.test(text[end])))
       ) {
         if (!extendedPath || end >= extendedPath.end) {
           const body = scanUrlBody(text, candidate.index, hostEnd, {
@@ -581,15 +598,6 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         } else {
           overLimit.add(extendedPath.outer);
         }
-      } else if (mailLinks.size && end > hostEnd) {
-        // Ordinary slash paths skip scanUrlBody. Check the first link
-        // before a later one can change its path. These spans are disjoint.
-        for (let index = hostEnd; index < end; index++) {
-          if (text[index] === '%' && mailLinks.has(index)) {
-            detectedUrls.push(text.slice(candidate.index, index));
-            break;
-          }
-        }
       }
       if (match) {
         const imageEnd = images.candidates.get(candidate.index);
@@ -618,7 +626,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
             : /^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`]*/;
           // A bare name in a partially recognized recipient cannot own
           // the mail query or hide control-bearing schemes in its fields.
-          const tail = text.slice(end, resume ?? nextQuery).match(tailPattern);
+          const tail = bareText.slice(end, resume ?? nextQuery).match(tailPattern);
           coveredEnd = end + (tail?.[0].length ?? 0);
           urlRanges.push({ start: candidate.index, end: coveredEnd });
         }
