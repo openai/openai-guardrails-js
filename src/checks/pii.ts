@@ -633,7 +633,13 @@ function _detections(readings: PiiReading[], encoded: boolean) {
           for (const entity of hit.entities) inside.set(entity, hit);
         } else {
           hit.entities = hit.entities.filter(
-            (entity) => !hasIsolatedLabel(readings[0].text, hit, inside.get(entity))
+            (entity) =>
+              !hasIsolatedLabel(
+                readings[0].text,
+                hit,
+                inside.get(entity),
+                !encoded && entity === PIIEntity.EMAIL_ADDRESS
+              )
           );
         }
       }

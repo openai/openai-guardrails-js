@@ -308,6 +308,26 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     }
   );
 
+  it.each([
+    ['or\u200bg', 'org', 'or'],
+    ['co\u200b.uk', 'co.uk', 'co'],
+  ])('keeps an isolated email label when the domain contains %s', async (domain, full, short) => {
+    const options = PIIConfig.parse({ block, entities: [PIIEntity.EMAIL_ADDRESS] });
+    const text = `Email\u2066alice@example.${domain}\u2069`;
+    const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069';
+    const result = await pii({}, text, options);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [`alice@example.${full}`] });
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+
+    // The shorter spelling can still be a valid mapping elsewhere.
+    const mixed = `${text} or Emailalice@example.${short}`;
+    const extra = await pii({}, mixed, options);
+    expect(extra.info.checked_text).toBe(`${expected} or <EMAIL_ADDRESS>`);
+    expect(client.applyPreflightModifications(mixed, [extra])).toBe(extra.info.checked_text);
+  });
+
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';
@@ -329,6 +349,18 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
       'first.\u2067last@example.org\u2069',
       'first.last@example.org',
       'last@example.org',
+    ],
+    [
+      PIIEntity.EMAIL_ADDRESS,
+      '123\u2066tag@example.or\u200bg\u2069',
+      '123tag@example.org',
+      'tag@example.org',
+    ],
+    [
+      PIIEntity.EMAIL_ADDRESS,
+      'alice+\u2066tag@example.or\u200bg\u2069',
+      'alice+tag@example.org',
+      'tag@example.org',
     ],
     [PIIEntity.US_BANK_NUMBER, '1234\u206656789012\u2069', '123456789012', '56789012'],
     [PIIEntity.US_BANK_NUMBER, '\u206612345678\u20699012', '123456789012', '12345678'],

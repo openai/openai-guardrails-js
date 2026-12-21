@@ -117,15 +117,17 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
 export function hasIsolatedLabel(
   text: string,
   outer: { start: number; end: number },
-  inner?: { start: number; end: number }
+  inner: { start: number; end: number } | undefined,
+  email: boolean
 ): boolean {
-  return (
-    !!inner &&
-    outer.start <= inner.start &&
-    outer.end >= inner.end &&
-    !/[^A-Za-z]/.test(text.slice(outer.start, inner.start)) &&
-    !/[^A-Za-z]/.test(text.slice(inner.end, outer.end))
-  );
+  if (!inner || outer.start > inner.start || outer.end <= inner.start) return false;
+  if (/[^A-Za-z]/.test(text.slice(outer.start, inner.start))) return false;
+  // A break inside the domain can produce a shorter address joined to
+  // the label. Both matches must include the same @ inside the isolate.
+  if (outer.end < inner.end) {
+    return email && outer.start < inner.start && text.slice(inner.start, outer.end).includes('@');
+  }
+  return !/[^A-Za-z]/.test(text.slice(inner.end, outer.end));
 }
 
 // A longer detected literal elsewhere in the message can coincide with
@@ -157,7 +159,8 @@ function isolateMappings(
   return [...isolated, ...spans]
     .sort((a, b) => b.start - a.start || a.end - b.end)
     .filter((span) => {
-      if (hasIsolatedLabel(normalized, span, inside.get(span.replacement))) return false;
+      const email = span.replacement === '<EMAIL_ADDRESS>';
+      if (hasIsolatedLabel(normalized, span, inside.get(span.replacement), email)) return false;
       if (isolated.has(span)) inside.set(span.replacement, span);
       return true;
     });
