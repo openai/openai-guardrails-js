@@ -197,3 +197,30 @@ it('checks an unpadded folded payload before trailing prose', async () => {
   expect(result.tripwireTriggered).toBe(true);
   expect(result.info.error).toContain('10002 bytes');
 });
+
+it.each([
+  ['', '\n'],
+  ['data:text/plain;base64,', '\n'],
+  ['data:text/plain;base64,', ''],
+])('counts Base64 made of hex digits after %j with separator %j', async (prefix, separator) => {
+  const text = prefix + Array.from({ length: 3_334 }, () => 'aEF0').join(separator);
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+  );
+  expect(result.tripwireTriggered).toBe(true);
+  expect(result.info.encoded_analysis_incomplete).toBe(true);
+  expect(result.info.error).toContain('10002 bytes');
+});
+
+it('keeps the hex size check when a Base64 label is misleading', async () => {
+  const text = `base64,${'78'.repeat(10_001)}`;
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+  );
+  expect(result.tripwireTriggered).toBe(true);
+  expect(result.info.error).toContain('Hex decoded content too large (10001 bytes)');
+});

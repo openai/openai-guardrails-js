@@ -369,6 +369,17 @@ describe('pii guardrail', () => {
       expect(result.info.checked_text).toBe(`${prefix}<EMAIL_ADDRESS_ENCODED>${suffix}`);
     });
 
+    it.each([
+      ['', 'aEB0\naC50\nbEF0'],
+      ['data:text/plain;base64,', 'aEB0\naC50\nbEF0'],
+      ['data:text/plain;BASE64,', 'aEB0aC50bEF0aEF0aEF0aEF0'],
+      ['base64,', Buffer.from('john@example.org').toString('hex')],
+    ])('checks ambiguous encoded text after %j: %s', async (prefix, encoded) => {
+      const result = await pii({}, prefix + encoded, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(`${prefix}<EMAIL_ADDRESS_ENCODED>`);
+    });
+
     it('masks a multiline data URL without its prefix or following text', async () => {
       const result = await pii(
         {},

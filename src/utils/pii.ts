@@ -109,11 +109,12 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     const key = normalizePii(value);
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
-  // Keep up to four longest values out of the per-character transition
-  // table. An unusually long address can otherwise dominate its memory.
-  const direct = Array.from(terms)
-    .sort(([a], [b]) => b.length - a.length)
-    .slice(0, 4);
+  // Avoid a transition per code unit for long values. With N total code
+  // units, at most sqrt(N) terms can be long enough for a native search.
+  let totalLength = 0;
+  for (const key of terms.keys()) totalLength += key.length;
+  const threshold = Math.sqrt(totalLength);
+  const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
   for (const [key] of direct) terms.delete(key);
   function directMatches(text: string): ReplacementSpan[] {
     const spans: ReplacementSpan[] = [];

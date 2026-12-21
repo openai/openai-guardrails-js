@@ -108,7 +108,7 @@ it('masks many distinct checked addresses without searching the text for each va
   const output = client.applyPreflightModifications(text, results);
   const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
   indexOf.mockRestore();
-  expect(new Set(searches.map(([key]) => key)).size).toBeLessThanOrEqual(4);
+  expect(searches).toHaveLength(0);
   expect(output).toBe('<EMAIL_ADDRESS> '.repeat(4_000).trim());
 });
 
@@ -173,4 +173,22 @@ it('keeps unusually long and ordinary values in the same mask', () => {
   expect(client.applyPreflightModifications(addresses.join(' '), results)).toBe(
     addresses.map(() => '<EMAIL_ADDRESS>').join(' ')
   );
+});
+
+it('uses native search for many unusually long values', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const addresses = Array.from(
+    { length: 25 },
+    (_, i) => `${String.fromCharCode(65 + i)}${'x'.repeat(40_000)}@example.org`
+  );
+  const text = addresses.join(' ');
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
+  ];
+  const indexOf = vi.spyOn(String.prototype, 'indexOf');
+  const masked = client.applyPreflightModifications(text, results);
+  const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
+  indexOf.mockRestore();
+  expect(new Set(searches.map(([key]) => key))).toEqual(new Set(addresses));
+  expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });

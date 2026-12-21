@@ -618,6 +618,11 @@ function _possibleBase64Text(fragment: string, atStart: boolean, atEnd: boolean)
   }
 }
 
+function _hasBase64Prefix(text: string, start: number): boolean {
+  while (start > 0 && /\s/.test(text[start - 1])) start--;
+  return text.slice(Math.max(0, start - 7), start).toLowerCase() === 'base64,';
+}
+
 function _base64Candidate(
   text: string,
   start: number,
@@ -628,7 +633,13 @@ function _base64Candidate(
   if (length % 4 !== 0 || length < 8) return;
   const encodedText = text.slice(start, end);
   const padding = text[end - 1] === '=' ? (/=\s*=$/.test(encodedText) ? 2 : 1) : 0;
-  if (!padding && /^[\da-fA-F\s]+$/.test(encodedText)) return; // Likely hex.
+  // Only defer to the hex scanner for a complete contiguous hex token.
+  // Folded or explicitly labeled Base64 can use the very same alphabet.
+  if (!padding && length === end - start) {
+    const hex = new RegExp(HEX_PATTERN.source, 'y');
+    hex.lastIndex = start;
+    if (hex.test(text) && hex.lastIndex === end && !_hasBase64Prefix(text, start)) return;
+  }
 
   // Count only the payload before compacting folded lines or decoding anything.
   const bytes = (length / 4) * 3 - padding;
