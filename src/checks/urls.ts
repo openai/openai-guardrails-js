@@ -122,8 +122,10 @@ function detectUrls(text: string): string[] {
   // Pattern 1: URLs with schemes (highest priority)
   // Consume non-letter prefixes at token boundaries without retrying every
   // suffix of a long scheme-like token. The capture retains only the URL.
+  // A mail link must not absorb the next URL in a list. Allow commas and
+  // apostrophes inside an address list only when followed by a mailbox.
   const schemePattern =
-    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:|mailto:)[^\s<>"{}|\\^`[\]]+)/gi;
+    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:)[^\s<>"{}|\\^`[\]]+|mailto:(?:[^\s<>"{}|\\^`[\]',;()]|[',](?=[^\s<>"{}|\\^`[\]',;():?@]+@))+)/gi;
   const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
   for (const candidate of text.matchAll(schemePattern)) {
     // Exclude only the captured URL, leaving discarded prefixes available

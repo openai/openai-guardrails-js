@@ -391,6 +391,29 @@ describe('urls guardrail', () => {
     expect(result.tripwireTriggered).toBe(true);
   });
 
+  it.each([
+    'mailto:user@example.com,https://other.test',
+    "['mailto:user@example.com','https://other.test']",
+    'mailto:user@example.com;https://other.test',
+    '(mailto:user@example.com)(https://other.test)',
+  ])('checks the separate URL next to an allowed mail link in %s', async (text) => {
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ allowed_schemes: ['mailto', 'https'], url_allow_list: ['example.com'] })
+    );
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.allowed).toEqual(['mailto:user@example.com']);
+    expect(result.info.blocked).toContainEqual(expect.stringContaining('https://other.test'));
+  });
+
+  it('keeps multiple mail recipients and query parameters together', async () => {
+    const link = 'mailto:user@example.com,friend@other.test?subject=hello&body=good%20day';
+    const result = await urls({}, link, UrlsConfig.parse({ allowed_schemes: ['mailto'] }));
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.detected).toEqual([link]);
+  });
+
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(
     'retains the explicit %s scheme for policy validation',
     async (scheme) => {
