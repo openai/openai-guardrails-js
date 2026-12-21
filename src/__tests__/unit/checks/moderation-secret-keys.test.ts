@@ -229,6 +229,10 @@ describe('secret key guardrail', () => {
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/task-list',
         'https://example.org/task-list#section2',
+        'https://example.org/task-list#123',
+        'https://example.org/**ta**sk-list',
+        'https://example.org/**reset**-token-v2.html',
+        'ht*tp#s://example.org/t*a*sk-list#section2',
         'ht#tps://example.org/task-list#section2',
         'https://example.org/task-list.html#usage',
         'https://example.org/task-list?file=notes.txt',
@@ -290,13 +294,16 @@ describe('secret key guardrail', () => {
   );
 
   it.each(['balanced', 'permissive'] as const)(
-    'checks URLs with a split scheme and masks repeated keys in %s mode',
+    'masks repeated keys from URLs with split schemes or embedded prefixes in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
       for (const link of [
         'ht#tps://example.org/reset-token-34ac02',
         'ht*tp#s://example.org/reset-token-34ac02#usage',
         'http:/#/example.org/reset-token-34ac02?file=notes.txt',
+        'https://example.org/accesstoken-34#ac02',
+        'ht*tp#s://example.org/accesstoken-34*#ac02?x=1',
+        'https://example.org/reset-**token-34ac02**',
       ]) {
         const input = `${link} my-token-34ac02.txt`;
         const result = await secretKeysCheck({}, input, config);
@@ -309,6 +316,21 @@ describe('secret key guardrail', () => {
         for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
           expect(JSON.stringify(data)).not.toContain('token-34ac02');
         }
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'still detects keys at the start of emphasized URL components in %s mode',
+    async (threshold) => {
+      for (const url of [
+        'https://example.org/**sk-low**#usage',
+        'ht*tps://example.org/**ta**sk-list#s*k-low',
+      ]) {
+        const input = `${url} my-sk-low.txt`;
+        const result = await secretKeysCheck({}, input, SecretKeysConfig.parse({ threshold }));
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
       }
     }
   );
@@ -372,6 +394,8 @@ describe('secret key guardrail', () => {
       for (const url of [
         'https://example.org/reset-token-34ac02,reset-token-68ad03',
         'https://example.org/reset-token-34ac02*reset-token-68ad03',
+        'ht*tps://example.org/reset-token-34ac02*reset-token-68ad03',
+        'ht*tp#s://example.org/reset-to*ken-34ac02*reset-token-68ad03',
         'https://example.org/reset-to*ken-34ac02,reset-to*ken-68ad03',
         'https://example.org/reset-to#ken-34ac02*reset-token-68ad03',
         'https://example.org/reset-to*ken-34ac02#reset-token-68ad03',
@@ -728,6 +752,7 @@ describe('secret key guardrail', () => {
       'é'.repeat(524_289),
       'sk-a '.repeat(100_001),
       `https://example.org/${'token-'.repeat(5000)}34ac02`,
+      `https://example.org/${'xox'.repeat(5000)}34#ac02`,
       `sk-very-long-example ${'b'.repeat(500_000)}`,
       `sk-very-long-example ${'b'.repeat(250_000)}*`,
     ]) {

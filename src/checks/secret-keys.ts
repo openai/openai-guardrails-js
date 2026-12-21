@@ -61,8 +61,9 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/u;
 const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
-const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)+/y;
+const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)*/y;
 const URL_SCHEME = /https?:\/\//i;
+const URL_COMPONENT = /[^/?#@&=]+/g;
 const PREFIXED_KEY = new RegExp(
   `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_PREFIX.source}${KEY_TAIL.source}`,
   'gu'
@@ -190,14 +191,18 @@ function hasAllowedExtension(value: string): boolean {
 
 // Word-separated paths can score highly from separators and a version
 // suffix. Permit title case but keep checking mixed-case credentials.
-function isWordPath(component: string): boolean {
+function normalizedWordPath(component: string): string | undefined {
   // Components are already split at fragments. Ignore emphasis within a word.
-  const part = unwrappedValue(component.replace(/\*/g, ''));
+  const normalized = component.replace(/\*/g, '');
+  const part = unwrappedValue(normalized);
   const stem = hasAllowedExtension(part) ? part.slice(0, part.lastIndexOf('.')) : part;
   // A second word or a version suffix must follow the first word.
-  return (
-    /[-_]/.test(stem) && /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)*(?:[-_][vV]?\d+(?:\.\d+)*)?$/.test(stem)
-  );
+  if (
+    /[-_]/.test(stem) &&
+    /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)*(?:[-_][vV]?\d+(?:\.\d+)*)?$/.test(stem)
+  )
+    return normalized;
+  return undefined;
 }
 
 /**
@@ -216,23 +221,35 @@ function collectCredentials(
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   const original = variants[0];
   let urlSource = original;
-  if (original !== candidate && original.includes('#')) {
-    const scheme = URL_SCHEME.exec(candidate);
-    if (scheme && !URL_SCHEME.test(original.replace(/\*/g, ''))) {
-      // Restore only through the scheme. Later markers can separate keys
-      // or introduce a real fragment and must remain available for scanning.
-      const end = scheme.index + scheme[0].length;
-      let rawEnd = end;
-      for (let i = 0; i < rawEnd; i++) {
-        if (original[i] === '#' || original[i] === '*') rawEnd++;
-      }
-      urlSource = candidate.slice(0, end) + original.slice(rawEnd);
+  let originalOffsets: Uint32Array | undefined;
+  const scheme = original !== candidate && URL_SCHEME.exec(candidate);
+  if (scheme) {
+    originalOffsets = new Uint32Array(candidate.length);
+    let offset = 0;
+    for (let i = 0; i < original.length; i++) {
+      if (original[i] !== '#' && original[i] !== '*') originalOffsets[offset++] = i;
+    }
+    // Restore only the scheme. Preserve separators and fragment boundaries
+    // in the rest of the URL for component scanning and repeat masking.
+    const start = originalOffsets[scheme.index];
+    const end = originalOffsets[scheme.index + scheme[0].length - 1] + 1;
+    if (end - start !== scheme[0].length) {
+      urlSource = original.slice(0, start) + scheme[0] + original.slice(end);
     }
   }
   let found = alreadyMatched;
   let urlForms: Set<string> | undefined;
   for (const token of variants) {
-    for (const [key] of token.matchAll(PREFIXED_KEY)) {
+    // Preserve fragment boundaries when normalizing emphasis inside URLs.
+    const urlToken = token === original ? urlSource : urlSource.replace(/\*/g, '');
+    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
+    // Emphasis within an ordinary path must not create a key boundary.
+    // Still inspect the normalized word for a genuine component-start key.
+    const prefixText =
+      url && !cfg.strict_mode && token.includes('*')
+        ? urlToken.replace(URL_COMPONENT, (part) => normalizedWordPath(part) ?? part)
+        : token;
+    for (const [key] of prefixText.matchAll(PREFIXED_KEY)) {
       // The caller already retains whole tokens. A complete key needs no
       // further component scanning.
       if (key === token && variants.length === 1) return true;
@@ -244,9 +261,6 @@ function collectCredentials(
       found = looksRandom(candidate, cfg);
     }
 
-    // Preserve fragment boundaries when normalizing emphasis inside URLs.
-    const urlToken = token === original ? urlSource : urlSource.replace(/\*/g, '');
-    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
     if (url) {
       urlForms ??= new Set<string>();
       urlForms.add(urlToken);
@@ -259,7 +273,7 @@ function collectCredentials(
       : token.matchAll(/[\w.%+~-]+=*/g);
     for (const [part] of parts) {
       if (part === token) continue;
-      if (exemptUrl && isWordPath(part)) continue;
+      if (exemptUrl && normalizedWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;
@@ -271,20 +285,13 @@ function collectCredentials(
   // whole URL once and retain every embedded value for repeat masking.
   if (urlForms && KEY_PREFIX.test(candidate) && (found || looksRandom(candidate, cfg))) {
     const joinedFragment = !urlForms.has(candidate);
-    let originalOffsets: Uint32Array | undefined;
-    if (variants.length > 1) {
-      originalOffsets = new Uint32Array(candidate.length);
-      let offset = 0;
-      for (let i = 0; i < original.length; i++) {
-        if (original[i] !== '#' && original[i] !== '*') originalOffsets[offset++] = i;
-      }
-      urlForms.add(candidate);
-    }
+    urlForms.add(candidate);
     for (const urlText of urlForms) {
       // Keep colons intact for the SHA: prefix.
-      for (const { 0: part, index } of urlText.matchAll(/[^/?#@&=]+/g)) {
-        if (isWordPath(part)) continue;
+      for (const { 0: part, index } of urlText.matchAll(URL_COMPONENT)) {
+        if (normalizedWordPath(part)) continue;
         let end = 0;
+        let markedEnd = 0;
         for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
           const afterPrefix = start + prefix.length;
           if (originalOffsets && urlText === candidate) {
@@ -305,17 +312,25 @@ function collectCredentials(
               }
             }
             if (joinedFragment && !crossesFragment) {
-              // Only join an anchor inside a mixed alphanumeric key value.
-              // Requiring a word separator excludes incidental prefixes such
-              // as "sk-" in "task-list" and keeps these value scans disjoint.
-              if (!/[-_]/.test(part[start - 1])) continue;
-              MARKED_VALUE.lastIndex = rawEnd;
-              const value = MARKED_VALUE.exec(original)?.[0];
-              if (!value?.includes('#') || !/[a-zA-Z]/.test(value) || !/\d/.test(value)) {
+              // Embedded prefixes can share an alphanumeric run. Scan it
+              // once and charge overlapping suffixes to the repeat budget.
+              if (rawEnd < markedEnd) {
+                budget.remaining -= markedEnd - rawEnd;
+                if (budget.remaining < 0) return undefined;
+              } else {
+                MARKED_VALUE.lastIndex = rawEnd;
+                if (!MARKED_VALUE.test(original)) continue;
+                markedEnd = MARKED_VALUE.lastIndex;
+              }
+              const value = original.slice(rawEnd, markedEnd);
+              if (!value.includes('#') || !/[a-zA-Z]/.test(value) || !/\d/.test(value)) {
                 continue;
               }
-              // A word or version followed by a named anchor is still ordinary.
-              if (/^(?:[a-z]+|v\d+)#+[a-z]+\d*$/i.test(value.replace(/\*/g, ''))) continue;
+              // Preserve ordinary named anchors and numeric anchors after
+              // an incidental prefix inside a word, such as task-list#123.
+              const fragment = value.replace(/\*/g, '');
+              if (/^(?:[a-z]+|v\d+)#+[a-z]+\d*$/i.test(fragment)) continue;
+              if (!/[-_]/.test(part[start - 1]) && /^[a-z]+#+\d+$/i.test(fragment)) continue;
               // The next marker can separate two keys in the same component.
               rememberValue(credentials, prefix + value.split(/[*#]+/, 2).join(''));
             }
