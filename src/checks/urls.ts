@@ -179,7 +179,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
 
   const detectedUrls: string[] = [];
   const overLimit = new Set<string>();
-  const queryFields = new Set<number>();
+  const containedNames = new Set<number>();
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -230,7 +230,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         overLimit.add(text.slice(outer.start, outer.end));
         outer.rejected = true;
       }
-      const body = scanUrlBody(text, start, end, labelDepth > 0, checkFull, queryFields);
+      const body = scanUrlBody(text, start, end, labelDepth > 0, checkFull, containedNames);
       const { split } = body;
       tokenEnd = body.tokenEnd;
       const destinationEnd = quotedAttributeEnd(text, start) ?? body.destinationEnd;
@@ -311,13 +311,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // Scheme and control scans resume inside a URL, but a filename such
       // as images/logo.png is still part of its path. Keep bare targets
       // after a link separator visible, including inside overlapping paths.
-      // A query field belongs only to its own URL. A later mail query must
+      // A contained name belongs only to its own URL. A later mail query must
       // remain visible even when the full enclosing token includes it.
       const preceding = text[candidate.index - 1];
       if (
         (candidate.index < continuationEnd ||
           (candidate.index < bareContinuationEnd && preceding !== '\\')) &&
-        (!BARE_SEPARATOR_RE.test(preceding) || queryFields.has(candidate.index))
+        (!BARE_SEPARATOR_RE.test(preceding) || containedNames.has(candidate.index))
       ) {
         continue;
       }
@@ -374,7 +374,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // once and bound the number of overlapping suffixes we validate.
       if (text[end] === '\\' || (end > hostEnd && BARE_SEPARATOR_RE.test(text[end]))) {
         if (!extendedPath || end >= extendedPath.end) {
-          const body = scanUrlBody(text, candidate.index, hostEnd, false, true, queryFields);
+          const body = scanUrlBody(text, candidate.index, hostEnd, false, true, containedNames);
           extendedPath = {
             end: body.tokenEnd,
             outer: text.slice(candidate.index, body.tokenEnd),
@@ -454,7 +454,7 @@ function scanUrlBody(
   contentStart: number,
   inLabel: boolean,
   checkFull: boolean,
-  queryFields: Set<number>
+  containedNames: Set<number>
 ): {
   split: number | undefined;
   tokenEnd: number;
@@ -488,6 +488,7 @@ function scanUrlBody(
   let inQuery = false;
   const field = /\[[\w.-]*\]/y;
   let fieldsEnd = 0;
+  let pathCursor = contentStart;
   let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
@@ -516,7 +517,7 @@ function scanUrlBody(
           while (field.test(text)) fieldsEnd = field.lastIndex;
         }
         if (match.index < fieldsEnd && (text[fieldsEnd] === '=' || text[match.index - 1] === '=')) {
-          if (text[match.index + 1] !== ']') queryFields.add(match.index + 1);
+          if (text[match.index + 1] !== ']') containedNames.add(match.index + 1);
           continue;
         }
       }
@@ -541,6 +542,19 @@ function scanUrlBody(
     ) {
       tokenEnd = match.index;
       break;
+    }
+    // A word-internal apostrophe can precede a dotted filename suffix.
+    // Check for a path separator once, keeping quoted links and IPs visible.
+    const name = match.groups?.wrappedBare;
+    if (match[0] === "'" && name && /^[a-z]/i.test(name) && /[a-z]/i.test(text[match.index - 1])) {
+      while (pathCursor < match.index && !/[\\/]/.test(text[pathCursor])) pathCursor++;
+      const tail = text.slice(match.index + 1 + name.length);
+      // A port, a path, or a closing quote after the name or its query
+      // still identifies a separate destination.
+      if (pathCursor < match.index && !/^(?:[\\/:]|(?:[?#][^\s<>"']*)?')/.test(tail)) {
+        containedNames.add(match.index + 1);
+        continue;
+      }
     }
     // Bare domains in hostless payloads such as data:text/plain,example.com
     // are content rather than separate links.

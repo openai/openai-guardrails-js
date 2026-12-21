@@ -953,6 +953,38 @@ describe('urls guardrail', () => {
     }
   });
 
+  it.each(['https://example.test', '//example.test', 'example.test'])(
+    'keeps a filename apostrophe in the exact allowed path on %s',
+    async (host) => {
+      for (const path of [
+        "/docs/O'Brien.pdf",
+        "/docs/O'Brien.pdf?download=1",
+        "/docs/x[0]/O'Brien.pdf#intro",
+        "/docs\\O'Brien.pdf",
+      ]) {
+        const link = host + path;
+        const config = UrlsConfig.parse({ url_allow_list: [`https://example.test${path}`] });
+        for (const text of [link, `<a href="${link}">read</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+      }
+    }
+  );
+
+  it.each([
+    ["'evil.test'", 'evil.test'],
+    ["'evil.test?file=1'", 'evil.test'],
+    ["'evil.test/path", 'evil.test/path'],
+    ["'192.0.2.2", '192.0.2.2'],
+    ["'https://evil.test", 'https://evil.test'],
+  ])('checks the independent target after an apostrophe in %s', async (suffix, target) => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
+    const result = await urls({}, `https://example.test/docs/O${suffix}`, config);
+    expect(result.info.blocked).toEqual([target]);
+  });
+
   it.each([
     'https://example.test/docs/x)[y](z)\\..\\..\\private',
     '<https://example.test/docs)[label](bar)/../private>',
