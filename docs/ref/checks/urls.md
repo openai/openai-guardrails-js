@@ -27,10 +27,14 @@ original link text.
 - Separate links with whitespace. The filter recognizes some adjacent links,
   such as `https://example.com/docs,https://other.example`, and checks both
   the full token and the links it identifies. Other punctuation and link
-  combinations may be treated as part of a single URL. If more than 16 URL
-  interpretations overlap, the filter blocks the enclosing token and keeps
-  checking individual links. This limit does not apply to the total number
-  of links in text.
+  combinations may be treated as part of a single URL.
+- To limit repeated parsing of the same text, the filter tracks overlapping
+  candidates separately in each scan. Explicit and scheme-relative URLs
+  share one scan. Paths on bare domains and paths on bare IPv4 addresses
+  each have their own scan. If a scan exceeds 16 overlapping candidates,
+  the filter blocks the enclosing token and keeps checking individual
+  links. Adjacent links can be independent, and there is no overall limit
+  on the number of links in the text.
 - A scheme-relative link such as `//example.com/docs` follows the same
   destination rules as a bare URL. Scheme restrictions apply when the link
   includes an explicit scheme.

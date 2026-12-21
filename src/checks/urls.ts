@@ -61,7 +61,7 @@ const WRAPPED_SCHEME_SOURCE = `(?:${WRAPPED_HOST_PREFIX}|\\\\)(?=${ADJACENT_SCHE
 const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
   `${WRAPPED_SCHEME_SOURCE}|${WRAPPED_HOST_PREFIX}(?=(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
-  `(?<delimiter>[${URL_DELIMITERS}])|${URL_RESUME_RE.source}|['()]`;
+  `(?<delimiter>[${URL_DELIMITERS}])|${URL_RESUME_RE.source}|['()?#]`;
 // Stop consuming a bare path before a wrapped destination. A bracketed
 // filename without its own path can still belong to the current URL.
 const BARE_PATH_END_RE = new RegExp(
@@ -179,6 +179,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
 
   const detectedUrls: string[] = [];
   const overLimit = new Set<string>();
+  const queryFields = new Set<number>();
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -229,7 +230,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         overLimit.add(text.slice(outer.start, outer.end));
         outer.rejected = true;
       }
-      const body = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
+      const body = scanUrlBody(text, start, end, labelDepth > 0, checkFull, queryFields);
       const { split } = body;
       tokenEnd = body.tokenEnd;
       const destinationEnd = quotedAttributeEnd(text, start) ?? body.destinationEnd;
@@ -296,7 +297,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       | { end: number; outer: string; count: number; adjacentEnds: number[] }
       | undefined;
     for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
-      if (candidate.groups?.miss !== undefined) {
+      if (candidate.groups?.miss !== undefined || queryFields.has(candidate.index)) {
         continue;
       }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
@@ -371,7 +372,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // once and bound the number of overlapping suffixes we validate.
       if (text[end] === '\\' || (end > hostEnd && BARE_SEPARATOR_RE.test(text[end]))) {
         if (!extendedPath || end >= extendedPath.end) {
-          const body = scanUrlBody(text, candidate.index, hostEnd, false, true);
+          const body = scanUrlBody(text, candidate.index, hostEnd, false, true, queryFields);
           extendedPath = {
             end: body.tokenEnd,
             outer: text.slice(candidate.index, body.tokenEnd),
@@ -450,7 +451,8 @@ function scanUrlBody(
   start: number,
   contentStart: number,
   inLabel: boolean,
-  checkFull: boolean
+  checkFull: boolean,
+  queryFields: Set<number>
 ): {
   split: number | undefined;
   tokenEnd: number;
@@ -481,6 +483,8 @@ function scanUrlBody(
     'iy'
   );
   let brackets = 0;
+  let inQuery = false;
+  const field = /\[[\w.-]+\]/y;
   let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
@@ -492,11 +496,26 @@ function scanUrlBody(
       boundary.lastIndex = ipLiteral.lastIndex;
       continue;
     }
+    if (match[0] === '?' || match[0] === '#') {
+      inQuery = match[0] === '?';
+      continue;
+    }
     if (match[0] === '[') {
       if (brackets === 0) {
         labelStart = text[match.index - 1] === '!' ? match.index - 1 : match.index;
       }
       brackets++;
+      // Dotted query keys and values such as filter[user.name]=[logo.png]
+      // belong to this URL. Exclude only the field from the bare scans.
+      field.lastIndex = match.index;
+      if (
+        inQuery &&
+        field.test(text) &&
+        (text[match.index - 1] === '=' || text[field.lastIndex] === '=')
+      ) {
+        queryFields.add(match.index + 1);
+        continue;
+      }
     }
     if (match[0] === ']') brackets--;
     if (match[0] === '(') parentheses++;
@@ -531,6 +550,7 @@ function scanUrlBody(
       // each use their own first separator without rescanning the token.
       // An appended link or image starts at its label or image marker.
       if (adjacent) {
+        inQuery = false;
         const afterLabel = match[0] === '(' && text[match.index - 1] === ']' && brackets === 0;
         const end = afterLabel && labelStart !== undefined ? labelStart : match.index;
         if (end > contentStart) adjacentEnds.push(end);

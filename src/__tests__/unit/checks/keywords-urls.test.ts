@@ -598,6 +598,9 @@ describe('urls guardrail', () => {
         '\\images/logo.png',
         '/x[0]/logo.png',
         '?images[]=logo.png',
+        '?filter[user.name]=alice',
+        '?file=[logo.png]',
+        '/x[0]?file=[logo.png]&filter[user.name]=alice',
         '/{user}/logo.png',
       ]) {
         const link = `${host}/docs${path}`;
@@ -608,6 +611,19 @@ describe('urls guardrail', () => {
           const result = await urls({}, link + suffix, config);
           expect(result.info.blocked).toContainEqual(expect.stringContaining('evil.test'));
         }
+      }
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', '//[::1]'])(
+    'checks links immediately after a bracketed query field on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
+      const link = `${host}/docs?filter[user.name]=[192.0.2.2]`;
+      for (const target of ['evil.test', 'https://evil.test']) {
+        const result = await urls({}, `${link}[${target}]`, config);
+        expect(result.info.allowed).toContain(link);
+        expect(result.info.blocked).toEqual([target]);
       }
     }
   );
