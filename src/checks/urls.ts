@@ -174,8 +174,18 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 // Unlike a single quoted URL, a srcset contains separate URLs followed by
 // optional descriptors. Share their boundaries across the scheme and bare
 // host scans. Only trailing commas separate a URL from the next candidate.
-function imageCandidateEnds(text: string): Map<number, number> {
-  const ends = new Map<number, number>();
+function imageCandidateEnds(text: string) {
+  const candidates = new Map<number, number>();
+  const sources = new Map<number, number>();
+  // A fallback image src can use the same filename. Its value still
+  // follows the normal single-attribute checks, without descriptors.
+  const source = /<img(?=[\s/])[^<>]*?[\s/]src\s*=\s*(["'])\s*/gi;
+  for (const match of text.matchAll(source)) {
+    const start = match.index + match[0].length;
+    const end = text.indexOf(match[1], start);
+    if (end >= 0) sources.set(start, end);
+  }
+
   const attribute = /(?:^|[\s/])(?:image)?srcset\s*=\s*(["'])/gi;
   for (let match = attribute.exec(text); match; match = attribute.exec(text)) {
     let cursor = attribute.lastIndex;
@@ -189,14 +199,14 @@ function imageCandidateEnds(text: string): Map<number, number> {
       while (cursor < closing && !/[\t\n\f\r ]/.test(text[cursor])) cursor++;
       let end = cursor;
       while (end > start && text[end - 1] === ',') end--;
-      if (start < end) ends.set(start, end);
+      if (start < end) candidates.set(start, end);
       // If no separator was attached to the URL, skip its descriptor.
       if (end === cursor) {
         while (cursor < closing && text[cursor] !== ',') cursor++;
       }
     }
   }
-  return ends;
+  return { candidates, sources };
 }
 
 /**
@@ -209,7 +219,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const detectedUrls: string[] = [];
   const overLimit = new Set<string>();
   const containedNames = new Set<number>();
-  const imageEnds = imageCandidateEnds(text);
+  const images = imageCandidateEnds(text);
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -315,10 +325,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         inLabel,
         checkFull,
         containedNames,
-        imageEnds,
+        images,
       });
       const { split } = body;
-      const imageEnd = imageEnds.get(start);
+      const imageEnd = images.candidates.get(start);
       tokenEnd = Math.min(body.tokenEnd, imageEnd ?? text.length);
       const destinationEnd = imageEnd ?? quotedAttributeEnd(text, start) ?? body.destinationEnd;
       if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
@@ -477,7 +487,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           const body = scanUrlBody(text, candidate.index, hostEnd, {
             kind,
             containedNames,
-            imageEnds,
+            images,
           });
           extendedPath = {
             end: body.tokenEnd,
@@ -507,7 +517,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
       }
       if (match) {
-        const imageEnd = imageEnds.get(candidate.index);
+        const imageEnd = images.candidates.get(candidate.index);
         const attributeEnd = imageEnd ?? quotedAttributeEnd(text, candidate.index);
         if (attributeEnd !== undefined) {
           const value = text.slice(candidate.index, attributeEnd);
@@ -576,7 +586,7 @@ function scanUrlBody(
     inLabel?: boolean;
     checkFull?: boolean;
     containedNames?: Set<number>;
-    imageEnds?: ReadonlyMap<number, number>;
+    images?: ReturnType<typeof imageCandidateEnds>;
   }
 ): {
   split: number | undefined;
@@ -584,8 +594,8 @@ function scanUrlBody(
   destinationEnd: number | undefined;
   adjacentEnds: number[];
 } {
-  const { kind, resume, inLabel = false, checkFull = true, containedNames } = options;
-  const imageEnd = options.imageEnds?.get(start);
+  const { kind, resume, inLabel = false, checkFull = true, containedNames, images } = options;
+  const imageEnd = images?.candidates.get(start) ?? images?.sources.get(start);
   const boundary = new RegExp(
     kind === 'mailField' || resume !== undefined ? `&|${URL_BOUNDARY_SOURCE}` : URL_BOUNDARY_SOURCE,
     'gi'
@@ -695,10 +705,14 @@ function scanUrlBody(
         text.startsWith('//', contentStart - 2) &&
         text[nameEnd] === ']' &&
         text[nameEnd + 1] !== '(';
-      // In a quoted srcset, the candidate boundary distinguishes a comma
-      // in thumbnail,small.jpg from the separator before another image.
-      const imageSuffix =
-        imageComma && (nameEnd === imageEnd || (nameEnd < imageEnd && /[?#]/.test(text[nameEnd])));
+      // The host pattern can stop within a filename such as 200.jp2.
+      // Read just this comma-delimited part of the image path once.
+      let imageSuffix = false;
+      if (imageComma) {
+        let end = match.index + 1;
+        while (end < imageEnd && /[\w.%-]/.test(text[end])) end++;
+        imageSuffix = end === imageEnd || (end < imageEnd && /[,?#]/.test(text[end]));
+      }
       // Advance once through the path and stop at a query, fragment or backslash.
       while (pathCursor < match.index && !/[\\?#]/.test(text[pathCursor])) {
         if (text[pathCursor] === '/') inSlashPath = true;

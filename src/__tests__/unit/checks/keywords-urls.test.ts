@@ -1008,6 +1008,8 @@ describe('urls guardrail', () => {
       'https://example.test/docs/thumbnail,large.jpg',
     ],
     ['https://images.test/fit/320,200.jpg', 'https://images.test/fit/640,400.jpg'],
+    ['https://images.test/fit/320,200.jp2', 'https://images.test/fit/640,400.jpg'],
+    ['//images.test/thumbnail,small.jpg,retina', '//images.test/thumbnail,large.jpg,retina'],
     ['//images.test/fit/320,200.jpg', '//images.test/fit/640,400.jpg'],
     ['//images.test/fit/320,200.jpg?v=1', '//images.test/fit/640,400.jpg#image'],
     ['images.test/fit/320,200.jpg', 'images.test/fit/640,400.jpg'],
@@ -1020,8 +1022,28 @@ describe('urls guardrail', () => {
     expect(blocked.info.blocked).toEqual([second]);
   });
 
+  it.each(['<img src="FIRST"', "<IMG alt='sample' SRC = 'FIRST'"])(
+    'keeps the complete fallback image path in %s',
+    async (image) => {
+      const first = 'https://images.test/fit/320,200.jpg';
+      const second = 'https://images.test/fit/640,400.jpg';
+      const text = `${image.replace('FIRST', first)} srcset="${first} 1x, ${second} 2x">`;
+      const config = UrlsConfig.parse({ url_allow_list: [first, second] });
+      const result = await urls({}, text, config);
+      expect(result.info.detected).toEqual([first, second]);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+  );
+
   it.each([
     ['https://example.test/docs/thumb,evil.test', 'evil.test'],
+    ['<a href="https://example.test/docs/thumb,evil.test">open</a>', 'evil.test'],
+    ['<script src="https://example.test/docs/thumb,evil.test"></script>', 'evil.test'],
+    ['<img src="https://example.test/docs/thumb,small.jp2,evil.test/path">', 'evil.test/path'],
+    ['<img src="https://example.test/docs/thumb,evil.test:8443">', 'evil.test'],
+    ['<img src="https://example.test/docs/thumb,evil.test\\path">', 'evil.test\\path'],
+    ['<img srcset="https://example.test/docs/thumb,small.jpg,192.0.2.2 1x">', '192.0.2.2'],
+    ['<img srcset="https://example.test/docs/thumb,small.jp2,java\tscript:1 1x">', 'java\tscript:'],
     ['<img srcset="https://example.test/docs/thumb, https://evil.test 2x">', 'https://evil.test'],
     ['<img srcset="https://example.test/docs/thumb,https://evil.test 1x">', 'https://evil.test'],
     ['<img srcset="https://example.test/docs/thumb,java\tscript:1 1x">', 'java\tscript:'],
