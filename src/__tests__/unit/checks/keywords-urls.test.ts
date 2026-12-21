@@ -573,20 +573,29 @@ describe('urls guardrail', () => {
     'keeps a bracketed filename inside a slash path on %s',
     async (host) => {
       const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
-      const link = `${host}/docs/array[logo.png]`;
-      for (const text of [link, `<a href="${link}">image</a>`]) {
-        const result = await urls({}, text, config);
-        expect(result.info.detected).toEqual([link]);
-        expect(result.tripwireTriggered).toBe(false);
+      for (const name of [
+        'logo.png',
+        'clip.mp4',
+        'clip.jpg@2x',
+        'banner.fr-été.jpg',
+        'clip.jpg🎬',
+      ]) {
+        const link = `${host}/docs/array[${name}]`;
+        for (const text of [link, `<a href="${link}">image</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+        const outside = `${link}/../../private`;
+        const result = await urls({}, outside, config);
+        expect(result.info.blocked).toEqual([outside]);
       }
-      const outside = `${link}/../../private`;
-      const result = await urls({}, outside, config);
-      expect(result.info.blocked).toEqual([outside]);
     }
   );
 
   it.each([
     'https://example.test/docs/array[logo.png][evil.test]',
+    'https://example.test/docs/array[clip.mp4][evil.test]',
     'https://example.test/docs/array/[evil.test]',
     'https://example.test/docs/array[evil.test](/relative)',
     'https://example.test/docs/array[evil.test:443]',
@@ -601,6 +610,18 @@ describe('urls guardrail', () => {
     });
     const result = await urls({}, text, config);
     expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each([
+    ['evil.test/path', 'evil.test/path'],
+    ['evil.test:8443/path', 'evil.test'],
+    ['192.0.2.2', '192.0.2.2'],
+    ['https://evil.test', 'https://evil.test'],
+  ])('checks a bracketed destination with its own host or path %s', async (target, expected) => {
+    const text = `https://example.test/docs/array[${target}]`;
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toContainEqual(expect.stringContaining(expected));
   });
 
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
@@ -882,6 +903,28 @@ describe('urls guardrail', () => {
           expect(result.info.blocked).toEqual([link]);
         }
       }
+    }
+  );
+
+  it.each(['example.test', '192.0.2.1'])(
+    'checks the complete bare destination after a Markdown label containing a path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: [`${host}/docs`] });
+      const label = `[${host}/docs/file]`;
+      for (const segment of ['a>b', 'a"b', 'a<b']) {
+        const target = `${host}:8443/docs/${segment}/../../../../private`;
+        const result = await urls({}, `${label}(${target})`, config);
+        expect(result.info.blocked).toContain(target);
+      }
+      for (const suffix of [':8443', '?x=1', '#section']) {
+        const target = host + suffix;
+        const result = await urls({}, `${label}(${target})`, config);
+        expect(result.info.blocked).toContain(target);
+      }
+      const allowed = `${host}:8443/docs/image`;
+      const result = await urls({}, `${label}(${allowed} "title")`, config);
+      expect(result.info.allowed).toContain(allowed);
+      expect(result.tripwireTriggered).toBe(false);
     }
   );
 

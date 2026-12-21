@@ -61,12 +61,12 @@ type MailPrefix = { prefix?: string; end: number };
 const BARE_IP_SOURCE = /(?:\d{1,3}\.){3}\d+/.source;
 const BARE_IP_RE = new RegExp(`^${BARE_IP_SOURCE}$`);
 const BARE_HOST_SOURCE = String.raw`(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|${BARE_IP_SOURCE})`;
-const MAIL_HOST_RE = new RegExp(`^${BARE_HOST_SOURCE}`, 'i');
+const BARE_HOST_RE = new RegExp(`^${BARE_HOST_SOURCE}`, 'i');
 // These characters can occur in a path. Resume looking for independent
 // schemes here without truncating the token sent to the URL parser.
 const URL_RESUME_RE = /[\\[\]{}|^`]/;
 const BARE_SEPARATOR_RE = /[,;，、；。！？—'()[\]{}|^`]/;
-const IMAGE_PART_END_RE = /[,\s<>"\\/:?#]/;
+const PATH_PART_END_RE = /[,\s<>"\\/:?#]/;
 // This runs only on a scanned host, including its internationalized labels.
 // A separator with more host text after it can also end a standalone IP.
 const IP_BEFORE_HOST_RE = new RegExp(
@@ -81,10 +81,11 @@ const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
   `${WRAPPED_SCHEME_SOURCE}|${WRAPPED_HOST_PREFIX}(?=(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
   `(?<delimiter>[${URL_DELIMITERS}])|${URL_RESUME_RE.source}|['()?#]`;
-// Stop consuming a bare path before a wrapped destination. A bracketed
-// filename without its own path can still belong to the current URL.
+// A Markdown label can end before a bare destination with a port,
+// query or fragment. Other wrapped names need a path of their own.
 const BARE_PATH_END_RE = new RegExp(
   /[\s<>"{}|^`,;，、；。！？—]/.source +
+    `|(?<=\\])\\((?=${BARE_HOST_SOURCE})` +
     `|${WRAPPED_SCHEME_SOURCE}|${WRAPPED_HOST_PREFIX}(?=${BARE_HOST_SOURCE}[\\\\/])`,
   'i'
 );
@@ -219,7 +220,10 @@ function markdownDestinationEnds(text: string): Map<number, number> {
         delimiter = match.index;
       } else {
         const start = stack.pop();
-        if (start !== undefined && start < delimiter) ends.set(start, match.index);
+        // Bare matches can also stop short at the host before a port or query.
+        if (start !== undefined && (start < delimiter || BARE_HOST_RE.test(text.slice(start)))) {
+          ends.set(start, match.index);
+        }
         if (token !== ')') stack.length = 0;
       }
     }
@@ -354,7 +358,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const next = MAIL_PREFIX_RE.exec(rest);
       if (next) {
         mailLinks.set(index, { prefix: next[1] ?? next[2], end: after + next[0].length });
-      } else if (MAIL_HOST_RE.test(rest) || /[<>"]/.test(text[after])) {
+      } else if (BARE_HOST_RE.test(rest) || /[<>"]/.test(text[after])) {
         mailLinks.set(index, { end: after });
       } else {
         continue;
@@ -870,23 +874,35 @@ function scanUrlBody(
       !hostless &&
       adjacentEnds.length === 0
     ) {
-      const nameEnd = match.index + name.length + 1;
-      const bracketed =
+      // The bare host match may stop partway through a filename, e.g.
+      // clip.mp4. Stop at another bracket or link separator as well as
+      // URL delimiters so consecutive names are scanned only once.
+      let bracketed = false;
+      if (
         match[0] === '[' &&
         /[\w-]/.test(text[match.index - 1]) &&
-        text.startsWith('//', contentStart - 2) &&
-        text[nameEnd] === ']' &&
-        text[nameEnd + 1] !== '(';
+        text.startsWith('//', contentStart - 2)
+      ) {
+        let end = match.index + name.length + 1;
+        while (
+          end < text.length &&
+          !PATH_PART_END_RE.test(text[end]) &&
+          !BARE_SEPARATOR_RE.test(text[end])
+        ) {
+          end++;
+        }
+        bracketed = text[end] === ']' && text[end + 1] !== '(';
+      }
       // Read each comma-delimited part up to a URL boundary. Filenames
       // can include Unicode and punctuation on either side of the comma.
       let imageSuffix = false;
       if (
         imageComma &&
-        !IMAGE_PART_END_RE.test(text[match.index - 1]) &&
+        !PATH_PART_END_RE.test(text[match.index - 1]) &&
         text.startsWith(name, match.index + 1)
       ) {
         let end = match.index + 1;
-        while (end < imageEnd && !IMAGE_PART_END_RE.test(text[end])) end++;
+        while (end < imageEnd && !PATH_PART_END_RE.test(text[end])) end++;
         imageSuffix = end === imageEnd || (end < imageEnd && /[,?#]/.test(text[end]));
       }
       // Advance once through the path and stop at a query, fragment or backslash.
