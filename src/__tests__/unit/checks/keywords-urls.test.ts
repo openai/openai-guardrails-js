@@ -843,6 +843,50 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test'])(
+    'checks the complete Markdown destination on %s across text delimiters',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      for (const segment of ['a>b', 'a<b', 'a"b', 'a(b>c(d))']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        for (const text of [`[link](${link})`, `![image]( ${link} "title")`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.blocked).toEqual([link]);
+        }
+      }
+    }
+  );
+
+  it('keeps the Markdown title and adjacent link outside the allowed path', async () => {
+    const link = 'https://example.test/docs/a(b>c)/file';
+    const blocked = '//example.test/private';
+    const config = UrlsConfig.parse({ url_allow_list: [link] });
+    for (const suffix of ['', ' "title"', " 'title'", '\n(title)']) {
+      const result = await urls({}, `[x](${link}${suffix})[y](${blocked})`, config);
+      expect(result.info.allowed).toEqual([link]);
+      expect(result.info.blocked).toEqual([blocked]);
+    }
+  });
+
+  it('keeps separate hosts visible after an internal Markdown delimiter', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const result = await urls({}, '[x](//example.test/docs/a><evil.test>)', config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
+  it('bounds overlapping and unclosed Markdown destinations without losing the final link', async () => {
+    const prefix = '[x](//example.test/docs/a>'.repeat(10000);
+    const text = `${prefix}[y](https://evil.test)`;
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['https://evil.test']);
+    const nested = await urls({}, text + ')'.repeat(10000), config);
+    expect(nested.info.blocked).toContain('https://evil.test');
+    expect(nested.info.blocked_reasons).toContainEqual(
+      expect.stringContaining('More than 16 overlapping URL interpretations')
+    );
+  });
+
   it.each(["['TARGET']", '[(TARGET)]', '\\TARGET', ']TARGET'])(
     'checks independent schemes after brackets or backslashes in %s',
     async (wrapper) => {

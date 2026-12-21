@@ -173,6 +173,36 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
+// A Markdown destination can cross text delimiters such as '>' or '"'.
+// Pair parentheses once, even for many nested or unclosed ]( prefixes.
+// Whitespace after the URL starts a title or ends the destination.
+function markdownDestinationEnds(text: string): Map<number, number> {
+  const ends = new Map<number, number>();
+  if (!text.includes('](')) return ends;
+  // Store a URL start for ]( and a placeholder for ordinary parentheses.
+  const stack: (number | undefined)[] = [];
+  let delimiter = -1;
+  for (const match of text.matchAll(/\]\(\s*|\\[()\\]|[()\s<>"]/g)) {
+    const token = match[0];
+    if (token.startsWith('](')) {
+      // Leading whitespace is allowed only at the start of a destination.
+      if (token.length > 2) stack.length = 0;
+      stack.push(match.index + token.length);
+    } else if (stack.length && token[0] !== '\\') {
+      if (token === '(') {
+        stack.push(undefined);
+      } else if (/[<>"]/.test(token)) {
+        delimiter = match.index;
+      } else {
+        const start = stack.pop();
+        if (start !== undefined && start < delimiter) ends.set(start, match.index);
+        if (token !== ')') stack.length = 0;
+      }
+    }
+  }
+  return ends;
+}
+
 // Unlike a single quoted URL, a srcset contains separate URLs followed by
 // optional descriptors. Share their boundaries across the scheme and bare
 // host scans. Only trailing commas separate a URL from the next candidate.
@@ -223,6 +253,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const overLimit = new Set<string>();
   const containedNames = new Set<number>();
   const images = imageCandidateEnds(text);
+  const markdownEnds = markdownDestinationEnds(text);
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -343,11 +374,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         // the rest of the token resolves to a different path.
         detectedUrls.push(text.slice(start, destinationEnd));
       }
-      // Validate a longer quoted value without hiding separate links from
-      // the normal prefix and bare-host scans.
-      reportEnd = Math.max(tokenEnd, destinationEnd ?? 0);
+      // Check the full destination but resume scanning at the ordinary
+      // token boundary. Count overlapping Markdown destinations too.
+      const markdownEnd = checkFull ? markdownEnds.get(start) : undefined;
+      reportEnd = Math.max(tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
-      if (checkFull && split !== undefined) {
+      if (checkFull && (split !== undefined || markdownEnd !== undefined)) {
         overlapping.push({ start, end: reportEnd, rejected: false });
         // A later mail field can change the host or canonical path. Check
         // the field's own destination as well as the full ambiguous link.
