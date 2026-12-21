@@ -488,7 +488,7 @@ interface PiiReading {
 }
 
 // Removing invisible characters can also remove a word boundary, for
-// example between an SSN and its label. Keep both readings, mapping all
+// example between an SSN and its label. Keep distinct readings, mapping all
 // hits back to the stripped text used by the client and sourceSpans.
 function _piiReadings(text: string): PiiReading[] {
   const normalized = normalizePii(text);
@@ -499,7 +499,14 @@ function _piiReadings(text: string): PiiReading[] {
   // Retain the earlier zero-width handling as well when an address or
   // number contains those characters inside a directional isolate.
   const legacy = raw.replace(/[\u200b-\u200d\u2060\ufeff]/g, '');
-  for (const alternate of new Set([legacy, raw])) {
+  // An isolate can surround a value split by a soft hyphen or even a
+  // directional override. Preserve each kind of boundary independently
+  // of those internal controls. Zero-width space and invisible separator
+  // can likewise separate an identifier from a label or adjacent digits.
+  const directional = raw.replace(/(?!\p{Bidi_Control})\p{Default_Ignorable_Code_Point}/gu, '');
+  const isolates = directional.replace(/(?![\u2066-\u2069])\p{Bidi_Control}/gu, '');
+  const separators = raw.replace(/(?![\u200b\u2063])\p{Default_Ignorable_Code_Point}/gu, '');
+  for (const alternate of new Set([isolates, directional, separators, legacy, raw])) {
     if (alternate === normalized) continue;
     const offsets = new Uint32Array(alternate.length + 1);
     for (const match of alternate.matchAll(/\p{Default_Ignorable_Code_Point}/gu)) {

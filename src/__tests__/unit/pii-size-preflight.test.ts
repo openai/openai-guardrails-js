@@ -154,10 +154,21 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
 
   it.each([
     ['SSN\u2066123-45-6789\u2069', 'SSN\u2066<US_SSN>\u2069', 'US_SSN'],
+    ['SSN\u2066123-45-\u00ad6789\u2069', 'SSN\u2066<US_SSN>\u2069', 'US_SSN'],
+    ['SSN\u2067123-45-\u202e6789\u2069', 'SSN\u2067<US_SSN>\u2069', 'US_SSN'],
+    ['SSN\u200e123-45-\u00ad6789', 'SSN\u200e<US_SSN>', 'US_SSN'],
+    ['SSN\u200b123-45-\u00ad6789', 'SSN\u200b<US_SSN>', 'US_SSN'],
+    ['SSN\u2063123-45-\u00ad6789', 'SSN\u2063<US_SSN>', 'US_SSN'],
     ['alice@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
+    ['\u2066alice\u00ad@example.org\u2069123', '\u2066<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
+    ['\u2066ali\u00adce@example.org\u2069123', '\u2066<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
+    ['\u2068ali\u2063ce@example.org\u2069123', '\u2068<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
   ])('detects %s in plain and encoded content', async (text, expected, entity) => {
     const plain = await pii({}, text, config);
     expect(plain.tripwireTriggered).toBe(block);
+    expect(plain.info.detected_entities).toEqual({
+      [entity]: [entity === 'US_SSN' ? '123-45-6789' : 'alice@example.org'],
+    });
     expect(plain.info.checked_text).toBe(expected);
     expect(client.applyPreflightModifications(text, [plain])).toBe(expected);
     for (const encoded of [
