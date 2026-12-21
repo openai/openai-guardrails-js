@@ -61,6 +61,7 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/u;
 const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
+const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)+/y;
 const PREFIXED_KEY = new RegExp(
   `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_PREFIX.source}${KEY_TAIL.source}`,
   'gu'
@@ -284,8 +285,21 @@ function collectCredentials(
                 rememberValue(credentials, prefix + original.slice(rawEnd, KEY_TAIL.lastIndex));
               }
             }
-            // Keep ordinary paths plus anchors exempt unless a prefix spans #.
-            if (joinedFragment && !crossesFragment) continue;
+            if (joinedFragment && !crossesFragment) {
+              // Only join an anchor inside a mixed alphanumeric key value.
+              // Requiring a word separator excludes incidental prefixes such
+              // as "sk-" in "task-list" and keeps these value scans disjoint.
+              if (!/[-_]/.test(part[start - 1])) continue;
+              MARKED_VALUE.lastIndex = rawEnd;
+              const value = MARKED_VALUE.exec(original)?.[0];
+              if (!value?.includes('#') || !/[a-zA-Z]/.test(value) || !/\d/.test(value)) {
+                continue;
+              }
+              // A word or version followed by a named anchor is still ordinary.
+              if (/^(?:[a-z]+|v\d+)#+[a-z]+\d*$/i.test(value.replace(/\*/g, ''))) continue;
+              // The next marker can separate two keys in the same component.
+              rememberValue(credentials, prefix + value.split(/[*#]+/, 2).join(''));
+            }
           }
 
           // An incidental prefix (as in "task-token-...") may precede the

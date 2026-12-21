@@ -233,6 +233,11 @@ describe('secret key guardrail', () => {
         'https://example.org/task-list?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
+        'https://example.org/reset-token-explanation#usage',
+        'https://example.org/reset-token-explanation#section2',
+        'https://example.org/reset-token-v2#usage',
+        'https://example.org/reset-token-34#02',
+        'https://example.org/reset-token-v2.0.html#section2',
         'https://example.org/documentation-v2.html',
         'https://example.org/documentation-v2.0.HTML',
         'https://example.org/Documentation-v1.2.3',
@@ -263,11 +268,17 @@ describe('secret key guardrail', () => {
   it.each(['balanced', 'permissive'] as const)(
     'checks the whole URL for an embedded key prefix in %s mode',
     async (threshold) => {
-      const link = 'https://example.org/reset-token-34ac02';
-      const result = await secretKeysCheck({}, link, SecretKeysConfig.parse({ threshold }));
-      expect(result.tripwireTriggered).toBe(true);
-      expect(result.info.detected_secrets).toEqual(['<SECRET>']);
-      expect(result.info.masked_text).toBe('<SECRET>');
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const value of ['34ac02', '34#ac02', '34*#ac02', '34##a*c02']) {
+        const result = await secretKeysCheck(
+          {},
+          `https://example.org/reset-token-${value}`,
+          config
+        );
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.detected_secrets).toEqual(['<SECRET>']);
+        expect(result.info.masked_text).toBe('<SECRET>');
+      }
     }
   );
 
@@ -297,23 +308,28 @@ describe('secret key guardrail', () => {
     'retains URL keys split by markers or following an incidental prefix in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
-      for (const [stem, value] of [
+      for (const [stem, value, suffix = ''] of [
         ['reset', 'to#ken-34ac02'],
         ['reset', 'to*ken-34ac02'],
+        ['reset', 'token-34#ac02', '?x=1'],
+        ['reset', 'to*ken-34#ac02'],
+        ['reset', 'token-34*#ac02'],
         ['task', 'token-34ac02'],
         ['task', 'to#ken-34ac02'],
       ]) {
-        const input = `https://example.org/${stem}-${value} my-${value}.txt my-token-34ac02.txt *#`;
+        const input = `https://example.org/${stem}-${value}${suffix} my-${value}.txt my-token-34ac02.txt *#`;
         const result = await secretKeysCheck({}, input, config);
         expect(result.tripwireTriggered).toBe(true);
         expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET> *#');
-        expect(JSON.stringify(result)).not.toContain('34ac02');
-        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('34ac02');
         const plainTextError = await checkPlainText(input, {
           guardrails: [{ name: 'Secret Keys', config }],
         }).catch((err: unknown) => err);
         expect(plainTextError).toBeInstanceOf(Error);
-        expect(JSON.stringify(plainTextError)).not.toContain('34ac02');
+        for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+          const serialized = JSON.stringify(data);
+          expect(serialized).not.toContain(value);
+          expect(serialized).not.toContain('token-34ac02');
+        }
       }
     }
   );
@@ -331,6 +347,7 @@ describe('secret key guardrail', () => {
         'https://example.org/reset-to#ken-34ac02#reset-token-68ad03',
         'https://example.org/reset-to*ken-34ac02*reset-token-68ad03',
         'https://example.org/reset-to**#ken-34ac02##*reset-to#*ken-68ad03',
+        'https://example.org/reset-token-34#ac02*reset-token-68#ad03',
         'https://reset-token-34ac02:reset-token-68ad03@example.org',
       ]) {
         const input = `${url} my-token-34ac02.txt my-token-68ad03.txt`;
