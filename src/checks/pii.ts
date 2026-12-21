@@ -587,36 +587,38 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     isolated: boolean;
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
-  const covered = new Map<string, number>();
-  let locationSpaces: { first: number; last: number } | undefined;
+  type Coverage = { end: number; firstSpace: number; lastSpace: number };
+  const covered = new Map<string, Coverage>();
 
   function record(start: number, end: number, entities: string[], boundary: boolean) {
     const value = readings[0].text.slice(start, end);
+    const literal = encoded ? value : value.trim();
+    let coverage: Coverage | undefined;
     let preferred: string | undefined;
     for (const entity of entities) {
-      const coveredEnd = covered.get(entity) ?? 0;
-      if (boundary && coveredEnd >= end) {
+      const outer = covered.get(entity);
+      if (boundary && outer && outer.end >= end) {
         // Clients join text parts with a space but mask each separately.
-        // A greedy location may contain individual addresses. Keep their
-        // mappings without reporting fragments of a split word.
-        if (
-          entity === PIIEntity.LOCATION &&
-          locationSpaces &&
-          (start > locationSpaces.first || end <= locationSpaces.last)
-        ) {
-          mapping[entity].add(value.trim());
+        // Retain an independent literal when the enclosing match extends
+        // across a space, without adding a second span for the joined text.
+        if (start > outer.firstSpace || end <= outer.lastSpace) {
+          mapping[entity].add(literal);
         }
         continue;
       }
-      if (readings.length > 1 && end > coveredEnd) {
-        covered.set(entity, end);
-        if (!encoded && entity === PIIEntity.LOCATION) {
+      if (readings.length > 1 && (!outer || end > outer.end)) {
+        // Inspect only this match, once for all its types and contained hits.
+        if (!coverage) {
           const first = value.indexOf(' ');
-          locationSpaces =
-            first < 0 ? undefined : { first: start + first, last: start + value.lastIndexOf(' ') };
+          coverage = {
+            end,
+            firstSpace: first < 0 ? end : start + first,
+            lastSpace: first < 0 ? start : start + value.lastIndexOf(' '),
+          };
         }
+        covered.set(entity, coverage);
       }
-      (mapping[entity] ??= new Set()).add(encoded ? value : value.trim());
+      (mapping[entity] ??= new Set()).add(literal);
       preferred ??= entity;
     }
     if (preferred) {
@@ -669,8 +671,8 @@ function _detections(readings: PiiReading[], encoded: boolean) {
         }
       }
     }
-    // Visit containing spans first so a single end offset per entity
-    // tells us whether a boundary reading is entirely covered.
+    // Visit containing spans first so only the furthest-reaching match
+    // per entity is needed to check coverage of a boundary reading.
     for (const { start, end, entities, boundary } of hits) {
       record(start, end, entities, boundary);
     }

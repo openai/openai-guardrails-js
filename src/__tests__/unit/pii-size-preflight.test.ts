@@ -75,34 +75,68 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
-  it('masks both address parts when removing a direction mark joins the locations', async () => {
-    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
-      Response.json(api === 'chat' ? { choices: [] } : { output: [] })
-    );
-    const resource = new OpenAI({ apiKey: 'test-key', fetch });
-    const client = new PreflightClient(resource, false, [PIIEntity.LOCATION]);
-    const type = api === 'chat' ? 'text' : 'input_text';
-    const content = [
-      { type, text: '12 Main St\u200e' },
-      { type, text: '13 Elm St' },
-    ];
-    const messages = [{ role: 'user', content }];
-    const result =
-      api === 'chat'
-        ? await new Chat(client).completions.create({ model: 'test-model', messages })
-        : await new Responses(client).create({ model: 'test-model', input: messages });
+  const ssns = ['123-45-6789 ', ' 111-22-3333', '444-55-6666 '].map((value) =>
+    Buffer.from(value).toString('base64')
+  );
+  it.each([
+    {
+      description: 'street addresses',
+      entities: [PIIEntity.LOCATION],
+      parts: ['12 Main St\u200e', '13 Elm St'],
+      checked: '<LOCATION>',
+      hidden: ['12 Main St', '13 Elm St'],
+      expected: ['<LOCATION>\u200e', '<LOCATION>'],
+    },
+    {
+      description: 'a phone number after a country code',
+      entities: [PIIEntity.PHONE_NUMBER],
+      parts: ['Call+1\u200e', '212-555-1234'],
+      checked: 'Call<PHONE_NUMBER>',
+      hidden: ['212-555-1234'],
+      expected: ['Call+1\u200e', '<PHONE_NUMBER>'],
+    },
+    {
+      description: 'a repeated phone number with default entities',
+      entities: PIIConfig.parse({}).entities,
+      parts: ['Call+1\u200e', '212-555-1234', 'x212-555-1234y'],
+      checked: 'Call<PHONE_NUMBER> x212-555-1234y',
+      hidden: ['212-555-1234'],
+      expected: ['Call+1\u200e', '<PHONE_NUMBER>', 'x<PHONE_NUMBER>y'],
+    },
+    {
+      description: 'independently encoded SSNs in folded Base64',
+      entities: [PIIEntity.US_SSN],
+      parts: [ssns[0], `${ssns[1]}\u200e${ssns[2]}`],
+      checked: '<US_SSN_ENCODED>',
+      hidden: ssns,
+      expected: ['<US_SSN>', '<US_SSN>\u200e<US_SSN>'],
+    },
+  ])(
+    'masks $description across text parts',
+    async ({ entities, parts, checked, hidden, expected }) => {
+      const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+        Response.json(api === 'chat' ? { choices: [] } : { output: [] })
+      );
+      const resource = new OpenAI({ apiKey: 'test-key', fetch });
+      const client = new PreflightClient(resource, false, entities);
+      const type = api === 'chat' ? 'text' : 'input_text';
+      const content = parts.map((text) => ({ type, text }));
+      const messages = [{ role: 'user', content }];
+      const result =
+        api === 'chat'
+          ? await new Chat(client).completions.create({ model: 'test-model', messages })
+          : await new Responses(client).create({ model: 'test-model', input: messages });
 
-    expect(result.guardrail_results.preflight[0].info.checked_text).toBe('<LOCATION>');
-    expect(fetch).toHaveBeenCalledOnce();
-    const body = String(fetch.mock.calls[0][1]?.body);
-    expect(body).not.toContain('12 Main St');
-    expect(body).not.toContain('13 Elm St');
-    const request = JSON.parse(body);
-    expect((api === 'chat' ? request.messages : request.input)[0].content).toEqual([
-      { type, text: '<LOCATION>\u200e' },
-      { type, text: '<LOCATION>' },
-    ]);
-  });
+      expect(result.guardrail_results.preflight[0].info.checked_text).toBe(checked);
+      expect(fetch).toHaveBeenCalledOnce();
+      const body = String(fetch.mock.calls[0][1]?.body);
+      for (const value of hidden) expect(body).not.toContain(value);
+      const request = JSON.parse(body);
+      expect((api === 'chat' ? request.messages : request.input)[0].content).toEqual(
+        expected.map((text) => ({ type, text }))
+      );
+    }
+  );
 
   const overlapping = 'https://example.invalid/x4242 4242 4242 4242 4242';
   it.each([
