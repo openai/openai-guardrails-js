@@ -68,39 +68,19 @@ function stripTrailingPunctuation(keyword: string): string {
   return keyword.slice(0, end);
 }
 
-export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
-  _ctx,
-  text,
-  config
-): GuardrailResult => {
-  // Handle the case where config might be wrapped in another object
-  const actualConfig = (config as Record<string, unknown>).config || config;
-  const { keywords } = actualConfig as KeywordsConfig;
+// Symbols such as ™ can turn into letters and remove a word boundary under NFKC.
+function normalizeKeepingSymbols(value: string): string {
+  return value.replace(/[^\p{S}]+/gu, normalizeForMatching);
+}
 
-  // Keep literal patterns and their original word boundaries alongside normalized forms.
-  const sanitizedKeywords = keywords.map(stripTrailingPunctuation);
-  const normalizedKeywords = keywords.map((word) =>
-    stripTrailingPunctuation(normalizeForMatching(word))
-  );
-  const keywordEntries = [...new Set([...sanitizedKeywords, ...normalizedKeywords])]
+function keywordPattern(terms: string[]): RegExp | undefined {
+  const keywordEntries = terms
+    .filter((term) => term.length > 0)
     .map((sanitized) => ({
       sanitized,
       escaped: sanitized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-    }))
-    .filter(({ sanitized }) => sanitized.length > 0);
-
-  if (keywordEntries.length === 0) {
-    return {
-      tripwireTriggered: false,
-      info: {
-        matchedKeywords: [],
-        originalKeywords: keywords,
-        sanitizedKeywords,
-        totalKeywords: keywords.length,
-        textLength: text.length,
-      },
-    };
-  }
+    }));
+  if (!keywordEntries.length) return undefined;
 
   // Apply unicode-aware word boundaries per keyword so tokens that start/end with punctuation still match.
   const keywordPatterns = keywordEntries.map(({ sanitized, escaped }) => {
@@ -114,15 +94,25 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
     return `${leftBoundary}${escaped}${rightBoundary}`;
   });
 
-  const patternText = `(?:${keywordPatterns.join('|')})`;
-  const pattern = new RegExp(patternText, 'giu'); // case-insensitive, global, unicode aware
+  return new RegExp(keywordPatterns.join('|'), 'giu');
+}
 
+export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
+  _ctx,
+  text,
+  config
+): GuardrailResult => {
+  // Handle the case where config might be wrapped in another object
+  const actualConfig = (config as Record<string, unknown>).config || config;
+  const { keywords } = actualConfig as KeywordsConfig;
+
+  const sanitizedKeywords = keywords.map(stripTrailingPunctuation);
+  const literalPattern = keywordPattern(sanitizedKeywords);
   const matches: string[] = [];
   const seen = new Set<string>();
 
-  // Keep literal matches when removing invisible separators joins two words.
-  const normalized = normalizeForMatching(text);
-  for (const candidate of normalized === text ? [text] : [text, normalized]) {
+  function collect(candidate: string, pattern: RegExp | undefined): void {
+    if (!pattern) return;
     for (const [matchedText] of candidate.matchAll(pattern)) {
       const key = (
         stripTrailingPunctuation(normalizeForMatching(matchedText)) || matchedText
@@ -132,6 +122,22 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
         seen.add(key);
       }
     }
+  }
+
+  // Scan separately so a normalized phrase cannot consume an existing literal match.
+  collect(text, literalPattern);
+  function collectNormalized(normalize: (value: string) => string): void {
+    const candidate = normalize(text);
+    const terms = keywords.map((word) => stripTrailingPunctuation(normalize(word)));
+    const changed = terms.some((term, index) => term !== sanitizedKeywords[index]);
+    if (changed || candidate !== text) {
+      collect(candidate, changed ? keywordPattern(terms) : literalPattern);
+    }
+  }
+
+  collectNormalized(normalizeForMatching);
+  if (/\p{S}/u.test(text) || keywords.some((word) => /\p{S}/u.test(word))) {
+    collectNormalized(normalizeKeepingSymbols);
   }
 
   const tripwireTriggered = matches.length > 0;

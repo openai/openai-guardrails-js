@@ -40,6 +40,22 @@ describe('keywords guardrail', () => {
     }
   });
 
+  it('preserves symbol boundaries around normalized names', async () => {
+    for (const check of [keywordsCheck, competitorsCheck]) {
+      for (const text of ['A\u200bcme™', 'Ａｃｍｅ™']) {
+        const result = await check({}, text, { keywords: ['Acme'] });
+        expect(result.info.matchedKeywords).toEqual(['Acme']);
+      }
+    }
+  });
+
+  it('keeps literal keywords inside a newly matched normalized phrase', async () => {
+    for (const check of [keywordsCheck, competitorsCheck]) {
+      const result = await check({}, 'Big Apple', { keywords: ['Apple', 'Big Ａpple'] });
+      expect(result.info.matchedKeywords).toEqual(['Apple', 'Big Apple']);
+    }
+  });
+
   it('scans past long runs of out-of-order combining marks', async () => {
     const marks = '\u0301'.repeat(60000) + '\u0323'.repeat(60000);
     const result = await keywordsCheck({}, `A${marks} se\u200bcret`, { keywords: ['secret'] });
