@@ -268,12 +268,16 @@ function collectCredentials(
     if (!url && !found) continue;
     // Keep complete URL components. For other matched tokens also capture
     // values inside wrappers such as JSON and assignments.
-    const parts = url
-      ? (url[1].slice(0, url[1].lastIndexOf('@') + 1) + url[2]).matchAll(/[^/?#:@&=]+/g)
-      : token.matchAll(/[\w.%+~-]+=*/g);
-    for (const [part] of parts) {
+    const userInfo = url ? url[1].slice(0, url[1].lastIndexOf('@') + 1) : '';
+    const components = url ? userInfo + url[2] : '';
+    const pathEnd = components.search(/[?#]/);
+    const parts = url ? components.matchAll(/[^/?#:@&=]+/g) : token.matchAll(/[\w.%+~-]+=*/g);
+    for (const { 0: part, index } of parts) {
       if (part === token) continue;
-      if (exemptUrl && normalizedWordPath(part)) continue;
+      // A query can disable the whole-URL exemption. Keep ordinary paths
+      // exempt without extending that exception to user info or query values.
+      const inPath = index >= userInfo.length && index < pathEnd;
+      if ((exemptUrl || (!cfg.strict_mode && inPath)) && normalizedWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;
@@ -336,10 +340,9 @@ function collectCredentials(
             }
           }
 
-          // An incidental prefix (as in "task-token-...") may precede the
+          // An incidental prefix (as in "task-accesstoken-...") may precede the
           // actual key. Share the tail scan and bound overlapping suffix work.
           const nested = start < end;
-          if (nested && !/[-_]/.test(part[start - 1])) continue;
           if (afterPrefix > end) {
             KEY_TAIL.lastIndex = afterPrefix;
             KEY_TAIL.test(part);

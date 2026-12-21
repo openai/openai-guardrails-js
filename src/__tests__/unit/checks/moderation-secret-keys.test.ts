@@ -236,6 +236,9 @@ describe('secret key guardrail', () => {
         'ht#tps://example.org/task-list#section2',
         'https://example.org/task-list.html#usage',
         'https://example.org/task-list?file=notes.txt',
+        'https://example.org/quick-start-guide-v2.html?file=notes.txt',
+        'https://example.org/example-configuration-v2?file=guide.txt',
+        'https://example.org/quick-**start**-guide-v2.html?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
         'https://example.org/reset-token-explanation#usage',
@@ -302,6 +305,8 @@ describe('secret key guardrail', () => {
         'ht*tp#s://example.org/reset-token-34ac02#usage',
         'http:/#/example.org/reset-token-34ac02?file=notes.txt',
         'https://example.org/accesstoken-34#ac02',
+        'https://example.org/task-accesstoken-34ac02',
+        'https://example.org/task-accesstoken-34#ac02',
         'ht*tp#s://example.org/accesstoken-34*#ac02?x=1',
         'https://example.org/reset-**token-34ac02**',
       ]) {
@@ -316,6 +321,27 @@ describe('secret key guardrail', () => {
         for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
           expect(JSON.stringify(data)).not.toContain('token-34ac02');
         }
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'checks keys and query values independently of the word path in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const [path, credential] of [
+        ['sk-low?file=notes.txt', 'sk-low'],
+        ['quick-start-guide-v2.html?q=sk-low&file=notes.txt', 'sk-low'],
+        [
+          'quick-start-guide-v2.html?q=example-configuration-v2&file=notes.txt',
+          'example-configuration-v2',
+        ],
+      ]) {
+        const input = `https://example.org/${path} my-${credential}.txt`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(credential);
       }
     }
   );
@@ -753,6 +779,7 @@ describe('secret key guardrail', () => {
       'sk-a '.repeat(100_001),
       `https://example.org/${'token-'.repeat(5000)}34ac02`,
       `https://example.org/${'xox'.repeat(5000)}34#ac02`,
+      `https://example.org/${'xox'.repeat(5000)}34ac02`,
       `sk-very-long-example ${'b'.repeat(500_000)}`,
       `sk-very-long-example ${'b'.repeat(250_000)}*`,
     ]) {
