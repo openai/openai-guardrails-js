@@ -178,13 +178,16 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     }
   }
 
-  return (text) => {
-    // Keep a single longest match at either boundary. Shorter prefixes
-    // and suffixes can win only when another match crosses the longer one.
-    type Match = ReplacementSpan & { nested?: boolean };
+  // Keep a single longest match at either boundary. Shorter prefixes
+  // and suffixes can win only when another match crosses the longer one.
+  type Match = ReplacementSpan & { nested?: boolean };
+  const selected = 1;
+  const pending = 2;
+  function longestMatches(text: string, gaps?: Uint8Array): Map<number, Match> {
     const starts = new Map<number, Match>();
     const ends = new Map<number, Match>();
     scan(text, (start, end, replacement) => {
+      if (gaps && (gaps[start] !== pending || gaps[end - 1] !== pending)) return;
       const suffix = ends.get(end);
       if (suffix && suffix.start <= start) {
         suffix.nested = true;
@@ -209,27 +212,57 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
       starts.set(start, match);
       ends.set(end, match);
     });
-    const spans = Array.from(starts.values());
-    if (spans.some((span) => span.nested)) {
-      spans.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
-      const covered = new Uint8Array(text.length);
-      let rejected: Uint8Array | undefined;
-      for (const span of spans) {
-        if (span.nested && (covered[span.start] || covered[span.end - 1])) {
-          rejected ??= new Uint8Array(text.length);
-          rejected.fill(1, span.start, span.end);
-        }
-        covered.fill(1, span.start, span.end);
-      }
-      if (rejected) {
-        // A match can have grown at both ends, so include alternatives
-        // entirely inside a displaced span even when neither endpoint matches.
-        scan(text, (start, end, replacement) => {
-          if (rejected[start] && rejected[end - 1] && starts.get(start)?.end !== end) {
-            spans.push({ start, end, replacement, priority: 1 });
+    return starts;
+  }
+
+  return (text) => {
+    // The outer matches preserve the entire mask, including any exposed
+    // tails. Only revisit a nested match within the gaps left by winners.
+    const outer = longestMatches(text);
+    const spans = Array.from(outer.values());
+    if (!spans.some((span) => span.nested)) return spans;
+
+    let candidates = spans;
+    while (candidates.length) {
+      candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+      const coverage = new Uint8Array(text.length);
+      let revisit = false;
+      // Hidden alternatives are strictly shorter. Settle all matches of
+      // the same length together so a chain of crossings needs one pass.
+      for (let i = 0; i < candidates.length; ) {
+        const length = candidates[i].end - candidates[i].start;
+        const displaced: Match[] = [];
+        do {
+          const span = candidates[i++];
+          const left = coverage[span.start];
+          const right = coverage[span.end - 1];
+          // Earlier matches are at least as long, so an overlap always
+          // touches at least one endpoint.
+          if (!left && !right) {
+            coverage.fill(selected, span.start, span.end);
+            if (outer.get(span.start)?.end !== span.end) spans.push(span);
+          } else if (left !== selected && right !== selected) {
+            // This entire match might still win. A later tie crossing it
+            // must wait for the same unresolved alternative.
+            coverage.fill(pending, span.start, span.end);
+          } else if (span.nested) {
+            displaced.push(span);
           }
-        });
+        } while (i < candidates.length && candidates[i].end - candidates[i].start === length);
+
+        for (const span of displaced) {
+          // Defer choices crossing a gap until its nested alternatives
+          // are known. Never reconsider a position with a settled winner.
+          for (let j = span.start; j < span.end; j++) {
+            if (!coverage[j]) {
+              coverage[j] = pending;
+              revisit = true;
+            }
+          }
+        }
       }
+      if (!revisit) break;
+      candidates = Array.from(longestMatches(text, coverage).values());
     }
     return spans;
   };

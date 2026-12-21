@@ -272,6 +272,27 @@ describe('explicit Base64 size checks', () => {
     expect(result.info.error).toContain('10002 bytes');
   });
 
+  it.each([false, true])(
+    'keeps a final word in an explicit binary payload with block=%s',
+    async (block) => {
+      const bytes = Buffer.alloc(10_002, 'x');
+      bytes.write('xxxx', 9_999, 'base64');
+      const encoded = bytes.toString('base64');
+      const fragments = encoded.match(/.{4}/g);
+      assert(fragments);
+      for (const folded of [
+        fragments.join(' '),
+        fragments.join('\t'),
+        `${encoded.slice(0, -4)} xxxx`,
+      ]) {
+        const result = await pii({}, prefix + folded, { ...config, block });
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.encoded_analysis_incomplete).toBe(true);
+        expect(result.info.error).toContain('10002 bytes');
+      }
+    }
+  );
+
   it('keeps trailing prose outside a labeled text payload', async () => {
     const text = `data:text/plain;base64,${Buffer.alloc(9999, 'x').toString('base64')} next`;
     const result = await pii({}, text, config);
@@ -281,6 +302,35 @@ describe('explicit Base64 size checks', () => {
 });
 
 describe.each([false, true])('unlabeled Base64 with block=%s', (block) => {
+  it.each([10_000, 10_001, 10_002])(
+    'counts regular binary folds at %i bytes even when fragments resemble words',
+    async (size) => {
+      const bytes = Buffer.alloc(size, 0xaa);
+      bytes.write(' alice@example.org ', 100);
+      const config = PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+        block,
+      });
+      const encoded = bytes.toString('base64');
+      for (const [width, gap] of [
+        [4, ' '],
+        [8, '\t'],
+        [32, '\r\n'],
+        [64, '\r\n'],
+      ] as const) {
+        const pieces = encoded.match(new RegExp(`.{1,${width}}`, 'g'));
+        assert(pieces);
+        const result = await pii({}, pieces.join(gap), config);
+        expect(result.tripwireTriggered).toBe(size > 10_000);
+        if (size > 10_000) {
+          expect(result.info.encoded_analysis_incomplete).toBe(true);
+          expect(result.info.error).toContain(`${size} bytes`);
+        }
+      }
+    }
+  );
+
   it.each([' ', '\t'])(
     'counts interior words between binary quartets folded with %j',
     async (gap) => {

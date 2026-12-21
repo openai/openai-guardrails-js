@@ -241,3 +241,31 @@ it('retains a shorter prefix when a crossing match displaces its longer match', 
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
   expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
 });
+
+it('replays only uncovered alternatives when nested prefixes and suffixes cross', async () => {
+  const addresses = [];
+  for (let i = 1; i <= 32; i++) {
+    for (let j = 2; j <= 32; j++) {
+      addresses.push(`${'x'.repeat(i)}@b.${'y'.repeat(j)}`);
+    }
+  }
+  const local = 'x'.repeat(64);
+  addresses.push(`${local}@b.yy`);
+  const crossing = `${local}@b.${'y'.repeat(32)}_ `;
+  const text = `${addresses.join(' ')} ${crossing.repeat(400)}`;
+  const mappings = Object.fromEntries(addresses.map((value) => [value, '<EMAIL_ADDRESS>']));
+  expect(piiMatcher(mappings)(text)).toHaveLength(addresses.length + 2 * 400);
+
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const results = await client.runStageGuardrails('pre_flight', text);
+  expect(client.applyPreflightModifications(text, results)).toBe(
+    '<EMAIL_ADDRESS> '.repeat(addresses.length) + '<EMAIL_ADDRESS>_ '.repeat(400)
+  );
+});
+
+it('keeps earlier ties and uncovered suffixes across several crossing matches', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const detected = { FIRST: ['xxxa'], SECOND: ['xaa'], AC: ['ac'], CC: ['cc'], C: ['c'], A: ['a'] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  expect(client.applyPreflightModifications('xxxaaccc', results)).toBe('<FIRST><AC><C><C>');
+});

@@ -618,9 +618,34 @@ function _possibleBase64Text(fragment: string, atStart: boolean, atEnd: boolean)
   }
 }
 
-function _hasBase64Prefix(text: string, start: number): boolean {
+function _base64Label(text: string, start: number): 'text' | 'binary' | undefined {
   while (start > 0 && /\s/.test(text[start - 1])) start--;
-  return text.slice(Math.max(0, start - 7), start).toLowerCase() === 'base64,';
+  if (text.slice(Math.max(0, start - 7), start).toLowerCase() !== 'base64,') return;
+  // Only a text data URL can use the trailing prose exception.
+  let media = start - 7;
+  while (media > 0 && !/[:,\s]/.test(text[media - 1])) media--;
+  return text.slice(Math.max(0, media - 5), media + 5).toLowerCase() === 'data:text/'
+    ? 'text'
+    : 'binary';
+}
+
+// Consistent wrapping is stronger evidence than an isolated word-shaped
+// fragment. The final fragment can be shorter than the others.
+function _regularBase64Folds(encoded: string, allWords: boolean): boolean {
+  let width = 0;
+  let previous = 0;
+  let count = 0;
+  let lines = false;
+  for (const match of encoded.matchAll(/(^|\s+)(\S+)/g)) {
+    const newline = /[\r\n]/.test(match[1]);
+    if (count > 1 && (previous !== width || newline !== lines)) return false;
+    previous = match[2].length;
+    width ||= previous;
+    lines = newline;
+    count++;
+  }
+  // A sequence of words on one line can be ordinary prose.
+  return count > 2 && previous <= width && (lines || !allWords);
 }
 
 function _base64Word(token: string): boolean {
@@ -642,15 +667,18 @@ function _base64Candidate(
   if (!padding && length === end - start) {
     const hex = new RegExp(HEX_PATTERN.source, 'y');
     hex.lastIndex = start;
-    if (hex.test(text) && hex.lastIndex === end && !_hasBase64Prefix(text, start)) return;
+    if (hex.test(text) && hex.lastIndex === end && !_base64Label(text, start)) return;
   }
 
   // Count only the payload before compacting folded lines or decoding anything.
   const bytes = (length / 4) * 3 - padding;
-  if (bytes > MAX_DECODED_BYTES && length < end - start && _hasBase64Prefix(text, start)) {
-    // Explicit Base64 can represent binary data. A separate trailing word
-    // after a complete payload may be prose, but partial quanta and padding
-    // are part of the labeled value regardless of UTF-8 validity.
+  const oversizedFold = bytes > MAX_DECODED_BYTES && length < end - start;
+  const label = oversizedFold && _base64Label(text, start);
+  if (oversizedFold && (label === 'binary' || _regularBase64Folds(encodedText, allWords))) {
+    _checkDecodedSize('Base64', bytes);
+  }
+  if (label === 'text') {
+    // A separate trailing word after a complete text payload may be prose.
     const trailing = /[ \t]([A-Za-z]{4,32})$/.exec(encodedText);
     if (
       trailing &&
@@ -663,7 +691,7 @@ function _base64Candidate(
       const prior = encodedText.slice(0, trailing.index).replace(/\s+/g, '');
       if (_decodeBytes(prior, 'base64') !== null) return;
     }
-  } else if (bytes > MAX_DECODED_BYTES && allWords) {
+  } else if (oversizedFold && allWords) {
     // A run of only ordinary words may be prose. Inspect at most two
     // quanta at each end before applying the combined size limit.
     let prefix = '';
@@ -677,7 +705,7 @@ function _base64Candidate(
     if (!_possibleBase64Text(prefix, true, false) || !_possibleBase64Text(suffix, false, true)) {
       return;
     }
-  } else if (bytes > MAX_DECODED_BYTES && length < end - start) {
+  } else if (oversizedFold) {
     // A word can be removed only at an edge and only if the rest still
     // contains complete quartets. Never use an interior word or a binary
     // byte at the opposite edge as evidence of surrounding prose.
@@ -787,7 +815,7 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
     // A word-shaped fragment may itself be Base64. Probe the complete
     // quartets inside it at this run's alignment before splitting the run.
     const preceding = folded ? length : 0;
-    if (!preceding) labeled = _hasBase64Prefix(text, match.index);
+    if (!preceding) labeled = !!_base64Label(text, match.index);
     const skip = (4 - (preceding % 4)) % 4;
     const complete = token.length - ((token.length - skip) % 4);
     const boundary =
