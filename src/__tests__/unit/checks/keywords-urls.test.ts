@@ -932,6 +932,52 @@ describe('urls guardrail', () => {
     expect(nested.info.blocked).toEqual(['evil.test']);
   });
 
+  it('does not let a later srcset candidate change the path of the first one', async () => {
+    const text = '<img srcset="https://example.test/private 1x, /../docs/image 2x">';
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
+    );
+    expect(result.info.blocked).toEqual(['https://example.test/private']);
+  });
+
+  it.each([
+    '<img srcset="FIRST 1x, SECOND 2x">',
+    "<source SRCSET = ' FIRST 320w,SECOND 640w'>",
+    '<link imagesrcset="FIRST, SECOND 2x">',
+  ])('checks each image URL separately in %s', async (template) => {
+    const first = 'https://example.test/small.jpg';
+    const second = 'https://example.test/large.jpg';
+    const text = template.replace('FIRST', first).replace('SECOND', second);
+    const allowed = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first, second] }));
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toEqual([first, second]);
+    const blocked = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first] }));
+    expect(blocked.info.blocked).toEqual([second]);
+  });
+
+  it('keeps commas inside image URLs and excludes trailing candidate separators', async () => {
+    const links = ['example.test/a.jpg?size=2,3', '//example.test/b.jpg', '192.0.2.1/image'];
+    const text = `<img srcset='${links.join(', ')}'>`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: links }));
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining(links));
+  });
+
+  it('keeps a complete quoted path in a later image candidate', async () => {
+    const first = 'https://example.test/docs/image';
+    const second = 'https://example.test/docs/a>b/../../private';
+    const text = `<img srcset="${first} 1x, ${second} 2x">`;
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
+    );
+    expect(result.info.allowed).toEqual([first]);
+    expect(result.info.blocked).toEqual([second]);
+  });
+
   it.each(['https://', ''])(
     'applies the overlap limit to the full attribute for %j',
     async (prefix) => {

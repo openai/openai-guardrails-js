@@ -171,6 +171,33 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
+// Unlike a single quoted URL, a srcset contains separate URLs followed by
+// optional descriptors. Share their boundaries across the scheme and bare
+// host scans. Only trailing commas separate a URL from the next candidate.
+function imageCandidateEnds(text: string): Map<number, number> {
+  const ends = new Map<number, number>();
+  const attribute = /(?:^|[\s/])(?:image)?srcset\s*=\s*(["'])/gi;
+  for (let match = attribute.exec(text); match; match = attribute.exec(text)) {
+    let cursor = attribute.lastIndex;
+    const closing = text.indexOf(match[1], cursor);
+    if (closing < 0) continue;
+    attribute.lastIndex = closing + 1;
+    while (cursor < closing) {
+      while (cursor < closing && /[,\t\n\f\r ]/.test(text[cursor])) cursor++;
+      const start = cursor;
+      while (cursor < closing && !/[\t\n\f\r ]/.test(text[cursor])) cursor++;
+      let end = cursor;
+      while (end > start && text[end - 1] === ',') end--;
+      if (start < end) ends.set(start, end);
+      // If no separator was attached to the URL, skip its descriptor.
+      if (end === cursor) {
+        while (cursor < closing && text[cursor] !== ',') cursor++;
+      }
+    }
+  }
+  return ends;
+}
+
 /**
  * Detect URLs in text using robust regex patterns.
  */
@@ -181,6 +208,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const detectedUrls: string[] = [];
   const overLimit = new Set<string>();
   const containedNames = new Set<number>();
+  const imageEnds = imageCandidateEnds(text);
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -288,8 +316,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         containedNames,
       });
       const { split } = body;
-      tokenEnd = body.tokenEnd;
-      const destinationEnd = quotedAttributeEnd(text, start) ?? body.destinationEnd;
+      const imageEnd = imageEnds.get(start);
+      tokenEnd = Math.min(body.tokenEnd, imageEnd ?? text.length);
+      const destinationEnd = imageEnd ?? quotedAttributeEnd(text, start) ?? body.destinationEnd;
       if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
         // A Markdown destination or quoted HTML attribute can end before
         // the rest of the token resolves to a different path.
@@ -472,10 +501,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
       }
       if (match) {
-        const attributeEnd = quotedAttributeEnd(text, candidate.index);
+        const imageEnd = imageEnds.get(candidate.index);
+        const attributeEnd = imageEnd ?? quotedAttributeEnd(text, candidate.index);
         if (attributeEnd !== undefined) {
           const value = text.slice(candidate.index, attributeEnd);
-          if (value.length + 1 < match.length) {
+          if (imageEnd === undefined && value.length + 1 < match.length) {
             detectedUrls.push(value);
           } else {
             if (extendedPath?.outer === match) {
