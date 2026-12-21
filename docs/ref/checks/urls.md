@@ -24,6 +24,9 @@ The filter uses the WHATWG URL parser to compare hosts and paths. For example,
 allow list restricted to `https://example.com/docs`. Results retain the
 original link text.
 
+- When punctuation between adjacent links could also be part of a URL, the
+  filter checks both the full token and the individual links. Use whitespace
+  between links to keep their destinations unambiguous.
 - A scheme-relative link such as `//example.com/docs` follows the same
   destination rules as a bare URL. Scheme restrictions apply when the link
   includes an explicit scheme.

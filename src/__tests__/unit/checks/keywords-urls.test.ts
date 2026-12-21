@@ -432,18 +432,62 @@ describe('urls guardrail', () => {
   );
 
   it.each([
-    '[first](https://example.test/docs)[second](https://[2001:db8::1])',
-    'https://example.test/docs,//[2001:db8::1]',
-    '//example.test/docs,https://[2001:db8::1]',
-    'mailto:user@example.test,//[2001:db8::1]',
-  ])('keeps adjacent links separate in %s', async (text) => {
+    [
+      '[first](https://example.test/docs)[second](https://[2001:db8::1])',
+      'https://example.test/docs',
+    ],
+    ['https://example.test/docs,//[2001:db8::1]', 'https://example.test/docs'],
+    ['//example.test/docs,https://[2001:db8::1]', '//example.test/docs'],
+    ['mailto:user@example.test,//[2001:db8::1]', 'mailto:user@example.test'],
+  ])('keeps adjacent links separate in %s', async (text, first) => {
     const result = await urls(
       {},
       text,
       UrlsConfig.parse({ url_allow_list: ['example.test'], allowed_schemes: ['mailto', 'https'] })
     );
-    expect(result.info.allowed).toHaveLength(1);
+    expect(result.info.allowed).toContain(first);
     expect(result.info.blocked).toEqual([expect.stringContaining('//[2001:db8::1]')]);
+  });
+
+  it.each(['https://evil.test', 'javascript:[1]', 'mailto:user@evil.test', '//[::1]'])(
+    'checks Markdown destination %s independently of its URL label',
+    async (destination) => {
+      for (const label of ['https://example.test/docs', 'https://[2001:db8::1]']) {
+        const result = await urls(
+          {},
+          `[${label}](${destination})`,
+          UrlsConfig.parse({ url_allow_list: ['example.test', '[2001:db8::1]'] })
+        );
+        expect(result.info.allowed).toEqual([label]);
+        expect(result.info.blocked).toEqual([destination]);
+      }
+    }
+  );
+
+  it.each([
+    ['https://example.test;mailto:user@evil.test', ['example.test']],
+    [
+      'https://example.test/docs/x;//public.test/../../../../private',
+      ['example.test/docs', 'public.test'],
+    ],
+    ['https://example.test/docs,//example.test/docs', ['example.test/docs']],
+    ['https://example.test/docs/[foo](bar)\\..\\..\\private', ['example.test/docs']],
+  ] as const)('validates the complete ambiguous link %s', async (link, entries) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: entries,
+      allowed_schemes: ['https', 'mailto'],
+    });
+    for (const text of [link, `<${link}>`, `[link](${link})`]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.blocked).toContain(link);
+    }
+  });
+
+  it('scans a long chain of adjacent links once and still checks its last target', async () => {
+    const text = `${'https://example.test/docs,'.repeat(10000)}https://other.test`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual(['https://other.test']);
   });
 
   it('checks long slash runs before a path segment', async () => {
@@ -466,6 +510,9 @@ describe('urls guardrail', () => {
         'https://192.0.example.',
         '192.0.2.1e0',
         '192.0.2.1-attacker',
+        '192.0.2.1.x',
+        '192.0.2.1.中国',
+        '192.0.2.1.みんな',
       ];
       const result = await urls(
         {},
