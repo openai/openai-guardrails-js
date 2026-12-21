@@ -48,28 +48,33 @@ function sourceSpans(
   return offset === normalized.normalize('NFD').length ? mapped : undefined;
 }
 
-function selectSpans(length: number, spans: ReplacementSpan[]): ReplacementSpan[] {
+function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] {
   if (spans.length < 2) return spans;
 
   spans.sort(
     (a, b) => b.priority - a.priority || b.end - b.start - (a.end - a.start) || a.start - b.start
   );
 
-  // Each detector pattern yields non-overlapping matches. Checking the covered
-  // code units costs at most one pass per pattern, even for many coincident hits.
   const selected = 2;
   const tail = 1;
-  const coverage = new Uint8Array(length);
+  const coverage = new Uint8Array(text.length);
   const accepted: ReplacementSpan[] = [];
   for (const span of spans) {
     const range = coverage.subarray(span.start, span.end);
     if (!range.includes(selected)) {
       accepted.push(span);
       range.fill(selected);
-    } else {
-      // A lower-priority match can extend beyond the winner. Hide its tails
-      // without changing which placeholders win subsequent conflicts.
-      for (let i = span.start; i < span.end; i++) coverage[i] ||= tail;
+    }
+  }
+
+  // Hide tails of displaced matches without affecting which masks win.
+  // A literal may overlap itself many times. Visit the union only once.
+  if (accepted.length !== spans.length) {
+    spans.sort((a, b) => a.start - b.start);
+    let covered = 0;
+    for (const span of spans) {
+      for (let i = Math.max(span.start, covered); i < span.end; i++) coverage[i] ||= tail;
+      covered = Math.max(covered, span.end);
     }
   }
 
@@ -77,8 +82,13 @@ function selectSpans(length: number, spans: ReplacementSpan[]): ReplacementSpan[
   let cursor = 0;
   for (const span of accepted) {
     while (span.start > cursor && coverage[span.start - 1] === tail) span.start--;
-    while (coverage[span.end] === tail) span.end++;
-    cursor = span.end;
+    let end = span.end;
+    while (coverage[end] === tail) end++;
+    // A displaced match can straddle the whitespace between two masks.
+    if (end > span.end && (coverage[end] !== selected || /\S/.test(text.slice(span.end, end)))) {
+      span.end = end;
+    }
+    cursor = end;
   }
 
   return accepted;
@@ -87,7 +97,7 @@ function selectSpans(length: number, spans: ReplacementSpan[]): ReplacementSpan[
 export function maskPii(text: string, normalized: string, spans: ReplacementSpan[]): string {
   if (!spans.length) return text;
 
-  const accepted = selectSpans(normalized.length, spans);
+  const accepted = selectSpans(normalized, spans);
   const mapped = sourceSpans(text, normalized, accepted);
   const source = mapped ? text : normalized;
   const chunks: string[] = [];
@@ -98,6 +108,35 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
   }
   chunks.push(source.slice(cursor));
   return chunks.join('');
+}
+
+// An earlier occurrence can lose to another mask while a later overlapping
+// one still wins. Once we see an overlap, use the Knuth–Morris–Pratt prefix
+// table so a periodic literal cannot force a full comparison at every offset.
+function* literalPositions(text: string, key: string): Generator<number> {
+  let start = text.indexOf(key);
+  while (start !== -1) {
+    yield start;
+    const next = text.indexOf(key, start + 1);
+    if (next !== -1 && next < start + key.length) {
+      const prefix = new Uint32Array(key.length);
+      function advance(length: number, char: string): number {
+        while (length && key[length] !== char) length = prefix[length - 1];
+        return length + Number(key[length] === char);
+      }
+      for (let i = 1; i < key.length; i++) prefix[i] = advance(prefix[i - 1], key[i]);
+      let length = 0;
+      for (let i = next; i < text.length; i++) {
+        length = advance(length, text[i]);
+        if (length === key.length) {
+          yield i + 1 - length;
+          length = prefix[length - 1];
+        }
+      }
+      return;
+    }
+    start = next;
+  }
 }
 
 // Match client mappings even outside their original detection context. Build
@@ -113,9 +152,26 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   // units, at most sqrt(N) terms can be long enough for a native search.
   let totalLength = 0;
   for (const key of terms.keys()) totalLength += key.length;
-  // Reserve per-value scans for unusually large values. Keeping even long
-  // addresses in the matcher lets nested suffixes share a single pass.
-  const threshold = terms.size === 1 ? 0 : Math.max(8_192, Math.sqrt(totalLength));
+  const minimum = Math.sqrt(totalLength);
+  let threshold = terms.size === 1 ? 0 : Math.max(8_192, minimum);
+  // If the shared trie would need over 128K states, move long values to
+  // native search sooner. Adjacent sorted keys share their common prefix,
+  // so dense families of nested addresses can stay in a single pass.
+  let remainingStates = 128 * 1024;
+  if (totalLength > remainingStates && threshold > minimum) {
+    let previous = '';
+    for (const key of Array.from(terms.keys()).sort()) {
+      if (key.length >= threshold) continue;
+      let shared = 0;
+      while (shared < previous.length && previous[shared] === key[shared]) shared++;
+      remainingStates -= key.length - shared;
+      if (remainingStates < 0) {
+        threshold = minimum;
+        break;
+      }
+      previous = key;
+    }
+  }
   const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
   for (const [key] of direct) terms.delete(key);
   // State zero is the root. One sparse transition table avoids allocating
@@ -156,24 +212,31 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
 
   function scan(text: string, emit: (start: number, end: number, replacement: string) => void) {
     for (const [key, replacement] of direct) {
-      let start = text.indexOf(key);
-      while (start !== -1) {
-        emit(start, start + key.length, replacement);
-        start = text.indexOf(key, start + key.length);
+      const alone = !terms.size && direct.length === 1;
+      let end = 0;
+      let tail = -1;
+      for (const start of literalPositions(text, key)) {
+        // Without a competing value the earliest occurrence always wins.
+        // The furthest overlapping occurrence covers all displaced tails.
+        if (alone && start < end) {
+          tail = start;
+          continue;
+        }
+        if (tail >= 0 && start > end) emit(tail, tail + key.length, replacement);
+        tail = -1;
+        end = start + key.length;
+        emit(start, end, replacement);
       }
+      if (tail >= 0) emit(tail, tail + key.length, replacement);
     }
     if (!terms.size) return;
-    const nextStart = new Map<number, number>();
     let state = 0;
     for (let i = 0; i < text.length; i++) {
       state = advance(state, text.charCodeAt(i));
       for (let hit = state; hit; hit = suffix[hit]) {
         const match = matches.get(hit);
         if (!match) continue;
-        const start = i + 1 - match.length;
-        if (start < (nextStart.get(hit) ?? 0)) continue;
-        emit(start, i + 1, match.replacement);
-        nextStart.set(hit, i + 1);
+        emit(i + 1 - match.length, i + 1, match.replacement);
       }
     }
   }

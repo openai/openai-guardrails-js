@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { AzureOpenAI, OpenAI } from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GuardrailsBaseClient } from '../../base-client';
-import { PIIEntity } from '../../checks/pii';
+import { PIIConfig, PIIEntity } from '../../checks/pii';
 import { GuardrailTripwireTriggered } from '../../exceptions';
 import { defaultSpecRegistry } from '../../registry';
 import { Chat } from '../../resources/chat/chat';
@@ -10,7 +10,7 @@ import { Responses } from '../../resources/responses/responses';
 import { piiMatcher } from '../../utils/pii';
 
 class PreflightClient extends GuardrailsBaseClient {
-  constructor(resource: OpenAI, block: boolean) {
+  constructor(resource: OpenAI, block: boolean, entities: PIIEntity[] = [PIIEntity.EMAIL_ADDRESS]) {
     super();
     this._resourceClient = resource;
     this.context = this.createDefaultContext();
@@ -19,7 +19,7 @@ class PreflightClient extends GuardrailsBaseClient {
     this.guardrails = {
       pre_flight: [
         spec.instantiate({
-          entities: [PIIEntity.EMAIL_ADDRESS],
+          entities,
           block,
           detect_encoded_pii: true,
         }),
@@ -75,16 +75,33 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
-  it('sends only masked text for plain, invisible and encoded addresses', async () => {
+  const overlapping = 'https://example.invalid/x4242 4242 4242 4242 4242';
+  it.each([
+    {
+      description: 'plain, invisible and encoded addresses',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      text: '  👩‍💻 ㄱㅏ Ａ jane@example.org, alice\u2063@example.org, test%40example.org, YWxpY\r\n2VAZXhhbXBsZS5vcmc= ✈️  ',
+      expected:
+        '  👩‍💻 ㄱㅏ Ａ <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS> ✈️  ',
+    },
+    {
+      description: 'overlapping card values with default entities',
+      entities: PIIConfig.parse({}).entities,
+      text: overlapping,
+      expected: '<URL> <CREDIT_CARD>',
+    },
+    {
+      description: 'overlapping card values with selected entities',
+      entities: [PIIEntity.URL, PIIEntity.CREDIT_CARD],
+      text: overlapping,
+      expected: '<URL> <CREDIT_CARD>',
+    },
+  ])('sends only masked text for $description', async ({ entities, text, expected }) => {
     const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
       Response.json(api === 'chat' ? { choices: [] } : { output: [] })
     );
     const resource = new OpenAI({ apiKey: 'test-key', fetch });
-    const client = new PreflightClient(resource, false);
-    const text =
-      '  👩‍💻 ㄱㅏ Ａ jane@example.org, alice\u2063@example.org, test%40example.org, YWxpY\r\n2VAZXhhbXBsZS5vcmc= ✈️  ';
-    const expected =
-      '  👩‍💻 ㄱㅏ Ａ <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS> ✈️  ';
+    const client = new PreflightClient(resource, false, entities);
 
     if (api === 'chat') {
       await new Chat(client).completions.create({
@@ -176,11 +193,14 @@ it('keeps unusually long and ordinary values in the same mask', () => {
   );
 });
 
-it('uses native search for many unusually long values', () => {
+it.each([
+  [25, 40_000],
+  [125, 8_000],
+])('uses native search for %i values with %i-character runs', (count, length) => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const addresses = Array.from(
-    { length: 25 },
-    (_, i) => `${String.fromCharCode(65 + i)}${'x'.repeat(40_000)}@example.org`
+    { length: count },
+    (_, i) => `u${i}${'x'.repeat(length)}@example.org`
   );
   const text = addresses.join(' ');
   const results = [
@@ -194,7 +214,28 @@ it('uses native search for many unusually long values', () => {
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });
 
-it.each([200, 400])('keeps one span per address with %i nested suffixes', (count) => {
+it('retains overlapping opportunities for long values searched natively', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const group = '4'.repeat(4_096);
+  const prefix = 'x'.repeat(8_192) + group;
+  const value = `${group} ${group}`;
+  const detected = { PREFIX: [prefix], VALUE: [value] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  expect(client.applyPreflightModifications(`${prefix} ${value}`, results)).toBe(
+    '<PREFIX> <VALUE>'
+  );
+});
+
+it('keeps only the furthest displaced tail for one periodic literal', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const value = '42'.repeat(15_000);
+  const text = `${value.repeat(2)}42`;
+  const results = [{ tripwireTriggered: false, info: { detected_entities: { VALUE: [value] } } }];
+  expect(piiMatcher({ [value]: '<VALUE>' })(text)).toHaveLength(3);
+  expect(client.applyPreflightModifications(text, results)).toBe('<VALUE><VALUE>');
+});
+
+it.each([200, 400, 512])('keeps one span per address with %i nested suffixes', (count) => {
   const addresses = Array.from({ length: count }, (_, i) => `${'x'.repeat(i + 1)}@example.org`);
   const repeated = `${addresses.at(-1)} `.repeat(4_000);
   const text = `${addresses.join(' ')} ${repeated}`;
@@ -265,7 +306,16 @@ it('replays only uncovered alternatives when nested prefixes and suffixes cross'
 
 it('keeps earlier ties and uncovered suffixes across several crossing matches', () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
-  const detected = { FIRST: ['xxxa'], SECOND: ['xaa'], AC: ['ac'], CC: ['cc'], C: ['c'], A: ['a'] };
+  const detected = {
+    FIRST: ['xxxa'],
+    SECOND: ['xaa'],
+    AC: ['ac'],
+    CC: ['cc'],
+    C: ['c', 'z'],
+    A: ['a'],
+  };
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
-  expect(client.applyPreflightModifications('xxxaaccc', results)).toBe('<FIRST><AC><C><C>');
+  expect(client.applyPreflightModifications('xxxaaccz', results)).toBe('<FIRST><AC><C><C>');
+  // The second 'cc' is still eligible when the first loses to 'ac'.
+  expect(client.applyPreflightModifications('xxxaaccc', results)).toBe('<FIRST><AC><CC>');
 });
