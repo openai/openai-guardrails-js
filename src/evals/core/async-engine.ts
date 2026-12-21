@@ -16,6 +16,7 @@ import {
   normalizeConversation,
   parseConversationInput,
 } from '../../utils/conversation';
+import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
 
 /**
@@ -150,7 +151,10 @@ export class AsyncRunEngine implements RunEngine {
             details[name] = result.info;
           }
         } catch (guardrailError) {
-          console.error(`Error running guardrail ${name} on sample ${sample.id}:`, guardrailError);
+          console.error(
+            `Error running guardrail ${name} on sample ${formatSampleId(sample.id)}:`,
+            guardrailError
+          );
           triggered[name] = false;
           details[name] = {
             input_text: sample.data,
@@ -160,7 +164,7 @@ export class AsyncRunEngine implements RunEngine {
         }
       }
     } catch (error) {
-      console.error(`Error evaluating sample ${sample.id}:`, error);
+      console.error(`Error evaluating sample ${formatSampleId(sample.id)}:`, error);
       return {
         id: sample.id,
         expectedTriggers: sample.expectedTriggers,
