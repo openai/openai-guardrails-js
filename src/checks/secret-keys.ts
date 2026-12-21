@@ -185,7 +185,10 @@ function hasAllowedExtension(value: string): boolean {
 // suffix. Permit title case but keep checking mixed-case credentials.
 function isWordPath(part: string): boolean {
   const stem = hasAllowedExtension(part) ? part.slice(0, part.lastIndexOf('.')) : part;
-  return /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+(?:[-_][vV]?\d+(?:\.\d+)*)?$/.test(stem);
+  // A second word or a version suffix must follow the first word.
+  return (
+    /[-_]/.test(stem) && /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)*(?:[-_][vV]?\d+(?:\.\d+)*)?$/.test(stem)
+  );
 }
 
 /**
