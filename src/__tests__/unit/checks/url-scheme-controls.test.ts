@@ -108,6 +108,15 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.info?.blocked).toEqual([]);
   });
 
+  it.each(['example.com/pkg.js/a', '192.0.2.1/docs', 'example.com?next=foo.test/a'])(
+    'keeps controls after the closing delimiter of %s visible',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.com', '192.0.2.1', 'foo.test'] });
+      const result = await urls({}, `<${host}><java\tscript:1>`, config);
+      expect(result.info.blocked).toEqual(['java\tscript:']);
+    }
+  );
+
   it.each([
     'example.com/docs/javascript\n:section',
     '192.0.2.1/docs/data\t:value',

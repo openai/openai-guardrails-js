@@ -508,6 +508,19 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual([text, 'evil.test']);
   });
 
+  it.each(['https://[::1]', '//[::1]', '//3221225985', 'https://192.0.2.1', 'example.test'])(
+    'checks a separate bare host after a domain-like path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1', 'example.test'] });
+      const first = `${host}/pkg.js/a`;
+      for (const target of ['evil.test', '192.0.2.2/path']) {
+        const result = await urls({}, `<${first}><${target}>`, config);
+        expect(result.info.allowed).toEqual([first]);
+        expect(result.info.blocked).toEqual([target]);
+      }
+    }
+  );
+
   it.each(['https://[::1]', '//[::1]', '//3221225985'])(
     'checks adjacent wrapped links after %s and keeps query values nested',
     async (host) => {

@@ -234,7 +234,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const barePatterns = [
     // Consume a failed hostname in one match instead of
     // retrying the same suffix at each hyphen or dot.
-    /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:\/\S*)?|(?<miss>[a-z0-9.-]*))/gi,
+    /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}|(?<miss>[a-z0-9.-]*))/gi,
     /\b(?<ip>(?:\d{1,3}\.){3}\d+)/g,
   ];
   for (const pattern of barePatterns) {
@@ -258,8 +258,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         // Only bare IPs need to consume continuing DNS labels. An IP inside
         // a mail recipient must leave the next address visible after Unicode
         // punctuation. Advance past each suffix once, including IDNA labels.
-        const suffix =
-          text.slice(end).match(/^(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:\/\S*)?/u)?.[0] ?? '';
+        const suffix = text.slice(end).match(/^(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?/u)?.[0] ?? '';
         pattern.lastIndex += suffix.length;
         const trailing =
           (pattern.lastIndex === text.length || /\s/.test(text[pattern.lastIndex])) &&
@@ -277,6 +276,23 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
         token = candidate.groups.ip;
         end = candidate.index + token.length;
+      }
+      // Only consume paths for standalone hosts. A domain-like path segment
+      // inside an explicit URL must not swallow the next independent link.
+      if (text[end] === '/') {
+        const path = text.slice(end).match(/^[^\s<>"{}|^`]*/)?.[0] ?? '';
+        end += path.length;
+        pattern.lastIndex = end;
+        token += path;
+        // Preserve the enclosing bare link for path<https://... without a
+        // closing angle bracket. Keep the scanner at the delimiter.
+        if (
+          text[end] === '<' &&
+          range?.start === end + 1 &&
+          (range.reportEnd === text.length || /\s/.test(text[range.reportEnd]))
+        ) {
+          token = text.slice(candidate.index, range.reportEnd);
+        }
       }
       let match = token.replace(PUNCTUATION_CLEANUP, '');
       // Parse the complete backslash path without consuming independent
@@ -299,7 +315,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           // Extend containment only, leaving extraction and validation unchanged.
           // Scan each token's query/fragment or port tail once per bare pattern,
           // even when the same token contains further domain-like matches.
-          const tail = text.slice(end).match(/^(?:[?#]|:\d+(?=[/?#]))[^\s]*/);
+          const tail = text.slice(end).match(/^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`]*/);
           coveredEnd = end + (tail?.[0].length ?? 0);
           urlRanges.push({ start: candidate.index, end: coveredEnd });
         }
