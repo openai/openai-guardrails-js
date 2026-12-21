@@ -60,6 +60,9 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
   const coverage = new Uint8Array(text.length);
   const accepted: ReplacementSpan[] = [];
   for (const span of spans) {
+    // Equal-priority matches are processed longest first. A crossing
+    // touches an endpoint even when the intersection is near the far end.
+    if (coverage[span.start] === selected || coverage[span.end - 1] === selected) continue;
     const range = coverage.subarray(span.start, span.end);
     if (!range.includes(selected)) {
       accepted.push(span);
@@ -111,22 +114,31 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
 }
 
 // An earlier occurrence can lose to another mask while a later overlapping
-// one still wins. Once we see an overlap, use the Knuth–Morris–Pratt prefix
-// table so a periodic literal cannot force a full comparison at every offset.
+// one still wins. The longest proper prefix that is also a suffix bounds
+// how soon the next occurrence can start.
 function* literalPositions(text: string, key: string): Generator<number> {
-  let start = text.indexOf(key);
-  while (start !== -1) {
-    yield start;
-    const next = text.indexOf(key, start + 1);
-    if (next !== -1 && next < start + key.length) {
-      const prefix = new Uint32Array(key.length);
-      function advance(length: number, char: string): number {
-        while (length && key[length] !== char) length = prefix[length - 1];
-        return length + Number(key[length] === char);
-      }
-      for (let i = 1; i < key.length; i++) prefix[i] = advance(prefix[i - 1], key[i]);
+  if (key.length > text.length) return;
+  if (key.length === text.length) {
+    if (key === text) yield 0;
+    return;
+  }
+
+  let shift = key.length;
+  // Both boundary characters must recur inside any self-overlapping key.
+  if (key.indexOf(key[0], 1) !== -1 && key.indexOf(key[key.length - 1]) < key.length - 1) {
+    const prefix = new Uint32Array(key.length);
+    function advance(length: number, char: string): number {
+      while (length && key[length] !== char) length = prefix[length - 1];
+      return length + Number(key[length] === char);
+    }
+    for (let i = 1; i < key.length; i++) prefix[i] = advance(prefix[i - 1], key[i]);
+    shift -= prefix[key.length - 1];
+
+    // A periodic value can force a full comparison at almost every
+    // offset, even on a near miss. Use Knuth–Morris–Pratt for these runs.
+    if (shift <= key.length / 2) {
       let length = 0;
-      for (let i = next; i < text.length; i++) {
+      for (let i = 0; i < text.length; i++) {
         length = advance(length, text[i]);
         if (length === key.length) {
           yield i + 1 - length;
@@ -135,7 +147,10 @@ function* literalPositions(text: string, key: string): Generator<number> {
       }
       return;
     }
-    start = next;
+  }
+
+  for (let start = text.indexOf(key); start !== -1; start = text.indexOf(key, start + shift)) {
+    yield start;
   }
 }
 
@@ -154,51 +169,68 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   for (const key of terms.keys()) totalLength += key.length;
   const minimum = Math.sqrt(totalLength);
   let threshold = terms.size === 1 ? 0 : Math.max(8_192, minimum);
-  // If the shared trie would need over 128K states, move long values to
-  // native search sooner. Adjacent sorted keys share their common prefix,
-  // so dense families of nested addresses can stay in a single pass.
-  let remainingStates = 128 * 1024;
-  if (totalLength > remainingStates && threshold > minimum) {
+  // Adjacent sorted keys share their common prefix. Count the distinct
+  // states to size the tables without reserving space per occurrence.
+  const keys = Array.from(terms.keys()).sort();
+  function countStates(limit: number): number {
+    let count = 1; // State zero is the root.
     let previous = '';
-    for (const key of Array.from(terms.keys()).sort()) {
-      if (key.length >= threshold) continue;
+    for (const key of keys) {
+      if (key.length >= limit) continue;
       let shared = 0;
       while (shared < previous.length && previous[shared] === key[shared]) shared++;
-      remainingStates -= key.length - shared;
-      if (remainingStates < 0) {
-        threshold = minimum;
-        break;
-      }
+      count += key.length - shared;
       previous = key;
     }
+    return count;
+  }
+  let capacity = countStates(threshold);
+  if (capacity > 128 * 1024 && threshold > minimum) {
+    threshold = minimum;
+    capacity = countStates(threshold);
   }
   const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
   for (const [key] of direct) terms.delete(key);
-  // State zero is the root. One sparse transition table avoids allocating
-  // a map per character. Pair a state number with a 16-bit code unit.
-  const transitions = new Map<number, number>();
-  const fallback = [0];
-  const suffix = [0];
+
+  // Most states along a long address have a single child. Only additional
+  // branches need a map entry keyed by state and UTF-16 code unit.
+  const labels = new Uint16Array(capacity);
+  const children = new Uint32Array(capacity);
+  const branches = new Map<number, number>();
+  const fallback = new Uint32Array(capacity);
+  const suffix = new Uint32Array(capacity);
   const matches = new Map<number, { length: number; replacement: string }>();
+  function transition(state: number, code: number): number {
+    return labels[state] === code ? children[state] : (branches.get(state * 65536 + code) ?? 0);
+  }
   function advance(state: number, code: number): number {
-    while (state && !transitions.has(state * 65536 + code)) state = fallback[state];
-    return transitions.get(state * 65536 + code) ?? 0;
+    let next = transition(state, code);
+    while (state && !next) {
+      state = fallback[state];
+      next = transition(state, code);
+    }
+    return next;
   }
 
   // Process one depth at a time so every shorter suffix is already known.
   const active = Array.from(terms, ([key, replacement]) => ({ key, replacement, state: 0 }));
+  let nextState = 1;
   for (let depth = 0; active.length; depth++) {
     let remaining = 0;
     for (const term of active) {
       const code = term.key.charCodeAt(depth);
-      const edge = term.state * 65536 + code;
-      let child = transitions.get(edge);
-      if (child === undefined) {
-        child = fallback.length;
-        transitions.set(edge, child);
+      let child = transition(term.state, code);
+      if (!child) {
+        child = nextState++;
+        if (!children[term.state]) {
+          labels[term.state] = code;
+          children[term.state] = child;
+        } else {
+          branches.set(term.state * 65536 + code, child);
+        }
         const fail = term.state ? advance(fallback[term.state], code) : 0;
-        fallback.push(fail);
-        suffix.push(matches.has(fail) ? fail : suffix[fail]);
+        fallback[child] = fail;
+        suffix[child] = matches.has(fail) ? fail : suffix[fail];
       }
       term.state = child;
       if (depth + 1 === term.key.length) {
@@ -295,6 +327,9 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
       for (let i = 0; i < candidates.length; ) {
         const length = candidates[i].end - candidates[i].start;
         const displaced: Match[] = [];
+        // Equal-length spans are sorted by start. Visit each portion of
+        // a periodic run only once for pending and displaced alternatives.
+        let pendingEnd = 0;
         do {
           const span = candidates[i++];
           const left = coverage[span.start];
@@ -307,21 +342,24 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
           } else if (left !== selected && right !== selected) {
             // This entire match might still win. A later tie crossing it
             // must wait for the same unresolved alternative.
-            coverage.fill(pending, span.start, span.end);
+            coverage.fill(pending, Math.max(pendingEnd, span.start), span.end);
+            pendingEnd = span.end;
           } else if (span.nested) {
             displaced.push(span);
           }
         } while (i < candidates.length && candidates[i].end - candidates[i].start === length);
 
+        let displacedEnd = 0;
         for (const span of displaced) {
           // Defer choices crossing a gap until its nested alternatives
           // are known. Never reconsider a position with a settled winner.
-          for (let j = span.start; j < span.end; j++) {
+          for (let j = Math.max(displacedEnd, span.start); j < span.end; j++) {
             if (!coverage[j]) {
               coverage[j] = pending;
               revisit = true;
             }
           }
+          displacedEnd = span.end;
         }
       }
       if (!revisit) break;

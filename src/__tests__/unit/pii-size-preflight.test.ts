@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { AzureOpenAI, OpenAI } from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GuardrailsBaseClient } from '../../base-client';
-import { PIIConfig, PIIEntity } from '../../checks/pii';
+import { PIIConfig, PIIEntity, pii } from '../../checks/pii';
 import { GuardrailTripwireTriggered } from '../../exceptions';
 import { defaultSpecRegistry } from '../../registry';
 import { Chat } from '../../resources/chat/chat';
@@ -214,6 +214,21 @@ it.each([
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
 });
 
+it('shares a scan across many addresses with long single-child paths', () => {
+  const addresses = Array.from({ length: 1_200 }, (_, i) => `u${i}${'x'.repeat(800)}@abc.net`);
+  const text = addresses.join(' ');
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
+  ];
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const indexOf = vi.spyOn(String.prototype, 'indexOf');
+  const masked = client.applyPreflightModifications(text, results);
+  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  indexOf.mockRestore();
+  expect(searches).toHaveLength(0);
+  expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
+});
+
 it('retains overlapping opportunities for long values searched natively', () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const group = '4'.repeat(4_096);
@@ -233,6 +248,21 @@ it('keeps only the furthest displaced tail for one periodic literal', () => {
   const results = [{ tripwireTriggered: false, info: { detected_entities: { VALUE: [value] } } }];
   expect(piiMatcher({ [value]: '<VALUE>' })(text)).toHaveLength(3);
   expect(client.applyPreflightModifications(text, results)).toBe('<VALUE><VALUE>');
+});
+
+it('masks periodic locations without rescanning overlapping intervals', async () => {
+  const count = 16_000;
+  const text = [2 * count, count, 3].map((n) => '1 St '.repeat(n).trim()).join('|');
+  const result = await pii({}, text, PIIConfig.parse({}));
+  const expected = '<LOCATION>|<LOCATION>|<LOCATION>';
+  expect(result.info.checked_text).toBe(expected);
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const indexOf = vi.spyOn(String.prototype, 'indexOf');
+  const masked = client.applyPreflightModifications(text, [result]);
+  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  indexOf.mockRestore();
+  expect(searches).toHaveLength(0);
+  expect(masked).toBe(expected);
 });
 
 it.each([200, 400, 512])('keeps one span per address with %i nested suffixes', (count) => {
