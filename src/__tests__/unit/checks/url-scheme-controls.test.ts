@@ -78,6 +78,17 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     }
   );
 
+  it.each(['https://[::1]', '//[::1]', '//3221225985', '//0xc0000201', '//192.0.2.1'])(
+    'rejects control-bearing schemes adjacent to %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
+      for (const suffix of [',java\tscript:1', ';(java\tscript:1)', "，'java\tscript:1'"]) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('java\tscript:');
+      }
+    }
+  );
+
   it.each([
     'https://example.com/docs/javascript\n:section',
     'https://example.com/search?q=data\t:value',

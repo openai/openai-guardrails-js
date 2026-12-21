@@ -488,6 +488,50 @@ describe('urls guardrail', () => {
   );
 
   it.each([
+    ['<https://example.test\\docs><evil.test>', 'evil.test'],
+    ['<https://192.0.2.1\\docs><192.0.2.2>', '192.0.2.2'],
+    ['https://example.test\\docs<mailto:user@example.test?body=evil.test>', 'evil.test'],
+    ['example.test\\docs[evil.test]', 'evil.test'],
+    ['192.0.2.1\\docs,192.0.2.2', '192.0.2.2'],
+  ])('checks independent bare links after a backslash in %s', async (text, target) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test', '192.0.2.1'],
+      allowed_schemes: ['https', 'mailto'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual([target]);
+  });
+
+  it('bounds overlapping bare paths and still checks the final host', async () => {
+    const text = `${'example.test\\'.repeat(10000)}evil.test`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual([text, 'evil.test']);
+  });
+
+  it.each(['https://[::1]', '//[::1]', '//3221225985'])(
+    'checks adjacent wrapped links after %s and keeps query values nested',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
+      for (const suffix of [
+        ',(https://evil.test)',
+        ";'https://evil.test'",
+        '(https://evil.test)',
+      ]) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('https://evil.test');
+      }
+      for (const suffix of [',evil.test', ',(evil.test)']) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('evil.test');
+      }
+      const nested = `${host}/docs?next=(https://evil.test)`;
+      const result = await urls({}, nested, config);
+      expect(result.info.detected).toEqual([nested]);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+  );
+
+  it.each([
     '[https://example.test/docs/x]https://evil.test',
     'https://example.test/docs/[x]https://evil.test',
     'Use [https://example.test/docs]\n\n[https://example.test/docs]:https://evil.test',

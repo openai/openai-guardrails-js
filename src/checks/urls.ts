@@ -20,9 +20,6 @@ const SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2})/i;
 // Use the same prefix for standalone links and those following punctuation.
 const URL_PREFIX_RE =
   /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
-const URL_BOUNDARY_SOURCE =
-  `(?<adjacent>[,;，、；。—](?=${URL_PREFIX_RE.source}))|` +
-  /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
 const HOSTLESS_SCHEMES = new Set(['data', 'javascript', 'vbscript', 'mailto']);
 const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // WHATWG removes TAB/LF/CR before parsing. Recognize these scheme prefixes
@@ -38,6 +35,14 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
     .join('|')})`,
   'gi'
 );
+// A new link after punctuation can be wrapped in parentheses or quotes.
+// Keep control-bearing prefixes visible to the separate ambiguity check.
+const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
+const BARE_HOST_SOURCE = /(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|(?:\d{1,3}\.){3}\d)/.source;
+const URL_BOUNDARY_SOURCE =
+  `(?<adjacent>[,;，、；。—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
+  `(?<![/?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}))|` +
+  /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
   if (value === undefined || value === null) {
@@ -229,14 +234,15 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const barePatterns = [
     // Consume a failed hostname in one match instead of
     // retrying the same suffix at each hyphen or dot.
-    /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:[\\/]\S*)?|(?<miss>[a-z0-9.-]*))/gi,
+    /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:\/\S*)?|(?<miss>[a-z0-9.-]*))/gi,
     // Include continuing DNS labels, including internationalized names,
     // so a numeric prefix cannot be validated as a standalone IP.
-    /\b(?<ip>(?:\d{1,3}\.){3}\d+)(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:[\\/]\S*)?/gu,
+    /\b(?<ip>(?:\d{1,3}\.){3}\d+)(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:\/\S*)?/gu,
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
     let coveredEnd = 0;
+    let backslashPath: { end: number; outer: string; count: number } | undefined;
     for (const candidate of text.matchAll(pattern)) {
       if (candidate.groups?.miss !== undefined) {
         continue;
@@ -268,7 +274,21 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         token = candidate.groups.ip;
         end = candidate.index + token.length;
       }
-      const match = token.replace(PUNCTUATION_CLEANUP, '');
+      let match = token.replace(PUNCTUATION_CLEANUP, '');
+      // Parse the complete backslash path without consuming independent
+      // hosts or control-bearing schemes. All overlapping paths end at the
+      // same delimiter, so find it once and bound the number of suffixes.
+      if (text[end] === '\\') {
+        if (!backslashPath || end >= backslashPath.end) {
+          const path = text.slice(end).match(/^[^\s<>"{}|^`]*/)?.[0] ?? '';
+          backslashPath = { end: end + path.length, outer: token + path, count: 0 };
+        }
+        if (++backslashPath.count <= MAX_OVERLAPPING_URLS) {
+          match = text.slice(candidate.index, backslashPath.end);
+        } else {
+          overLimit.add(backslashPath.outer);
+        }
+      }
       if (match) {
         detectedUrls.push(match);
         if (candidate.index >= coveredEnd) {
@@ -277,11 +297,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           // even when the same token contains further domain-like matches.
           const tail = text.slice(end).match(/^(?:[?#]|:\d+(?=[/?#]))[^\s]*/);
           coveredEnd = end + (tail?.[0].length ?? 0);
-          // Keep backslash paths for URL parsing. A bare host followed by
-          // a backslash must still expose independent control-bearing prefixes.
-          const pathStart = token.search(/[\\/]/);
-          const controlEnd = token[pathStart] === '\\' ? candidate.index + pathStart : coveredEnd;
-          urlRanges.push({ start: candidate.index, end: controlEnd });
+          urlRanges.push({ start: candidate.index, end: coveredEnd });
         }
       }
     }
@@ -363,7 +379,13 @@ function scanUrlBody(
       tokenEnd = match.index;
       break;
     }
-    if (match.groups?.resume || (match.groups?.adjacent && match.index > contentStart)) {
+    // Bare domains in hostless payloads such as data:text/plain,example.com
+    // are content rather than separate links.
+    const adjacent =
+      match.groups?.adjacent &&
+      match.index > contentStart &&
+      !(match.groups.bare && text[contentStart - 1] === ':');
+    if (match.groups?.resume || adjacent) {
       split ??= match.index;
       if (!checkFull) {
         return { split, tokenEnd: split, destinationEnd };
