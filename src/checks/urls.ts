@@ -130,6 +130,24 @@ function ipToInt(ip: string): number | null {
   return (parts[0] << 24) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
 }
 
+function precedingNonSpace(text: string, start: number): number {
+  while (start > 0 && /\s/.test(text[start - 1])) start--;
+  return start - 1;
+}
+
+// A quoted attribute can contain spaces and angle brackets. Look up the
+// matching quote only for a value introduced by '='. Searches for the same
+// quote cannot cross another opening quote, bounding the work per pass.
+function quotedAttributeEnd(text: string, start: number): number | undefined {
+  const opening = precedingNonSpace(text, start);
+  const quote = text[opening];
+  if ((quote !== '"' && quote !== "'") || text[precedingNonSpace(text, opening)] !== '=') {
+    return undefined;
+  }
+  const closing = text.indexOf(quote, start);
+  return closing < 0 ? undefined : closing;
+}
+
 /**
  * Detect URLs in text using robust regex patterns.
  */
@@ -151,12 +169,19 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   let labelDepth = 0;
   let labelCursor = 0;
   const overlapping: { start: number; end: number; rejected: boolean }[] = [];
-  const schemeRanges: { start: number; schemeEnd: number; end: number; reportEnd: number }[] = [];
+  const schemeRanges: {
+    start: number;
+    schemeEnd: number;
+    end: number;
+    tokenEnd: number;
+    reportEnd: number;
+  }[] = [];
   for (let candidate = schemePattern.exec(text); candidate; candidate = schemePattern.exec(text)) {
     // Exclude only the captured URL, leaving discarded prefixes available
     // for independent domain/IP validation.
     let end = schemePattern.lastIndex;
-    let reportEnd: number | undefined;
+    let tokenEnd = end;
+    let reportEnd = end;
     const start = end - candidate[1].length;
     const schemeEnd = candidate[1].startsWith('//') ? start : start + candidate[1].indexOf(':');
     if (candidate[1].toLowerCase() !== 'mailto:') {
@@ -182,30 +207,30 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         overLimit.add(text.slice(outer.start, outer.end));
         outer.rejected = true;
       }
-      const { split, tokenEnd, destinationEnd } = scanUrlBody(
-        text,
-        start,
-        end,
-        labelDepth > 0,
-        checkFull
-      );
+      const body = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
+      const { split } = body;
+      tokenEnd = body.tokenEnd;
+      const destinationEnd = quotedAttributeEnd(text, start) ?? body.destinationEnd;
       if (destinationEnd !== undefined && destinationEnd < tokenEnd) {
         // A Markdown destination or quoted HTML attribute can end before
         // the rest of the token resolves to a different path.
         detectedUrls.push(text.slice(start, destinationEnd));
       }
+      // Validate a longer quoted value without hiding separate links from
+      // the normal prefix and bare-host scans.
+      reportEnd = Math.max(tokenEnd, destinationEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
-        overlapping.push({ start, end: tokenEnd, rejected: false });
-        if (URL_RESUME_RE.test(text[split])) {
-          reportEnd = tokenEnd;
-        } else {
-          detectedUrls.push(text.slice(start, tokenEnd));
+        overlapping.push({ start, end: reportEnd, rejected: false });
+        if (!URL_RESUME_RE.test(text[split])) {
+          detectedUrls.push(text.slice(start, reportEnd));
+          reportEnd = end;
+          tokenEnd = end;
         }
       }
       schemePattern.lastIndex = end;
     }
-    schemeRanges.push({ start, schemeEnd, end, reportEnd: reportEnd ?? end });
+    schemeRanges.push({ start, schemeEnd, end, tokenEnd, reportEnd });
   }
 
   // Read mail recipients only up to the next scheme. A comma continues a
@@ -250,7 +275,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         continue;
       }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
-        continuationEnd = schemeRanges[rangeIndex].reportEnd;
+        continuationEnd = schemeRanges[rangeIndex].tokenEnd;
         rangeIndex++;
       }
       const range = schemeRanges[rangeIndex];
@@ -306,9 +331,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         if (
           text[end] === '<' &&
           range?.start === end + 1 &&
-          (range.reportEnd === text.length || /\s/.test(text[range.reportEnd]))
+          (range.tokenEnd === text.length || /\s/.test(text[range.tokenEnd]))
         ) {
-          token = text.slice(candidate.index, range.reportEnd);
+          token = text.slice(candidate.index, range.tokenEnd);
         }
       }
       let match = token.replace(PUNCTUATION_CLEANUP, '');
@@ -328,6 +353,18 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
       }
       if (match) {
+        const attributeEnd = quotedAttributeEnd(text, candidate.index);
+        if (attributeEnd !== undefined) {
+          const value = text.slice(candidate.index, attributeEnd);
+          if (value.length + 1 < match.length) {
+            detectedUrls.push(value);
+          } else {
+            if (extendedPath?.outer === match) {
+              extendedPath.outer = value;
+            }
+            match = value;
+          }
+        }
         detectedUrls.push(match);
         if (candidate.index >= coveredEnd) {
           // Extend containment only, leaving extraction and validation unchanged.
@@ -383,16 +420,12 @@ function scanUrlBody(
   ipLiteral.lastIndex = contentStart;
   boundary.lastIndex =
     text[contentStart - 1] !== ':' && ipLiteral.test(text) ? ipLiteral.lastIndex : contentStart;
-  let beforeStart = start;
-  while (beforeStart > 0 && /\s/.test(text[beforeStart - 1])) beforeStart--;
-  const opener = text[beforeStart - 1];
-  let beforeQuote = beforeStart - 1;
-  while (beforeQuote > 0 && /\s/.test(text[beforeQuote - 1])) beforeQuote--;
-  const quotedAttribute = opener === "'" && text[beforeQuote - 1] === '=';
+  const opening = precedingNonSpace(text, start);
+  const opener = text[opening];
   // A label outside a quoted or angle-delimited destination cannot close
   // that destination. Otherwise a closing wrapper must also end the token
   // or introduce another link, never discard a continuing path.
-  const label = inLabel && !/["'<`(]/.test(opener);
+  const label = inLabel && !/["'<`(=]/.test(opener);
   const afterWrapper =
     /$|[\s<>"()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
   // A matching delimiter can also be part of a path or authority. Only
@@ -417,10 +450,7 @@ function scanUrlBody(
       (match[0] === ')' && opener === '(' && parentheses < 0);
     const closesDelimiter =
       (match[0] === opener && /['`|^]/.test(opener)) || (match[0] === '}' && opener === '{');
-    if (
-      (match[0] === ')' && parentheses < 0 && opener === '(' && text[beforeStart - 2] === ']') ||
-      (closesDelimiter && quotedAttribute)
-    ) {
+    if (match[0] === ')' && parentheses < 0 && opener === '(' && text[opening - 1] === ']') {
       destinationEnd ??= match.index;
     }
     afterWrapper.lastIndex = match.index + 1;

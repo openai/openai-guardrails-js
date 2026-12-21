@@ -730,6 +730,59 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test', '//192.0.2.1', 'example.test', '192.0.2.1'])(
+    'validates the full quoted attribute on %s across spaces and angle brackets',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const quote of ['"', "'"]) {
+        for (const segment of ['a>b', 'a<b', 'a b']) {
+          const link = `${host}/docs/${segment}\\..\\..\\private`;
+          const text = `<a href= ${quote}${link}${quote}>open</a>`;
+          const result = await urls({}, text, config);
+          expect(result.info.blocked).toContain(link);
+        }
+      }
+    }
+  );
+
+  it.each(['=', '= ', ' =\t'])(
+    'keeps Markdown-like punctuation inside an unquoted attribute after %j',
+    async (assignment) => {
+      const link = '//example.test/docs](x)\\..\\private';
+      const text = `[<a href${assignment}${link}>details</a>]`;
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toContain(link);
+    }
+  );
+
+  it('keeps a complete allowed attribute and checks nearby links independently', async () => {
+    const link = 'https://example.test/docs/a > b';
+    const config = UrlsConfig.parse({ url_allow_list: [link] });
+    const result = await urls({}, `<a href="${link}">open</a><evil.test>`, config);
+    expect(result.info.allowed).toEqual([link]);
+    expect(result.info.blocked).toEqual(['evil.test']);
+    const nested = await urls(
+      {},
+      '<a href="https://example.test/docs/x[0]<evil.test>">open</a>',
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(nested.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each(['https://', ''])(
+    'applies the overlap limit to the full attribute for %j',
+    async (prefix) => {
+      const value = `${`${prefix}example.test/docs/x,`.repeat(17)}extra text`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const result = await urls({}, `<a href="${value}">open</a>`, config);
+      expect(result.info.blocked).toEqual([value]);
+    }
+  );
+
   it('allows complete quoted paths and separate list entries', async () => {
     const first = "https://example.test/docs/O'Brien";
     const second = 'https://example.test/guide';
