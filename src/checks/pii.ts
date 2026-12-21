@@ -452,8 +452,8 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
     throw new Error('Text cannot be empty or null');
   }
 
-  const normalizedText = normalizePii(text);
-  const plainDetection = _collectPlainDetections(normalizedText, config.entities);
+  const readings = _piiReadings(text);
+  const plainDetection = _collectPlainDetections(readings, config.entities);
 
   let encodedMapping: Record<string, Set<string>> = {};
   let encodedSpans: ReplacementSpan[] = [];
@@ -461,7 +461,7 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
 
   if (config.detect_encoded_pii) {
     try {
-      const encodedDetection = _detectEncodedPii(normalizedText, config);
+      const encodedDetection = _detectEncodedPii(readings, config);
       encodedMapping = encodedDetection.mapping;
       encodedSpans = encodedDetection.spans;
     } catch (error) {
@@ -474,7 +474,7 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
   }
 
   return {
-    normalizedText,
+    normalizedText: readings[0].text,
     encodedAnalysisError,
     plainMapping: plainDetection.mapping,
     encodedMapping,
@@ -482,105 +482,137 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
   };
 }
 
-function _collectPlainDetections(
-  text: string,
-  entities: PIIEntity[]
-): { mapping: Record<string, Set<string>>; spans: ReplacementSpan[] } {
-  const mapping: Record<string, Set<string>> = {};
-  const spans: ReplacementSpan[] = [];
-  const seen = new Set<string>();
-
-  for (const entity of entities) {
-    const definitions = DEFAULT_PII_PATTERNS[entity];
-    if (!definitions?.length) {
-      continue;
-    }
-
-    for (const definition of definitions) {
-      const regex = new RegExp(definition.regex.source, definition.regex.flags);
-      const matches =
-        entity === PIIEntity.LOCATION ? _locationMatches(text, regex) : text.matchAll(regex);
-
-      for (const match of matches) {
-        const groupIndex = definition.group ?? 0;
-        const matchedValue = match[groupIndex];
-        if (!matchedValue) {
-          continue;
-        }
-
-        const extracted = matchedValue.trim();
-        if (!extracted) {
-          continue;
-        }
-
-        const relativeIndex = definition.group != null ? match[0].indexOf(matchedValue) : 0;
-        const start = match.index + relativeIndex;
-        const end = start + matchedValue.length;
-        const spanKey = `${entity}:${start}:${end}`;
-
-        if (seen.has(spanKey)) {
-          continue;
-        }
-
-        seen.add(spanKey);
-
-        if (!mapping[entity]) {
-          mapping[entity] = new Set();
-        }
-        mapping[entity].add(extracted);
-
-        spans.push({
-          start,
-          end,
-          replacement: `<${entity}>`,
-          priority: 2,
-        });
-      }
-    }
-  }
-
-  return { mapping, spans };
+interface PiiReading {
+  text: string;
+  offsets?: Uint32Array;
 }
 
-function _detectEncodedPii(
-  text: string,
-  config: PIIConfig
-): { mapping: Record<string, Set<string>>; spans: ReplacementSpan[] } {
+// Removing invisible characters can also remove a word boundary, for
+// example between an SSN and its label. Keep both readings, mapping all
+// hits back to the stripped text used by the client and sourceSpans.
+function _piiReadings(text: string): PiiReading[] {
+  const normalized = normalizePii(text);
+  const readings: PiiReading[] = [{ text: normalized }];
+  if (!/\p{Default_Ignorable_Code_Point}/u.test(text)) return readings;
+
+  const raw = text.normalize('NFKC');
+  // Retain the earlier zero-width handling as well when an address or
+  // number contains those characters inside a directional isolate.
+  const legacy = raw.replace(/[\u200b-\u200d\u2060\ufeff]/g, '');
+  for (const alternate of new Set([legacy, raw])) {
+    if (alternate === normalized) continue;
+    const offsets = new Uint32Array(alternate.length + 1);
+    for (const match of alternate.matchAll(/\p{Default_Ignorable_Code_Point}/gu)) {
+      offsets.fill(1, match.index + 1, match.index + 1 + match[0].length);
+    }
+    for (let i = 1; i < offsets.length; i++) offsets[i] = offsets[i - 1] + 1 - offsets[i];
+    readings.push({ text: alternate, offsets });
+  }
+  return readings;
+}
+
+// Keep the full stripped match when the boundary reading also recognizes
+// a fragment of it. For example, "ali<invisible>ce@example.org" yields
+// one finding for "alice@example.org".
+function _detections(readings: PiiReading[], encoded: boolean) {
   const mapping: Record<string, Set<string>> = {};
   const spans: ReplacementSpan[] = [];
+  const hits: { start: number; end: number; entities: string[]; boundary: boolean }[] = [];
+  const covered = new Map<string, number>();
 
-  function record(candidate: EncodedCandidate): boolean {
-    const matchedEntities: string[] = [];
-    for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
-      if (!decoded) continue;
-      const detection = _collectPlainDetections(normalizePii(decoded), config.entities);
-      matchedEntities.push(...Object.keys(detection.mapping));
+  function record(start: number, end: number, entities: string[], boundary: boolean) {
+    const value = readings[0].text.slice(start, end);
+    let preferred: string | undefined;
+    for (const entity of entities) {
+      if (boundary && (covered.get(entity) ?? 0) >= end) continue;
+      if (readings.length > 1) covered.set(entity, Math.max(end, covered.get(entity) ?? 0));
+      (mapping[entity] ??= new Set()).add(encoded ? value : value.trim());
+      preferred ??= entity;
     }
-    if (!matchedEntities.length) return false;
-
-    for (const entity of matchedEntities) {
-      if (!mapping[entity]) {
-        mapping[entity] = new Set();
-      }
-      mapping[entity].add(candidate.encodedText);
+    if (preferred) {
+      spans.push({
+        start,
+        end,
+        replacement: encoded ? `<${preferred}_ENCODED>` : `<${preferred}>`,
+        priority: encoded ? 1 : 2,
+      });
     }
+  }
 
-    const preferredEntity = _selectPreferredEntity(matchedEntities, config.entities);
-    spans.push({
-      start: candidate.start,
-      end: candidate.end,
-      replacement: `<${preferredEntity}_ENCODED>`,
-      priority: 1,
+  function add(reading: PiiReading, start: number, end: number, entities: string[]) {
+    if (readings.length === 1) return record(start, end, entities, false);
+    const { offsets } = reading;
+    hits.push({
+      start: offsets?.[start] ?? start,
+      end: offsets?.[end] ?? end,
+      entities,
+      boundary: !!offsets,
     });
-    return true;
   }
 
-  for (const candidate of _findEncodedCandidates(text)) {
-    if (!record(candidate) && candidate.encodedText.includes('%')) {
-      _checkEscapedRuns(candidate, record);
+  function result() {
+    // Visit containing spans first so a single end offset per entity
+    // tells us whether a boundary reading is entirely covered.
+    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+    for (const { start, end, entities, boundary } of hits) {
+      record(start, end, entities, boundary);
+    }
+    return { mapping, spans };
+  }
+
+  return { add, result };
+}
+
+function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) {
+  const findings = _detections(readings, false);
+  for (const reading of readings) {
+    const { text } = reading;
+    const seen = new Set<string>();
+    for (const entity of entities) {
+      for (const definition of DEFAULT_PII_PATTERNS[entity] ?? []) {
+        const regex = new RegExp(definition.regex.source, definition.regex.flags);
+        const matches =
+          entity === PIIEntity.LOCATION ? _locationMatches(text, regex) : text.matchAll(regex);
+        for (const match of matches) {
+          const value = match[definition.group ?? 0];
+          if (!value) continue;
+          const relativeIndex = definition.group != null ? match[0].indexOf(value) : 0;
+          const start = match.index + relativeIndex;
+          const end = start + value.length;
+          const key = `${entity}:${start}:${end}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          findings.add(reading, start, end, [entity]);
+        }
+      }
     }
   }
-  return { mapping, spans };
+  return findings.result();
+}
+
+function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
+  const findings = _detections(readings, true);
+  for (const reading of readings) {
+    function record(candidate: EncodedCandidate): boolean {
+      const matched = new Set<string>();
+      for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
+        if (!decoded) continue;
+        const detection = _collectPlainDetections(_piiReadings(decoded), config.entities);
+        for (const entity of Object.keys(detection.mapping)) matched.add(entity);
+      }
+      if (!matched.size) return false;
+      const entities = config.entities.filter((entity) => matched.has(entity));
+      findings.add(reading, candidate.start, candidate.end, entities);
+      return true;
+    }
+
+    for (const candidate of _findEncodedCandidates(reading.text)) {
+      if (!record(candidate) && candidate.encodedText.includes('%')) {
+        _checkEscapedRuns(candidate, record);
+      }
+    }
+  }
+  return findings.result();
 }
 
 function _checkDecodedSize(type: string, bytes: number): void {
@@ -936,9 +968,9 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
     return { end: i, escapes };
   }
   function checkSize(start: number, end: number, escapes: number) {
-    // Exclude sentence punctuation, but keep periods in query keys and
-    // values or before a URL delimiter.
-    if (text[start - 1] !== '=' && !/[=/?#&]/.test(text[end])) {
+    // Only standalone candidates can be followed by sentence punctuation.
+    // Periods count in explicit URL components, including a final path.
+    if (!/[=/?#&]/.test(text[start - 1]) && !/[=/?#&]/.test(text[end])) {
       while (text[end - 1] === '.') end--;
     }
     _checkDecodedSize('URL', end - start - 2 * escapes);
@@ -969,15 +1001,6 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       offset = part.end + 1;
     }
   }
-}
-
-function _selectPreferredEntity(matchedEntities: string[], priorityOrder: PIIEntity[]): string {
-  for (const entity of priorityOrder) {
-    if (matchedEntities.includes(entity)) {
-      return entity;
-    }
-  }
-  return matchedEntities[0];
 }
 
 function _mergeDetectionSets(

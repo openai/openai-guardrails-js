@@ -130,6 +130,65 @@ it('masks many distinct checked addresses without searching the text for each va
   expect(output).toBe('<EMAIL_ADDRESS> '.repeat(4_000).trim());
 });
 
+describe.each([false, true])('invisible PII boundaries with block=%s', (block) => {
+  const config = PIIConfig.parse({
+    block,
+    entities: [PIIEntity.EMAIL_ADDRESS, PIIEntity.US_SSN],
+    detect_encoded_pii: true,
+  });
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), block);
+
+  it('keeps isolated values and reports split addresses only once', async () => {
+    const text =
+      '👩‍💻 Ａ SSN\u2066123-45-\u200b6789\u2069 / alice@example.org\u2063123 ; ali\u2063ce@example.org';
+    const expected = '👩‍💻 Ａ SSN\u2066<US_SSN>\u2069 / <EMAIL_ADDRESS>\u2063123 ; <EMAIL_ADDRESS>';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({
+      US_SSN: ['123-45-6789'],
+      EMAIL_ADDRESS: ['alice@example.org'],
+    });
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+  });
+
+  it.each([
+    ['SSN\u2066123-45-6789\u2069', 'SSN\u2066<US_SSN>\u2069', 'US_SSN'],
+    ['alice@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
+  ])('detects %s in plain and encoded content', async (text, expected, entity) => {
+    const plain = await pii({}, text, config);
+    expect(plain.tripwireTriggered).toBe(block);
+    expect(plain.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [plain])).toBe(expected);
+    for (const encoded of [
+      Buffer.from(text).toString('base64'),
+      Buffer.from(text).toString('hex'),
+      encodeURIComponent(text),
+    ]) {
+      const result = await pii({}, encoded, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.detected_entities).toEqual({ [entity]: [encoded] });
+      expect(result.info.checked_text).toBe(`<${entity}_ENCODED>`);
+      expect(client.applyPreflightModifications(encoded, [result])).toBe(`<${entity}>`);
+    }
+  });
+
+  it('maps boundaries around and inside encoded values', async () => {
+    const text = 'tag\u2066amltQGV4YW1wbGUub3Jn\u2069123 ; ali\u2063ce%40example.org';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: ['amltQGV4YW1wbGUub3Jn', 'alice%40example.org'],
+    });
+    expect(result.info.checked_text).toBe(
+      'tag\u2066<EMAIL_ADDRESS_ENCODED>\u2069123 ; <EMAIL_ADDRESS_ENCODED>'
+    );
+    expect(client.applyPreflightModifications(text, [result])).toBe(
+      'tag\u2066<EMAIL_ADDRESS>\u2069123 ; <EMAIL_ADDRESS>'
+    );
+  });
+});
+
 it('uses the current message and keeps masks from multiple preflight checks', async () => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
   const address = 'jane@example.org';
@@ -213,33 +272,15 @@ it('keeps unusually long and ordinary values in the same mask', () => {
 it.each([
   [25, 40_000],
   [125, 8_000],
-])('skips to possible starts for %i values with %i-character runs', (count, length) => {
+  [800, 800],
+  [1_200, 800],
+])('shares one scan for %i addresses with %i-character runs', async (count, length) => {
   const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
-  const addresses = Array.from(
-    { length: count },
-    (_, i) => `u${i}${'x'.repeat(length)}@example.org`
-  );
+  const addresses = Array.from({ length: count }, (_, i) => `x${i}${'x'.repeat(length)}@x.co`);
   const text = addresses.join(' ');
-  const results = [
-    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
-  ];
+  const result = await pii({}, text, PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS] }));
   const indexOf = vi.spyOn(String.prototype, 'indexOf');
-  const masked = client.applyPreflightModifications(text, results);
-  const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
-  indexOf.mockRestore();
-  expect(new Set(searches.map(([key]) => key))).toEqual(new Set(['u']));
-  expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
-});
-
-it('shares a scan across many addresses with long single-child paths', () => {
-  const addresses = Array.from({ length: 1_200 }, (_, i) => `u${i}${'x'.repeat(800)}@abc.net`);
-  const text = addresses.join(' ');
-  const results = [
-    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
-  ];
-  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
-  const indexOf = vi.spyOn(String.prototype, 'indexOf');
-  const masked = client.applyPreflightModifications(text, results);
+  const masked = client.applyPreflightModifications(text, [result]);
   const searches = indexOf.mock.contexts.filter((context) => context === text);
   indexOf.mockRestore();
   expect(searches).toHaveLength(0);

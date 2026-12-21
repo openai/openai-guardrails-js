@@ -154,36 +154,27 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     const key = normalizePii(value);
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
-  // Avoid a transition per code unit for long values. With N total code
-  // units, at most sqrt(N) terms can be long enough for a direct search.
+  // Reserve direct searches for long outliers. Each must represent at
+  // least an eighth of all keys by length, bounding the number of scans
+  // even when many long keys start with a common character.
   let totalLength = 0;
   for (const key of terms.keys()) totalLength += key.length;
-  const minimum = Math.sqrt(totalLength);
-  let threshold = terms.size === 1 ? 0 : Math.max(8_192, minimum);
-  // Adjacent sorted keys share their common prefix. Count the distinct
-  // states to size the tables without reserving space per occurrence.
-  const keys = Array.from(terms.keys()).sort();
-  function countStates(limit: number): number {
-    let count = 1; // State zero is the root.
-    let previous = '';
-    for (const key of keys) {
-      if (key.length >= limit) continue;
-      let shared = 0;
-      while (shared < previous.length && previous[shared] === key[shared]) shared++;
-      count += key.length - shared;
-      previous = key;
-    }
-    return count;
-  }
-  let capacity = countStates(threshold);
-  if (capacity > 128 * 1024 && threshold > minimum) {
-    threshold = minimum;
-    capacity = countStates(threshold);
-  }
+  const threshold = terms.size === 1 ? 0 : Math.max(8_192, totalLength / 8);
   const direct = Array.from(terms)
     .filter(([key]) => key.length >= threshold)
     .sort(([a], [b]) => b.length - a.length);
   for (const [key] of direct) terms.delete(key);
+
+  // Adjacent sorted keys share their common prefix. Count the distinct
+  // states to size the tables without reserving space per occurrence.
+  let capacity = 1; // State zero is the root.
+  let previous = '';
+  for (const key of Array.from(terms.keys()).sort()) {
+    let shared = 0;
+    while (shared < previous.length && previous[shared] === key[shared]) shared++;
+    capacity += key.length - shared;
+    previous = key;
+  }
 
   // Most states along a long address have a single child. Only additional
   // branches need a map entry keyed by state and UTF-16 code unit.

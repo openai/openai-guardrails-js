@@ -202,6 +202,8 @@ it.each([false, true])(
         `first=1&${form}`,
         new URLSearchParams([[value('*'), '1']]).toString(),
         new URLSearchParams({ q: key }).toString(),
+        path,
+        `<${path}>`,
         `${path}/rest`,
         `${path}?key=ok`,
         `${path}#fragment`,

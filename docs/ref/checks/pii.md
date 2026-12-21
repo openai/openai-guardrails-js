@@ -68,7 +68,7 @@ If you need to detect person names or national registration numbers, consider th
 
 ## Implementation Notes
 
-The guardrail uses Unicode NFKC normalization and ignores default-ignorable characters when matching. For example, a soft hyphen inside an email address does not prevent detection. Masking preserves the surrounding text, including emoji and their joiners.
+The guardrail uses Unicode NFKC normalization and checks text both with and without default-ignorable characters. This catches an email split by a soft hyphen and an SSN separated from its label by an invisible control. Masking preserves the surrounding text, including emoji and their joiners.
 
 With `detect_encoded_pii` enabled, the check also looks for PII inside hexadecimal, Base64 and percent-encoded text. It recognizes partially escaped addresses such as `alice%40example.org` and Base64 split by whitespace. Detection is heuristic because ordinary words can also be valid Base64. Keep encoded values separate from surrounding prose when possible.
 
