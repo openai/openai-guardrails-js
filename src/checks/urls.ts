@@ -554,11 +554,11 @@ function scanUrlBody(
   );
   // Skip only the bracketed IP, including any embedded dotted IPv4.
   // Potential userinfo before it can contain independent links.
-  const ipLiteral = /(?:[^\s<>"{}|^`/\\?#[\]]*@)?(\[[a-f0-9:.]+\])/iy;
-  ipLiteral.lastIndex = contentStart;
+  const ipLiteral = /^(?:[^\s<>"{}|^`/\\?#[\]]*@)?(\[[a-f0-9:.]+\])/i;
   const hostless = text[contentStart - 1] === ':' && kind !== 'mailQuery';
-  const authority = hostless ? null : ipLiteral.exec(text);
-  const literalStart = authority ? ipLiteral.lastIndex - authority[1].length : undefined;
+  const authority = hostless ? null : ipLiteral.exec(text.slice(contentStart));
+  const literalEnd = contentStart + (authority?.[0].length ?? 0);
+  const literalStart = authority ? literalEnd - authority[1].length : undefined;
   boundary.lastIndex = contentStart;
   const opening = precedingNonSpace(text, start);
   const opener = text[opening];
@@ -567,7 +567,7 @@ function scanUrlBody(
   // or introduce another link, never discard a continuing path.
   const label = inLabel && !/["'<`(=]/.test(opener);
   const afterWrapper =
-    /$|[\s<>"()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
+    /^(?:[\s<>"()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/))/i;
   // A matching delimiter can also be part of a path or authority. Only
   // close it at the end of a token or before another link in a list.
   const afterDelimiter = new RegExp(
@@ -588,7 +588,7 @@ function scanUrlBody(
   let tokenEnd = text.length;
   for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
     if (match.index === literalStart) {
-      boundary.lastIndex = ipLiteral.lastIndex;
+      boundary.lastIndex = literalEnd;
       continue;
     }
     if (match[0] === '?' || match[0] === '#') {
@@ -624,13 +624,13 @@ function scanUrlBody(
     if (match[0] === ')' && parentheses < 0 && opener === '(' && text[opening - 1] === ']') {
       destinationEnd ??= match.index;
     }
-    afterWrapper.lastIndex = match.index + 1;
     afterDelimiter.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
       (kind === 'mailField' && match[0] === '&') ||
       (closesDelimiter && afterDelimiter.test(text)) ||
-      (closesWrapper && afterWrapper.test(text))
+      (closesWrapper &&
+        (match.index + 1 === text.length || afterWrapper.test(text.slice(match.index + 1))))
     ) {
       tokenEnd = match.index;
       break;
