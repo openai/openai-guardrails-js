@@ -21,7 +21,11 @@ import {
   tokenUsageToDict,
 } from '../types';
 import type { NormalizedConversationEntry } from '../utils/conversation';
-import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../utils/safety-identifier';
+import {
+  isAzureClient,
+  SAFETY_IDENTIFIER,
+  supportsSafetyIdentifier,
+} from '../utils/safety-identifier';
 
 /**
  * Default maximum number of conversation turns to include for multi-turn analysis.
@@ -403,6 +407,14 @@ function logLLMError(level: 'error' | 'warn', ...args: unknown[]): void {
   }
 }
 
+function isGlobalOpenAIEndpoint(client: OpenAI): boolean {
+  if (isAzureClient(client)) return false;
+  const { baseURL } = client;
+  const endpoint =
+    typeof baseURL === 'string' ? URL.parse(baseURL)?.href.replace(/\/$/, '') : undefined;
+  return endpoint === 'https://api.openai.com/v1' || endpoint === 'https://mtls.api.openai.com/v1';
+}
+
 /**
  * Run an LLM analysis for a given prompt and user input.
  *
@@ -464,8 +476,9 @@ export async function runLLM<TOutput extends ZodTypeAny>(
       response_format: { type: 'json_object' },
     };
 
-    // GPT-6 reasoning requests require the model's default sampling settings.
-    if (!/^gpt-6(?:[.-]|$)/.test(model)) {
+    // The moving Chat alias can also require the default sampling settings.
+    const isOpenAIChatAlias = model === 'chat-latest' && isGlobalOpenAIEndpoint(client);
+    if (!isOpenAIChatAlias && !/^gpt-6(?:[.-]|$)/.test(model)) {
       params.temperature = model.includes('gpt-5') ? 1 : 0;
     }
 

@@ -15,6 +15,11 @@ import type OpenAI from 'openai';
  */
 export const SAFETY_IDENTIFIER = 'openai-guardrails-js';
 
+export function isAzureClient(client: object): boolean {
+  const name = client.constructor?.name;
+  return name === 'AzureOpenAI' || name === 'AsyncAzureOpenAI';
+}
+
 /**
  * Check if the client supports the safety_identifier parameter.
  *
@@ -41,9 +46,7 @@ export function supportsSafetyIdentifier(client: OpenAI | unknown): boolean {
     return false;
   }
 
-  // Check if this is an Azure OpenAI client by checking the constructor name
-  const constructorName = client.constructor?.name;
-  if (constructorName === 'AzureOpenAI' || constructorName === 'AsyncAzureOpenAI') {
+  if (isAzureClient(client)) {
     return false;
   }
 
