@@ -973,6 +973,21 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(["?file=O'Brien.pdf", "#O'Brien.pdf"])(
+    'keeps the apostrophe in %s immediately after the host',
+    async (suffix) => {
+      const config = UrlsConfig.parse({ url_allow_list: [`https://example.test${suffix}`] });
+      for (const prefix of ['https://', '//']) {
+        const link = `${prefix}example.test${suffix}`;
+        for (const text of [link, `<a href="${link}">read</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+      }
+    }
+  );
+
   it.each([
     ["'evil.test'", 'evil.test'],
     ["'evil.test?file=1'", 'evil.test'],

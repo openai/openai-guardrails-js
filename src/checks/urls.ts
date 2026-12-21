@@ -488,7 +488,7 @@ function scanUrlBody(
   let inQuery = false;
   const field = /\[[\w.-]*\]/y;
   let fieldsEnd = 0;
-  let pathCursor = contentStart;
+  let authorityCursor = contentStart;
   let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
@@ -544,14 +544,16 @@ function scanUrlBody(
       break;
     }
     // A word-internal apostrophe can precede a dotted filename suffix.
-    // Check for a path separator once, keeping quoted links and IPs visible.
+    // The authority can end at a path, query or fragment.
     const name = match.groups?.wrappedBare;
     if (match[0] === "'" && name && /^[a-z]/i.test(name) && /[a-z]/i.test(text[match.index - 1])) {
-      while (pathCursor < match.index && !/[\\/]/.test(text[pathCursor])) pathCursor++;
+      while (authorityCursor < match.index && !/[\\/?#]/.test(text[authorityCursor])) {
+        authorityCursor++;
+      }
       const tail = text.slice(match.index + 1 + name.length);
       // A port, a path, or a closing quote after the name or its query
       // still identifies a separate destination.
-      if (pathCursor < match.index && !/^(?:[\\/:]|(?:[?#][^\s<>"']*)?')/.test(tail)) {
+      if (authorityCursor < match.index && !/^(?:[\\/:]|(?:[?#][^\s<>"']*)?')/.test(tail)) {
         containedNames.add(match.index + 1);
         continue;
       }
