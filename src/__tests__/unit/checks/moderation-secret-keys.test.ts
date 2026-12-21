@@ -228,6 +228,8 @@ describe('secret key guardrail', () => {
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/task-list',
+        'https://example.org/task-list?file=notes.txt',
+        'https://example.org/download?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
         'https://example.org/documentation-v2.html',
         'https://example.org/documentation-v2.0.HTML',
@@ -271,7 +273,7 @@ describe('secret key guardrail', () => {
     'masks values repeated outside an already detected URL in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
-      for (const suffix of ['', ',', '?page=1']) {
+      for (const suffix of ['', ',', '?page=1', '?file=notes.txt']) {
         for (const value of ['token-34ac02', 'SHA:34ac02']) {
           const input = `https://example.org/reset-${value}${suffix} my-${value}.txt`;
           const result = await secretKeysCheck({}, input, config);
@@ -285,6 +287,22 @@ describe('secret key guardrail', () => {
           config
         );
         expect(ordinary.info.masked_text).toContain('my-sk-list.txt');
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'masks every value repeated from one URL component in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const url of [
+        'https://example.org/reset-token-34ac02,reset-token-68ad03',
+        'https://reset-token-34ac02:reset-token-68ad03@example.org',
+      ]) {
+        const input = `${url} my-token-34ac02.txt my-token-68ad03.txt`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('token-');
       }
     }
   );

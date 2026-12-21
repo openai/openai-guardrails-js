@@ -60,6 +60,7 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
  */
 const KEY_VALUE =
   /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[\p{L}\p{M}\p{N}_.%+~-]*=*/u;
+const EMBEDDED_KEY = new RegExp(KEY_VALUE.source, 'gu');
 const PREFIXED_KEY = new RegExp(`(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_VALUE.source}`, 'gu');
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
@@ -240,20 +241,21 @@ function collectCredentials(
     }
   }
 
-  // A short path can score below the threshold even when the whole URL
-  // qualifies. Retain embedded values even if another rule matched the URL.
-  if (
-    urlText &&
-    KEY_VALUE.test(candidate) &&
-    (found || (exemptUrl && looksRandom(candidate, cfg)))
-  ) {
+  // A filename in the query must not exempt a key in the path. Check the
+  // whole URL once and retain every embedded value for repeat masking.
+  if (urlText && KEY_VALUE.test(candidate) && (found || looksRandom(candidate, cfg))) {
     // Keep colons intact for the SHA: prefix.
     for (const [part] of urlText.matchAll(/[^/?#@&=]+/g)) {
-      const embedded = KEY_VALUE.exec(part)?.[0];
-      if (!embedded || isWordPath(unwrappedValue(part))) continue;
-      rememberValue(credentials, embedded);
-      rememberValue(credentials, part);
-      found = true;
+      if (isWordPath(unwrappedValue(part))) continue;
+      let matched = false;
+      for (const [embedded] of part.matchAll(EMBEDDED_KEY)) {
+        rememberValue(credentials, embedded);
+        matched = true;
+      }
+      if (matched) {
+        rememberValue(credentials, part);
+        found = true;
+      }
     }
   }
   return found;
