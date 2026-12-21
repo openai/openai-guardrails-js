@@ -27,6 +27,11 @@ Identifies potential API keys, secrets, and credentials in text using entropy an
 - **Pre-configured Sensitivity**: Threshold values automatically set appropriate entropy, length, and diversity requirements
 - **Pattern Matching**: Looks for common secret prefixes and formats
 
+In balanced and permissive modes, the filename exemption applies only after
+custom patterns and known key prefixes are checked. A token that starts with
+a known prefix is flagged even if it ends in a common file extension. This
+can also flag ordinary filenames such as `api-reference.md`.
+
 ## What It Returns
 
 Returns a `GuardrailResult` with the following `info` dictionary:

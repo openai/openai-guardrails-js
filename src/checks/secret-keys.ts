@@ -211,17 +211,17 @@ function isSecretCandidate(
     }
   }
 
+  // A filename suffix must not exempt a token with a known key prefix.
+  if (COMMON_KEY_PREFIXES.some((prefix) => s.startsWith(prefix))) {
+    return true;
+  }
+
   if (!cfg.strict_mode && containsAllowedPattern(s)) {
     return false;
   }
 
   const longEnough = s.length >= cfg.min_length;
   const diverse = charDiversity(s) >= cfg.min_diversity;
-
-  // Check common prefixes first - these should always be detected
-  if (COMMON_KEY_PREFIXES.some((prefix) => s.startsWith(prefix))) {
-    return true;
-  }
 
   // For other candidates, check length and diversity
   if (!(longEnough && diverse)) {
@@ -239,12 +239,21 @@ function detectSecretKeys(
   cfg: (typeof CONFIGS)[keyof typeof CONFIGS],
   customRegex?: string[]
 ): GuardrailResult {
-  const words = text.split(/\s+/).map((w) => w.replace(/[*#]/g, ''));
-  const secrets = words.filter((w) => isSecretCandidate(w, cfg, customRegex));
+  const secrets: string[] = [];
+  const masks = new Set<string>();
+  for (const token of text.split(/\s+/)) {
+    const candidate = token.replace(/[*#]/g, '');
+    if (!isSecretCandidate(candidate, cfg, customRegex)) continue;
 
-  // Mask detected secrets in the text
+    secrets.push(candidate);
+    // Internal formatting markers can split a match in the original text.
+    if (!token.includes(candidate)) masks.add(token);
+    masks.add(candidate);
+  }
+
+  // Mask longer tokens first so replacing a shared prefix cannot expose a suffix.
   let checkedText = text;
-  for (const secret of secrets) {
+  for (const secret of [...masks].sort((a, b) => b.length - a.length)) {
     checkedText = checkedText.replace(
       new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'),
       '<SECRET>'

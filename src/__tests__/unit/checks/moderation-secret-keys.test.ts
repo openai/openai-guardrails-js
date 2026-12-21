@@ -169,6 +169,54 @@ describe('moderation guardrail', () => {
 });
 
 describe('secret key guardrail', () => {
+  it.each(['balanced', 'permissive', 'strict'] as const)(
+    'detects and masks known prefixes despite filename suffixes in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const token of [
+        'sk-placeholder',
+        'sk-placeholder.txt',
+        'sk-placeholder|note.txt',
+        'ghp_sample.JSON',
+      ]) {
+        const result = await secretKeysCheck({}, `Example ${token} notes.txt`, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info?.detected_secrets).toEqual([token]);
+        expect(result.info?.masked_text).toBe('Example <SECRET> notes.txt');
+      }
+    }
+  );
+
+  it('masks longer keys sharing a filename prefix and retains duplicate detections', async () => {
+    const tokens = ['sk-placeholder.txt', 'sk-placeholder.txtMore', 'sk-placeholder.txt'];
+    const result = await secretKeysCheck({}, tokens.join(' '), SecretKeysConfig.parse({}));
+    expect(result.info?.detected_secrets).toEqual(tokens);
+    expect(result.info?.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+  });
+
+  it.each(['#', '*'])('masks a key separated from a filename by %s', async (separator) => {
+    const text = `Example sk-placeholder${separator}note.txt`;
+    const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info?.detected_secrets).toEqual(['sk-placeholdernote.txt']);
+    expect(result.info?.masked_text).toBe('Example <SECRET>');
+  });
+
+  it.each(['balanced', 'permissive'] as const)(
+    'exempts ordinary filenames unless a custom pattern matches in %s mode',
+    async (threshold) => {
+      const filename = 'BuildArtifact9fA7bK2mQ4vZ.json';
+      const allowed = await secretKeysCheck({}, filename, SecretKeysConfig.parse({ threshold }));
+      expect(allowed.tripwireTriggered).toBe(false);
+      expect(allowed.info?.masked_text).toBe(filename);
+
+      const custom = SecretKeysConfig.parse({ threshold, custom_regex: ['^BuildArtifact'] });
+      const flagged = await secretKeysCheck({}, filename, custom);
+      expect(flagged.tripwireTriggered).toBe(true);
+      expect(flagged.info?.masked_text).toBe('<SECRET>');
+    }
+  );
+
   it.each(['balanced', 'permissive'] as const)(
     'preserves URL exemptions in %s mode',
     async (threshold) => {
