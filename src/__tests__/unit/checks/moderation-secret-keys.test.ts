@@ -253,6 +253,10 @@ describe('secret key guardrail', () => {
         'https://example.org/reset-token-v2#usage',
         'https://example.org/reset-token-34#02',
         'https://example.org/reset-token-v2.0.html#section2',
+        'https://example.org/reset-token-v2.0.html#quick-start-guide-v2',
+        'https://example.org/reset-token-2.0.html#section2',
+        'https://example.org/reset-token-v2.0.html#123',
+        'https://example.org/task-list.html#section2',
         'https://example.org/documentation-v2.html',
         'https://example.org/documentation-v2.0.HTML',
         'https://example.org/Documentation-v1.2.3',
@@ -299,6 +303,39 @@ describe('secret key guardrail', () => {
         expect(result.tripwireTriggered).toBe(true);
         expect(result.info.detected_secrets).toEqual(['<SECRET>']);
         expect(result.info.masked_text).toBe('<SECRET>');
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'keeps punctuation on either side of a marker inside a URL key in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const separator of ['_', '-', '.', '~', '%', '%25', '%2F', '+']) {
+        const key = `token-34${separator}ac02`;
+        for (const split of [`${separator}#`, `#${separator}`]) {
+          const marked = `token-34${split}ac02`;
+          const link = `https://example.org/reset-${marked}`;
+          const standalone = await secretKeysCheck({}, link, config);
+          expect(standalone.tripwireTriggered).toBe(true);
+          expect(standalone.info.masked_text).toBe('<SECRET>');
+          const input = `${link} my-${marked}.txt my-${key}.txt`;
+          const result = await secretKeysCheck({}, input, config);
+          expect(result.tripwireTriggered).toBe(true);
+          expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+          const plainTextError = await checkPlainText(input, {
+            guardrails: [{ name: 'Secret Keys', config }],
+          }).catch((err: unknown) => err);
+          expect(plainTextError).toBeInstanceOf(Error);
+          for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+            const serialized = JSON.stringify(data);
+            expect(serialized).not.toContain(marked);
+            expect(serialized).not.toContain(key);
+          }
+          const adjacent = `${link}*reset-token-68ad03 my-${key}.txt my-token-68ad03.txt`;
+          const both = await secretKeysCheck({}, adjacent, config);
+          expect(both.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+        }
       }
     }
   );

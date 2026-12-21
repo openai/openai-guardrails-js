@@ -61,7 +61,6 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
 const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/u;
 const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
-const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)*/y;
 const URL_SCHEME = /https?:\/\//i;
 const URL_PARTS = /https?:\/\/([^/?#]*)(.*)/i;
 const URL_COMPONENT = /[^/?#@&=]+/g;
@@ -370,10 +369,25 @@ function collectCredentials(
           if (!found || !inQuery || hasAllowedExtension(part)) continue;
         }
         let end = 0;
-        let markedEnd = 0;
         let retained = false;
         for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
           const afterPrefix = start + prefix.length;
+          // An incidental prefix (as in "task-accesstoken-...") may precede the
+          // actual key. Share the tail scan and bound overlapping suffix work,
+          // including markers omitted from the normalized URL.
+          const nested = start < end;
+          if (afterPrefix > end) {
+            KEY_TAIL.lastIndex = afterPrefix;
+            KEY_TAIL.test(part);
+            end = KEY_TAIL.lastIndex;
+          }
+          if (nested) {
+            budget.remaining -=
+              originalOffsets && urlText === candidate
+                ? originalOffsets[index + end - 1] + 1 - originalOffsets[index + start]
+                : end - start;
+            if (budget.remaining < 0) return undefined;
+          }
           if (originalOffsets && urlText === candidate) {
             const { rawEnd, crossesFragment } = captureOriginalTail(
               credentials,
@@ -384,50 +398,36 @@ function collectCredentials(
               found || !joinedFragment
             );
             if (joinedFragment && !crossesFragment) {
-              // Embedded prefixes can share an alphanumeric run. Scan it
-              // once and charge overlapping suffixes to the repeat budget.
-              if (rawEnd < markedEnd) {
-                budget.remaining -= markedEnd - rawEnd;
-                if (budget.remaining < 0) return undefined;
-              } else {
-                MARKED_VALUE.lastIndex = rawEnd;
-                if (!MARKED_VALUE.test(original)) continue;
-                markedEnd = MARKED_VALUE.lastIndex;
-              }
-              const value = original.slice(rawEnd, markedEnd);
+              // Use the complete key tail so punctuation next to a fragment
+              // marker cannot truncate a credential or its repeated value.
+              const value = original.slice(rawEnd, originalOffsets[index + end - 1] + 1);
               if (!value.includes('#') || !/[a-zA-Z]/.test(value) || !/\d/.test(value)) {
                 continue;
               }
               // Preserve ordinary named anchors and numeric anchors after
               // an incidental prefix inside a word, such as task-list#123.
               const fragment = value.replace(/\*/g, '');
-              if (/^(?:[a-z]+|v\d+)#+[a-z]+\d*$/i.test(fragment)) continue;
-              if (!/[-_]/.test(part[start - 1]) && /^[a-z]+#+\d+$/i.test(fragment)) continue;
+              const boundary = fragment.indexOf('#');
+              const stem = fragment.slice(0, boundary);
+              const versionOrFile = /\d\.\d/.test(stem) || hasAllowedExtension(stem);
+              if ((versionOrFile || /^[a-z]/i.test(stem)) && normalizedWordPath(prefix + stem)) {
+                const anchor = fragment.slice(boundary).replace(/^#+/, '');
+                if (/^[a-z]+\d*$/i.test(anchor) || normalizedWordPath(anchor)) continue;
+                if ((versionOrFile || !/[-_]/.test(part[start - 1])) && /^\d+$/.test(anchor)) {
+                  continue;
+                }
+              }
               // The next marker can separate two keys in the same component.
               rememberValue(credentials, prefix + value.split(/[*#]+/, 2).join(''));
             }
           }
 
-          // An incidental prefix (as in "task-accesstoken-...") may precede the
-          // actual key. Share the tail scan and bound overlapping suffix work.
-          const nested = start < end;
-          if (afterPrefix > end) {
-            KEY_TAIL.lastIndex = afterPrefix;
-            KEY_TAIL.test(part);
-            end = KEY_TAIL.lastIndex;
-          }
-          if (nested) {
-            budget.remaining -= end - start;
-            if (budget.remaining < 0) return undefined;
-          }
           if (rememberKey(credentials, urlText, index + start, prefix, index + end)) {
             retained = true;
           }
-        }
-        if (end) {
-          if (retained) rememberValue(credentials, part);
           found = true;
         }
+        if (retained) rememberValue(credentials, part);
       }
     }
   }
