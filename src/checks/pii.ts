@@ -203,6 +203,7 @@ interface EncodedCandidate {
   end: number;
   encodedText: string;
   decodedText: string;
+  literalPlus?: string;
 }
 
 class EncodedPiiSizeError extends Error {}
@@ -545,27 +546,17 @@ function _detectEncodedPii(
   text: string,
   config: PIIConfig
 ): { mapping: Record<string, Set<string>>; spans: ReplacementSpan[] } {
-  const candidates = _findEncodedCandidates(text);
-
   const mapping: Record<string, Set<string>> = {};
   const spans: ReplacementSpan[] = [];
 
-  for (const candidate of candidates) {
-    const decoded = candidate.decodedText;
-    if (!decoded) {
-      continue;
+  function record(candidate: EncodedCandidate): boolean {
+    const matchedEntities: string[] = [];
+    for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
+      if (!decoded) continue;
+      const detection = _collectPlainDetections(normalizePii(decoded), config.entities);
+      matchedEntities.push(...Object.keys(detection.mapping));
     }
-
-    const normalized = normalizePii(decoded);
-    const detection = _collectPlainDetections(normalized, config.entities);
-
-    const matchedEntities = Object.entries(detection.mapping)
-      .filter(([, values]) => values?.size)
-      .map(([entity]) => entity);
-
-    if (!matchedEntities.length) {
-      continue;
-    }
+    if (!matchedEntities.length) return false;
 
     for (const entity of matchedEntities) {
       if (!mapping[entity]) {
@@ -581,8 +572,14 @@ function _detectEncodedPii(
       replacement: `<${preferredEntity}_ENCODED>`,
       priority: 1,
     });
+    return true;
   }
 
+  for (const candidate of _findEncodedCandidates(text)) {
+    if (!record(candidate) && candidate.encodedText.includes('%')) {
+      _checkEscapedRuns(candidate, record);
+    }
+  }
   return { mapping, spans };
 }
 
@@ -857,6 +854,53 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
   yield* finishRun();
 }
 
+// Call only after checking the decoded byte count of the entire token.
+function _urlCandidate(start: number, encodedText: string): EncodedCandidate {
+  // Form decoding treats invalid UTF-8 as a separator instead of losing
+  // valid addresses elsewhere in the same candidate.
+  const decodedText = new URLSearchParams(`v=${encodedText}`).get('v') ?? '';
+  const candidate: EncodedCandidate = {
+    start,
+    end: start + encodedText.length,
+    encodedText,
+    decodedText,
+  };
+  // A path may contain literal plus signs that a form treats as spaces.
+  if (encodedText.includes('+')) {
+    candidate.literalPlus =
+      new URLSearchParams(`v=${encodedText.replace(/\+/g, '%2B')}`).get('v') ?? '';
+  }
+  return candidate;
+}
+
+// An adjacent literal can erase a word boundary when decoding a mixed token.
+// Try each previously supported run of three or more escapes with its
+// literal suffix, its prefix, then alone. Stop at its first complete match.
+function _checkEscapedRuns(
+  candidate: EncodedCandidate,
+  record: (part: EncodedCandidate) => boolean
+): void {
+  const raw = candidate.encodedText;
+  function check(start: number, end: number): boolean {
+    if (start === 0 && end === raw.length) return false;
+    return record(_urlCandidate(candidate.start + start, raw.slice(start, end)));
+  }
+
+  let previousEnd = 0;
+  for (const match of raw.matchAll(/((?:%[0-9A-Fa-f]{2})+)[\w.@-]*/g)) {
+    const start = match.index;
+    const end = start + match[1].length;
+    const right = start + match[0].length;
+    let left = start;
+    while (left > previousEnd && raw[left - 1] !== '+') left--;
+    previousEnd = end;
+    if (match[1].length < 9) continue;
+    if (right > end && check(start, right)) continue;
+    if (left < start && check(left, end)) continue;
+    check(start, end);
+  }
+}
+
 function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   for (const match of text.matchAll(HEX_PATTERN)) {
     const encodedText = match[0];
@@ -893,17 +937,7 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       let end = i;
       while (text[end - 1] === '.') end--;
       _checkDecodedSize('URL', end - start - 2 * escapes);
-      const encodedText = text.slice(start, end);
-      // Form decoding treats invalid UTF-8 as a separator instead of losing
-      // valid addresses elsewhere in the same candidate.
-      const decodedText = new URLSearchParams(`v=${encodedText}`).get('v');
-      if (decodedText) yield { start, end, encodedText, decodedText };
-      // In paths a literal plus is part of the address. Form data interprets
-      // it as a space, so inspect both readings of an ambiguous candidate.
-      if (encodedText.includes('+')) {
-        const literalPlus = new URLSearchParams(`v=${encodedText.replace(/\+/g, '%2B')}`).get('v');
-        if (literalPlus) yield { start, end, encodedText, decodedText: literalPlus };
-      }
+      yield _urlCandidate(start, text.slice(start, end));
     }
     i++;
   }

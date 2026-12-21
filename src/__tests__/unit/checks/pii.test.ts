@@ -266,6 +266,41 @@ describe('pii guardrail', () => {
     expect(result.info?.checked_text).toBe(text);
   });
 
+  describe.each([false, true])('URL escape boundaries with block=%s', (block) => {
+    const config = PIIConfig.parse({ detect_encoded_pii: true, block });
+    const ssn = '%31%32%33%2D%34%35%2D%36%37%38%39';
+    const ip = '%31%39%32%2E%30%2E%32%2E%31';
+
+    it.each([
+      ['ssn_', ssn, '', PIIEntity.US_SSN],
+      ['', ssn, '_end', PIIEntity.US_SSN],
+      ['ssn_', ssn, '_end', PIIEntity.US_SSN],
+      ['ssn_', '%31%32%33-45-6789', '', PIIEntity.US_SSN],
+      ['', '123-45-%36%37%38%39', '_end', PIIEntity.US_SSN],
+      ['ip_', ip, '_end', PIIEntity.IP_ADDRESS],
+      ['tel_', '%32%31%32%2D%35%35%35%2D%31%32%33%34', '_end', PIIEntity.PHONE_NUMBER],
+      [
+        'card_',
+        '%34%32%34%32%2D%34%32%34%32%2D%34%32%34%32%2D%34%32%34%32',
+        '_end',
+        PIIEntity.CREDIT_CARD,
+      ],
+      ['bic_', '%44%45%55%54%44%45%46%46', '_end', PIIEntity.BIC_SWIFT],
+    ])('masks %s%s%s as %s without adjacent literals', async (prefix, escaped, suffix, entity) => {
+      const result = await pii({}, `?ref=${prefix}${escaped}${suffix}&ok=1`, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(`?ref=${prefix}<${entity}_ENCODED>${suffix}&ok=1`);
+      expect(result.info.detected_entities).toEqual({ [entity]: [escaped] });
+    });
+
+    it('keeps multiple escaped runs separate in one token', async () => {
+      const result = await pii({}, `?ref=${ssn}_and_${ip}`, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('?ref=<US_SSN_ENCODED>_and_<IP_ADDRESS_ENCODED>');
+      expect(result.info.detected_entities).toEqual({ US_SSN: [ssn], IP_ADDRESS: [ip] });
+    });
+  });
+
   describe.each([false, true])('email detection with block=%s', (block) => {
     const config = PIIConfig.parse({
       entities: [PIIEntity.EMAIL_ADDRESS],
@@ -279,6 +314,8 @@ describe('pii guardrail', () => {
       '%FFjim%40example.org',
       'alice@example%2Eorg',
       'al%69ce%40ex%61mple.org',
+      'al%69%63%65%40example.org',
+      'ali+%63%65%40example.org',
       'a+tag%40example.org',
     ])(
       'masks a mixed token in a query without changing the surrounding text: %s',
