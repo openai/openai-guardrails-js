@@ -863,12 +863,13 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
   const legacy = readings.find((reading) => reading.legacy) ?? readings[0];
   for (const reading of readings) {
     const seen = new Set<string>();
-    function collect(entity: PIIEntity, from: number, to: number, replayOnly = false) {
+    function collect(entity: PIIEntity, from: number, to: number, prior?: 'legacy' | 'replay') {
       const text = reading.text.slice(from, to);
       const segment: PiiReading = { text };
       const split = from > 0 || to < reading.text.length;
-      const origin = replayOnly ? 'replay' : split && reading.offsets ? 'boundary' : undefined;
-      if (reading.boundaries) segment.boundaries = reading.boundaries.subarray(from, to + 1);
+      const origin = prior ?? (split && reading.offsets ? 'boundary' : undefined);
+      if (!prior && reading.boundaries)
+        segment.boundaries = reading.boundaries.subarray(from, to + 1);
       for (const definition of DEFAULT_PII_PATTERNS[entity] ?? []) {
         const matches =
           entity === PIIEntity.LOCATION
@@ -880,7 +881,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
           const relativeIndex = definition.group != null ? match[0].indexOf(value) : 0;
           const start = from + match.index + relativeIndex;
           const end = start + value.length;
-          if (!replayOnly) {
+          if (prior !== 'replay') {
             const key = `${entity}:${start}:${end}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -888,7 +889,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
           findings.add(reading, start, end, [entity], origin);
         }
       }
-      if (replayOnly) return;
+      if (prior) return;
       for (const [start, end] of _boundaryMatches(segment, entity)) {
         findings.add(reading, from + start, from + end, [entity], 'boundary');
       }
@@ -898,7 +899,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
       if (entity === PIIEntity.EMAIL_ADDRESS && breaks.length) {
         // Inferred breaks may move an original domain boundary. Inspect the
         // unsplit reading once for repeats without changing those breaks.
-        if (reading === legacy) collect(entity, 0, reading.text.length, true);
+        if (reading === legacy) collect(entity, 0, reading.text.length, 'replay');
         // A break inferred from stripped text can be inside an isolated
         // address. Preserve the pair only when it wraps one complete email.
         const pairs = new RegExp(`[\\u2066-\\u2068]${EMAIL_BODY.source}\\u2069`, 'g');
@@ -915,6 +916,11 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
         }
       }
       collect(entity, from, reading.text.length);
+      // Restoring a boundary can move the greedy house-number match earlier.
+      // Keep the ordinary location too for separate parts and repeated values.
+      if (entity === PIIEntity.LOCATION && reading === legacy && reading.boundaries) {
+        collect(entity, 0, reading.text.length, 'legacy');
+      }
     }
   }
   return findings;

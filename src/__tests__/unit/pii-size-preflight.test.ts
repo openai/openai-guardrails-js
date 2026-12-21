@@ -88,6 +88,14 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: ['<LOCATION>\u200e', '<LOCATION>'],
     },
     {
+      description: 'a street address after a restored apartment number boundary',
+      entities: [PIIEntity.LOCATION],
+      parts: ['Apt\u200b4', '13 Elm St'],
+      checked: 'Apt\u200b<LOCATION>',
+      hidden: ['13 Elm St'],
+      expected: ['Apt\u200b4', '<LOCATION>'],
+    },
+    {
       description: 'the shortest of three nested street addresses',
       entities: [PIIEntity.LOCATION],
       parts: [
@@ -220,6 +228,12 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       entities: [PIIEntity.US_BANK_NUMBER],
       text: 'repeated x123456789y / id 123456789\u200e12',
       expected: 'repeated x<US_BANK_NUMBER>y / id <US_BANK_NUMBER>',
+    },
+    {
+      description: 'a street address repeated outside a longer location',
+      entities: PIIConfig.parse({}).entities,
+      text: 'Apt\u200b4 13 Elm St / apt13 Elm St',
+      expected: 'Apt\u200b<LOCATION> / apt<LOCATION>',
     },
     {
       description: 'a shorter CVV independently matched before a direction mark',
