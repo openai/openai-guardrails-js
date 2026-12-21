@@ -39,10 +39,14 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 // Keep control-bearing prefixes visible to the separate ambiguity check.
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
 const BARE_HOST_SOURCE = /(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|(?:\d{1,3}\.){3}\d)/.source;
+// These characters can occur in a path. Resume looking for independent
+// schemes here without truncating the token sent to the URL parser.
+const URL_RESUME_RE = /[\\[\]{}|^`]/;
+const BARE_SEPARATOR_RE = /[,;，、；。！？—'()[\]{}|^`]/;
 const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
   `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}|(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
-  /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
+  `(?<delimiter>[\\s<>"])|(?<resume>${URL_RESUME_RE.source})|['()]`;
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
   if (value === undefined || value === null) {
@@ -193,9 +197,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
         overlapping.push({ start, end: tokenEnd, rejected: false });
-        if (/[\\[\]]/.test(text[split])) {
-          // The prefix scans resume at brackets and backslashes, but the
-          // URL parser must see the entire token to resolve the destination.
+        if (URL_RESUME_RE.test(text[split])) {
           reportEnd = tokenEnd;
         } else {
           detectedUrls.push(text.slice(start, tokenEnd));
@@ -239,17 +241,31 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
+    let continuationEnd = 0;
+    let bareContinuationEnd = 0;
     let coveredEnd = 0;
-    let backslashPath: { end: number; outer: string; count: number } | undefined;
+    let extendedPath: { end: number; outer: string; count: number } | undefined;
     for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
       if (candidate.groups?.miss !== undefined) {
         continue;
       }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
+        continuationEnd = schemeRanges[rangeIndex].reportEnd;
         rangeIndex++;
       }
       const range = schemeRanges[rangeIndex];
       if (range && range.start <= candidate.index) {
+        continue;
+      }
+      // Scheme and control scans resume inside a URL, but a filename such
+      // as images/logo.png is still part of its path. Keep bare targets
+      // after a link separator visible, including inside overlapping paths.
+      const preceding = text[candidate.index - 1];
+      if (
+        (candidate.index < continuationEnd ||
+          (candidate.index < bareContinuationEnd && preceding !== '\\')) &&
+        !BARE_SEPARATOR_RE.test(preceding)
+      ) {
         continue;
       }
       let token = candidate[0];
@@ -279,8 +295,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       // Only consume paths for standalone hosts. A domain-like path segment
       // inside an explicit URL must not swallow the next independent link.
+      const hostEnd = end;
       if (text[end] === '/') {
-        const path = text.slice(end).match(/^[^\s<>"{}|^`]*/)?.[0] ?? '';
+        const path = text.slice(end).match(/^[^\s<>"{}|^`,;，、；。！？—]*/)?.[0] ?? '';
         end += path.length;
         pattern.lastIndex = end;
         token += path;
@@ -295,18 +312,19 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
       }
       let match = token.replace(PUNCTUATION_CLEANUP, '');
-      // Parse the complete backslash path without consuming independent
-      // hosts or control-bearing schemes. All overlapping paths end at the
-      // same delimiter, so find it once and bound the number of suffixes.
-      if (text[end] === '\\') {
-        if (!backslashPath || end >= backslashPath.end) {
-          const path = text.slice(end).match(/^[^\s<>"{}|^`]*/)?.[0] ?? '';
-          backslashPath = { end: end + path.length, outer: token + path, count: 0 };
+      // Resolve the same complete path as an explicit URL. Find its end
+      // once and bound the number of overlapping suffixes we validate.
+      if (text[end] === '\\' || (end > hostEnd && BARE_SEPARATOR_RE.test(text[end]))) {
+        if (!extendedPath || end >= extendedPath.end) {
+          const { tokenEnd } = scanUrlBody(text, candidate.index, hostEnd, false, true);
+          extendedPath = { end: tokenEnd, outer: text.slice(candidate.index, tokenEnd), count: 0 };
         }
-        if (++backslashPath.count <= MAX_OVERLAPPING_URLS) {
-          match = text.slice(candidate.index, backslashPath.end);
+        // The next scheme controls its own containment, including mail queries.
+        bareContinuationEnd = Math.min(extendedPath.end, range?.start ?? text.length);
+        if (++extendedPath.count <= MAX_OVERLAPPING_URLS) {
+          match = text.slice(candidate.index, extendedPath.end);
         } else {
-          overLimit.add(backslashPath.outer);
+          overLimit.add(extendedPath.outer);
         }
       }
       if (match) {
@@ -376,11 +394,11 @@ function scanUrlBody(
   // or introduce another link, never discard a continuing path.
   const label = inLabel && !/["'<`(]/.test(opener);
   const afterWrapper =
-    /$|[\s<>"{}|^`()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
-  // Apostrophes can also be part of a path or authority. Only close prose
-  // quotes at the end of a token or before the next link in a list.
-  const afterQuote = new RegExp(
-    /[)\],;.!?，、；。！？—]*(?:$|[\s<>"{}|^`])|\/>/.source +
+    /$|[\s<>"()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
+  // A matching delimiter can also be part of a path or authority. Only
+  // close it at the end of a token or before another link in a list.
+  const afterDelimiter = new RegExp(
+    /[)\],;.!?，、；。！？—]*(?:$|[\s<>"])|\/>/.source +
       `|[,;，、；。！？—](?='?${URL_PREFIX_RE.source})`,
     'iy'
   );
@@ -397,18 +415,19 @@ function scanUrlBody(
     const closesWrapper =
       (match[0] === ']' && label && brackets < 0) ||
       (match[0] === ')' && opener === '(' && parentheses < 0);
-    const quote = match[0] === "'" && opener === "'";
+    const closesDelimiter =
+      (match[0] === opener && /['`|^]/.test(opener)) || (match[0] === '}' && opener === '{');
     if (
       (match[0] === ')' && parentheses < 0 && opener === '(' && text[beforeStart - 2] === ']') ||
-      (quote && quotedAttribute)
+      (closesDelimiter && quotedAttribute)
     ) {
       destinationEnd ??= match.index;
     }
     afterWrapper.lastIndex = match.index + 1;
-    afterQuote.lastIndex = match.index + 1;
+    afterDelimiter.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
-      (quote && afterQuote.test(text)) ||
+      (closesDelimiter && afterDelimiter.test(text)) ||
       (closesWrapper && afterWrapper.test(text))
     ) {
       tokenEnd = match.index;

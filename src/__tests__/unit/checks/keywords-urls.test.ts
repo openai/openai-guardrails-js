@@ -451,6 +451,71 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual([expect.stringContaining('//[2001:db8::1]')]);
   });
 
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
+    'checks traversal past path punctuation on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+      });
+      for (const segment of ['{user}', '|', '^', '`']) {
+        for (const slash of ['/', '\\']) {
+          const link = `${host}/docs/${segment}${slash}..${slash}..${slash}private`;
+          for (const text of [link, `<a href="${link}">link</a>`]) {
+            const result = await urls({}, text, config);
+            expect(result.info.blocked).toContain(link);
+          }
+        }
+      }
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '//[::1]', '//3221225985'])(
+    'keeps filenames inside paths and queries on %s and checks adjacent links',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+      });
+      for (const path of [
+        '\\images/logo.png',
+        '/x[0]/logo.png',
+        '?images[]=logo.png',
+        '/{user}/logo.png',
+      ]) {
+        const link = `${host}/docs${path}`;
+        const alone = await urls({}, link, config);
+        expect(alone.info.detected).toEqual([link]);
+        expect(alone.tripwireTriggered).toBe(false);
+        for (const suffix of ['<evil.test>', ',evil.test', '|evil.test', '|https://evil.test']) {
+          const result = await urls({}, link + suffix, config);
+          expect(result.info.blocked).toContainEqual(expect.stringContaining('evil.test'));
+        }
+      }
+    }
+  );
+
+  it.each(['example.test', 'https://example.test'])(
+    'checks a separate mail query after a path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test'],
+        allowed_schemes: ['https', 'mailto'],
+      });
+      const text = `${host}/docs/{user}|mailto:user@example.test?body=evil.test`;
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toContain('evil.test');
+    }
+  );
+
+  it('closes matching wrappers and scans past long runs of braces', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const link = 'https://example.test/docs';
+    const wrapped = await urls({}, `{${link}} |${link}| \`${link}\``, config);
+    expect(wrapped.info.detected).toEqual([link]);
+    const text = `{${link}/${'}'.repeat(100000)}end}<evil.test>`;
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
   it.each(['https://evil.test', 'javascript:[1]', 'mailto:user@evil.test', '//[::1]'])(
     'checks Markdown destination %s independently of its URL label',
     async (destination) => {
