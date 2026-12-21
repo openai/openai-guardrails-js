@@ -297,19 +297,23 @@ describe('secret key guardrail', () => {
     'retains URL keys split by markers or following an incidental prefix in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
-      for (const path of ['reset-to#ken-34ac02', 'task-token-34ac02', 'task-to#ken-34ac02']) {
-        const input = `https://example.org/${path} my-token-34ac02.txt`;
+      for (const [stem, value] of [
+        ['reset', 'to#ken-34ac02'],
+        ['reset', 'to*ken-34ac02'],
+        ['task', 'token-34ac02'],
+        ['task', 'to#ken-34ac02'],
+      ]) {
+        const input = `https://example.org/${stem}-${value} my-${value}.txt my-token-34ac02.txt *#`;
         const result = await secretKeysCheck({}, input, config);
         expect(result.tripwireTriggered).toBe(true);
-        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
-        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(
-          'token-34ac02'
-        );
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET> *#');
+        expect(JSON.stringify(result)).not.toContain('34ac02');
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('34ac02');
         const plainTextError = await checkPlainText(input, {
           guardrails: [{ name: 'Secret Keys', config }],
         }).catch((err: unknown) => err);
         expect(plainTextError).toBeInstanceOf(Error);
-        expect(JSON.stringify(plainTextError)).not.toContain('token-34ac02');
+        expect(JSON.stringify(plainTextError)).not.toContain('34ac02');
       }
     }
   );
@@ -671,6 +675,7 @@ describe('secret key guardrail', () => {
       'sk-a '.repeat(100_001),
       `https://example.org/${'token-'.repeat(5000)}34ac02`,
       `sk-very-long-example ${'b'.repeat(500_000)}`,
+      `sk-very-long-example ${'b'.repeat(250_000)}*`,
     ]) {
       const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
       expect(result.tripwireTriggered).toBe(true);

@@ -385,9 +385,8 @@ function markCustomMatches(
 
 /**
  * A credential may also occur without its identifying context (e.g. a Bearer
- * value repeated elsewhere). Search only unmasked tokens, once per distinct
- * credential length. Bound the total number of code units compared even for
- * many different lengths or one very long token.
+ * value repeated elsewhere). Search only unmasked tokens and share the
+ * comparison budget across original and normalized forms.
  */
 function maskRepeats(
   text: string,
@@ -398,19 +397,21 @@ function maskRepeats(
   const lengths = [...new Set(Array.from(credentials, (value) => value.length))].sort(
     (a, b) => a - b
   );
-  for (const { 0: token, index } of text.matchAll(/\S+/g)) {
+  tokens: for (const { 0: token, index } of text.matchAll(/\S+/g)) {
     if (mask[index]) continue;
-    for (const size of lengths) {
-      if (size > token.length) break;
-      remaining -= (token.length - size + 1) * size;
-      if (remaining < 0) return false;
-      for (let i = 0; i <= token.length - size; i++) {
-        if (credentials.has(token.slice(i, i + size))) {
-          mask.fill(1, index, index + token.length);
-          break;
+    for (const variant of tokenVariants(token)) {
+      if (!variant) continue;
+      for (const size of lengths) {
+        if (size > variant.length) break;
+        remaining -= (variant.length - size + 1) * size;
+        if (remaining < 0) return false;
+        for (let i = 0; i <= variant.length - size; i++) {
+          if (credentials.has(variant.slice(i, i + size))) {
+            mask.fill(1, index, index + token.length);
+            continue tokens;
+          }
         }
       }
-      if (mask[index]) break;
     }
   }
   return true;
