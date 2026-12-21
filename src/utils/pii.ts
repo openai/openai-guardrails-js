@@ -113,22 +113,10 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   // units, at most sqrt(N) terms can be long enough for a native search.
   let totalLength = 0;
   for (const key of terms.keys()) totalLength += key.length;
-  const threshold = Math.sqrt(totalLength);
+  // Keep ordinary addresses in the matcher even for small dictionaries.
+  const threshold = terms.size === 1 ? 0 : Math.max(256, Math.sqrt(totalLength));
   const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
   for (const [key] of direct) terms.delete(key);
-  function directMatches(text: string): ReplacementSpan[] {
-    const spans: ReplacementSpan[] = [];
-    for (const [key, replacement] of direct) {
-      let start = text.indexOf(key);
-      while (start !== -1) {
-        spans.push({ start, end: start + key.length, replacement, priority: 1 });
-        start = text.indexOf(key, start + key.length);
-      }
-    }
-    return spans;
-  }
-  if (!terms.size) return directMatches;
-
   // State zero is the root. One sparse transition table avoids allocating
   // a map per character. Pair a state number with a 16-bit code unit.
   const transitions = new Map<number, number>();
@@ -165,8 +153,15 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     active.length = remaining;
   }
 
-  return (text) => {
-    const spans = directMatches(text);
+  function scan(text: string, emit: (start: number, end: number, replacement: string) => void) {
+    for (const [key, replacement] of direct) {
+      let start = text.indexOf(key);
+      while (start !== -1) {
+        emit(start, start + key.length, replacement);
+        start = text.indexOf(key, start + key.length);
+      }
+    }
+    if (!terms.size) return;
     const nextStart = new Map<number, number>();
     let state = 0;
     for (let i = 0; i < text.length; i++) {
@@ -176,8 +171,38 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
         if (!match) continue;
         const start = i + 1 - match.length;
         if (start < (nextStart.get(hit) ?? 0)) continue;
-        spans.push({ start, end: i + 1, replacement: match.replacement, priority: 1 });
+        emit(start, i + 1, match.replacement);
         nextStart.set(hit, i + 1);
+      }
+    }
+  }
+
+  return (text) => {
+    // A shorter suffix can only win if a previous match crosses the start
+    // of the longer one. Avoid storing every suffix for nested addresses.
+    const longest = new Map<number, ReplacementSpan>();
+    const alternatives = new Set<number>();
+    scan(text, (start, end, replacement) => {
+      const current = longest.get(end);
+      if (current) alternatives.add(end);
+      if (!current || start < current.start) {
+        longest.set(end, { start, end, replacement, priority: 1 });
+      }
+    });
+    const spans = Array.from(longest.values());
+    if (alternatives.size) {
+      spans.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+      const covered = new Uint8Array(text.length);
+      for (const span of spans) {
+        if (!covered[span.start]) alternatives.delete(span.end);
+        covered.fill(1, span.start, span.end);
+      }
+      if (alternatives.size) {
+        scan(text, (start, end, replacement) => {
+          if (alternatives.has(end) && start !== longest.get(end)?.start) {
+            spans.push({ start, end, replacement, priority: 1 });
+          }
+        });
       }
     }
     return spans;

@@ -643,7 +643,22 @@ function _base64Candidate(
 
   // Count only the payload before compacting folded lines or decoding anything.
   const bytes = (length / 4) * 3 - padding;
-  if (bytes > MAX_DECODED_BYTES && possibleProse) {
+  if (bytes > MAX_DECODED_BYTES && possibleProse && _hasBase64Prefix(text, start)) {
+    // Explicit Base64 can represent binary data. A separate trailing word
+    // after a complete payload may be prose, but partial quanta and padding
+    // are part of the labeled value regardless of UTF-8 validity.
+    const trailing = /[ \t]([A-Za-z]{4,32})$/.exec(encodedText);
+    if (
+      trailing &&
+      trailing[1].length % 4 === 0 &&
+      bytes - (trailing[1].length / 4) * 3 <= MAX_DECODED_BYTES &&
+      !_possibleBase64Text(trailing[1], true, true)
+    ) {
+      // Only a complete, in-limit text payload can precede trailing prose.
+      const prior = encodedText.slice(0, trailing.index).replace(/\s+/g, '');
+      if (_decodeBytes(prior, 'base64') !== null) return;
+    }
+  } else if (bytes > MAX_DECODED_BYTES && possibleProse) {
     // A neighboring word at either edge may be prose. Inspect no more
     // than two quanta at each end before applying the combined size limit.
     let prefix = '';
@@ -710,6 +725,7 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
   let previousWord = false;
   let length = 0;
   let parts = 0;
+  let labeled = false;
   let possibleProse = false;
   for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
     const token = match[0];
@@ -734,9 +750,11 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
     // A word-shaped fragment may itself be Base64. Probe the complete
     // quartets inside it at this run's alignment before splitting the run.
     const preceding = folded ? length : 0;
+    if (!preceding) labeled = _hasBase64Prefix(text, match.index);
     const skip = (4 - (preceding % 4)) % 4;
     const complete = token.length - ((token.length - skip) % 4);
     const boundary =
+      !labeled &&
       !linesOnly &&
       word &&
       (folded || /\s/.test(text[match.index + token.length])) &&

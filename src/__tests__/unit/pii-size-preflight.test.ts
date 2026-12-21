@@ -7,6 +7,7 @@ import { GuardrailTripwireTriggered } from '../../exceptions';
 import { defaultSpecRegistry } from '../../registry';
 import { Chat } from '../../resources/chat/chat';
 import { Responses } from '../../resources/responses/responses';
+import { piiMatcher } from '../../utils/pii';
 
 class PreflightClient extends GuardrailsBaseClient {
   constructor(resource: OpenAI, block: boolean) {
@@ -191,4 +192,25 @@ it('uses native search for many unusually long values', () => {
   indexOf.mockRestore();
   expect(new Set(searches.map(([key]) => key))).toEqual(new Set(addresses));
   expect(masked).toBe(addresses.map(() => '<EMAIL_ADDRESS>').join(' '));
+});
+
+it('keeps only one span per address when other values are suffixes', () => {
+  const addresses = Array.from({ length: 200 }, (_, i) => `${'x'.repeat(i + 1)}@example.org`);
+  const repeated = `${addresses.at(-1)} `.repeat(4_000);
+  const text = `${addresses.join(' ')} ${repeated}`;
+  const mappings = Object.fromEntries(addresses.map((value) => [value, '<EMAIL_ADDRESS>']));
+  expect(piiMatcher(mappings)(text)).toHaveLength(4_200);
+
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
+  ];
+  expect(client.applyPreflightModifications(text, results)).toBe('<EMAIL_ADDRESS> '.repeat(4_200));
+});
+
+it('retains a shorter suffix when a crossing match displaces its longer match', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const detected = { FIRST: ['xyzfo'], LONG: ['foo1'], TAIL: ['o1'] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  expect(client.applyPreflightModifications('xyzfoo1', results)).toBe('<FIRST><TAIL>');
 });

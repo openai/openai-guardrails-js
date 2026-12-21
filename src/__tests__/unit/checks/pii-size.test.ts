@@ -224,3 +224,42 @@ it('keeps the hex size check when a Base64 label is misleading', async () => {
   expect(result.tripwireTriggered).toBe(true);
   expect(result.info.error).toContain('Hex decoded content too large (10001 bytes)');
 });
+
+describe('explicit Base64 size checks', () => {
+  const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true });
+  const prefix = 'data:application/octet-stream;base64,';
+
+  it.each([10_001, 10_002])('rejects %i binary bytes folded near the end', async (size) => {
+    const encoded = Buffer.alloc(size, 255).toString('base64');
+    for (const tail of [1, 2, 3]) {
+      const text = `${prefix}${encoded.slice(0, -tail)}\r\n${encoded.slice(-tail)}`;
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+      expect(result.info.error).toContain(`${size} bytes`);
+    }
+  });
+
+  it('checks labeled binary size before rejecting invalid UTF-8', async () => {
+    const bytes = Buffer.alloc(10_001, 'x');
+    bytes[10_000] = 255;
+    const encoded = bytes.toString('base64');
+    const result = await pii({}, `${prefix}${encoded.slice(0, 2)}\r\n${encoded.slice(2)}`, config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.error).toContain('10001 bytes');
+  });
+
+  it('counts word-like fragments inside a labeled binary payload', async () => {
+    const text = prefix + Array.from({ length: 3334 }, () => 'xxxx').join(' ');
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.error).toContain('10002 bytes');
+  });
+
+  it('keeps trailing prose outside a labeled text payload', async () => {
+    const text = `data:text/plain;base64,${Buffer.alloc(9999, 'x').toString('base64')} next`;
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.checked_text).toBe(text);
+  });
+});
