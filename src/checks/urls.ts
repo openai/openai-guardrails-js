@@ -181,7 +181,8 @@ function imageCandidateEnds(text: string): Map<number, number> {
     let cursor = attribute.lastIndex;
     const closing = text.indexOf(match[1], cursor);
     if (closing < 0) continue;
-    attribute.lastIndex = closing + 1;
+    // A stray opener in a comment or another attribute may have paired
+    // with the real opening quote. Keep scanning after each opener.
     while (cursor < closing) {
       while (cursor < closing && /[,\t\n\f\r ]/.test(text[cursor])) cursor++;
       const start = cursor;

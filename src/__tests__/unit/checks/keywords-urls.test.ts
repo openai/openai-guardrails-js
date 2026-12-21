@@ -932,15 +932,18 @@ describe('urls guardrail', () => {
     expect(nested.info.blocked).toEqual(['evil.test']);
   });
 
-  it('does not let a later srcset candidate change the path of the first one', async () => {
-    const text = '<img srcset="https://example.test/private 1x, /../docs/image 2x">';
-    const result = await urls(
-      {},
-      text,
-      UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
-    );
-    expect(result.info.blocked).toEqual(['https://example.test/private']);
-  });
+  it.each(['<img', '<!-- srcset=" --><img', `<img alt='use srcset="'`])(
+    'checks the first srcset candidate independently after %s',
+    async (prefix) => {
+      const text = `${prefix} srcset="https://example.test/private 1x, /../docs/image 2x">`;
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual(['https://example.test/private']);
+    }
+  );
 
   it.each([
     '<img srcset="FIRST 1x, SECOND 2x">',
