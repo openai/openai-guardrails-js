@@ -359,6 +359,7 @@ describe('UrlsConfig', () => {
 describe('urls guardrail', () => {
   it.each([
     ['https://[::]', '[::]'],
+    ['https://[2001:db8::1]//docs', '[2001:db8::1]'],
     ['https:\\\\[2001:db8::1]\\docs', '[2001:db8::1]/docs'],
     ['https://[2001:db8::1]:8443/docs', 'https://[2001:db8:0:0::1]:8443/docs'],
     ['//[2001:db8::1]/docs', 'https://[2001:db8::1]/docs'],
@@ -465,6 +466,38 @@ describe('urls guardrail', () => {
   );
 
   it.each([
+    '[https://example.test/docs/x]https://evil.test',
+    'https://example.test/docs/[x]https://evil.test',
+    'Use [https://example.test/docs]\n\n[https://example.test/docs]:https://evil.test',
+  ])('checks the link after a closing label in %s', async (text) => {
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual(['https://evil.test']);
+  });
+
+  it('allows a URL in a multiword label and a separate allowed destination', async () => {
+    const result = await urls(
+      {},
+      '[See https://example.test](https://example.test/path)',
+      UrlsConfig.parse({ url_allow_list: ['example.test'] })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(['https://example.test', 'https://example.test/path']);
+  });
+
+  it.each([
+    'https://example.test/docs/x)[y](z)\\..\\..\\private',
+    '<https://example.test/docs)[label](bar)/../private>',
+    '[link](https://example.test/docs/x(foo)[y](z)\\..\\..\\private)',
+  ])('keeps Markdown-like punctuation within a path in %s', async (text) => {
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.blocked).toEqual([expect.stringContaining('private')]);
+  });
+
+  it.each([
     ['https://example.test;mailto:user@evil.test', ['example.test']],
     [
       'https://example.test/docs/x;//public.test/../../../../private',
@@ -513,6 +546,8 @@ describe('urls guardrail', () => {
         '192.0.2.1.x',
         '192.0.2.1.中国',
         '192.0.2.1.みんな',
+        '192.0.2.1.ⓒⓞⓜ',
+        '192.0.2.1.ⓔ.test',
       ];
       const result = await urls(
         {},

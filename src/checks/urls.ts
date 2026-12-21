@@ -129,12 +129,10 @@ function detectUrls(text: string): string[] {
   // suffix of a long scheme-like token. The capture retains only the prefix.
   const schemePattern =
     /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
-  // A Markdown label and its destination are separate, even when the label
-  // is itself a URL. Keep IPv6 brackets and brackets inside paths intact.
-  const delimiter = /[\s<>"{}|^`]|\)(?=\[[^\r\n[\]]*\]\()/g;
-  const adjacent =
-    /[,;，、；。—[](?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:)/;
-  const boundary = new RegExp(`${delimiter.source}|(\\](?=\\()|${adjacent.source})`, 'gi');
+  // Track label openings outside each candidate, including labels such as
+  // "[See https://example.test]". Each character is visited at most once.
+  let labelDepth = 0;
+  let labelCursor = 0;
   let checkedThrough = 0;
   const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
   for (let candidate = schemePattern.exec(text); candidate; candidate = schemePattern.exec(text)) {
@@ -144,25 +142,25 @@ function detectUrls(text: string): string[] {
     const start = end - candidate[1].length;
     const schemeEnd = candidate[1].startsWith('//') ? start : start + candidate[1].indexOf(':');
     if (candidate[1].toLowerCase() !== 'mailto:') {
-      // The prefix lookahead requires one content character. Resume the
-      // prefix scan at the boundary so no token suffix is scanned twice.
-      const contentStart = end;
-      boundary.lastIndex = contentStart + 1;
-      const separator = boundary.exec(text);
-      end = separator?.index ?? text.length;
-      schemePattern.lastIndex = end;
+      for (; labelCursor < start; labelCursor++) {
+        if (text[labelCursor] === '[') {
+          labelDepth++;
+        } else if (text[labelCursor] === ']' && labelDepth > 0) {
+          labelDepth--;
+        }
+      }
 
       // Punctuation can also be URL content, changing the authority or
       // canonical path. Check that interpretation once per unbroken token,
       // as well as each adjacent link, without rescanning every suffix.
-      const labelEnd = separator?.[1] === ']' && text[start - 1] === '[';
-      if (separator?.[1] && !labelEnd && start >= checkedThrough) {
-        delimiter.lastIndex = end + 1;
-        checkedThrough = delimiter.exec(text)?.index ?? text.length;
-        const fullEnd = trimUrlEnd(text, start, contentStart, checkedThrough);
-        detectedUrls.push(text.slice(start, fullEnd));
+      const checkFull = start >= checkedThrough;
+      const { split, tokenEnd } = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
+      if (checkFull && split !== undefined) {
+        checkedThrough = tokenEnd;
+        detectedUrls.push(text.slice(start, tokenEnd));
       }
-      end = trimUrlEnd(text, start, contentStart, end);
+      end = split ?? tokenEnd;
+      schemePattern.lastIndex = end;
     }
     schemeRanges.push({ start, schemeEnd, end });
   }
@@ -198,7 +196,7 @@ function detectUrls(text: string): string[] {
     /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:[\\/]\S*)?|(?<miss>[a-z0-9.-]*))/gi,
     // Include continuing DNS labels, including internationalized names,
     // so a numeric prefix cannot be validated as a standalone IP.
-    /\b(?<ip>(?:\d{1,3}\.){3}\d+)[\p{L}\p{M}\p{N}._%\u3002\uFF0E\uFF61-]*(?::\d+)?(?:[\\/]\S*)?/gu,
+    /\b(?<ip>(?:\d{1,3}\.){3}\d+)(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:[\\/]\S*)?/gu,
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
@@ -254,7 +252,10 @@ function detectUrls(text: string): string[] {
       // Compare the entire match: a leading numeric/dotted prefix can itself
       // resemble a bare domain, but does not make this scheme nested URL content.
       const range = urlRanges[rangeIndex];
-      if (range && range.start < candidate.index) {
+      // A bracket can introduce an independent scheme even when a control
+      // character prevents it from matching the ordinary prefix scan.
+      const preceding = text[candidate.index - 1];
+      if (range && range.start < candidate.index && preceding !== '[' && preceding !== ']') {
         continue;
       }
       if (ASCII_URL_CONTROL_RE.test(prefix)) {
@@ -266,18 +267,50 @@ function detectUrls(text: string): string[] {
   return [...new Set(detectedUrls)];
 }
 
-// Exclude enclosing text delimiters and punctuation after a standalone
-// IPv6 authority without trimming the closing bracket or URL paths.
-function trimUrlEnd(text: string, start: number, contentStart: number, end: number): number {
-  if (
-    (text[start - 1] === '(' && text[end - 1] === ')' && text[end] !== ')') ||
-    (text[start - 1] === '[' && text[end - 1] === ']' && text[end] !== ']') ||
-    (text[contentStart] === '[' &&
-      /^\[[a-f0-9:.]+\](?::\d+)?[.,;!]$/i.test(text.slice(contentStart, end)))
-  ) {
-    return end - 1;
+// Only close delimiters opened outside the URL. Balanced brackets in an
+// IPv6 host or path, and parentheses in a Markdown destination, are content.
+function scanUrlBody(
+  text: string,
+  start: number,
+  contentStart: number,
+  inLabel: boolean,
+  checkFull: boolean
+): { split: number | undefined; tokenEnd: number } {
+  const boundary =
+    /(?<adjacent>(?:[,;，、；。—[]|\](?!\/))(?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|[()[\]]/gi;
+  boundary.lastIndex = contentStart;
+  const inParentheses = text[start - 1] === '(';
+  let brackets = 0;
+  let parentheses = 0;
+  let split: number | undefined;
+  let tokenEnd = text.length;
+  for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
+    if (match[0] === '[') brackets++;
+    if (match[0] === ']') brackets--;
+    if (match[0] === '(') parentheses++;
+    if (match[0] === ')') parentheses--;
+    if (
+      match.groups?.delimiter ||
+      (inLabel && brackets < 0) ||
+      (inParentheses && parentheses < 0)
+    ) {
+      tokenEnd = match.index;
+      break;
+    }
+    if (match.groups?.adjacent && match.index > contentStart) {
+      split ??= match.index;
+      if (!checkFull) {
+        return { split, tokenEnd: split };
+      }
+    }
   }
-  return end;
+  if (
+    text[contentStart] === '[' &&
+    /^\[[a-f0-9:.]+\](?::\d+)?[.,;!]$/i.test(text.slice(contentStart, tokenEnd))
+  ) {
+    tokenEnd--;
+  }
+  return { split, tokenEnd };
 }
 
 /**
