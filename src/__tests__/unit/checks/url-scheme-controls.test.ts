@@ -84,6 +84,8 @@ describe('URL Filter control-bearing scheme prefixes', () => {
       const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
       for (const suffix of [
         ',java\tscript:1',
+        '！java\tscript:1',
+        '？java\tscript:1',
         ';(java\tscript:1)',
         "，'java\tscript:1'",
         '/(java\tscript:1)',

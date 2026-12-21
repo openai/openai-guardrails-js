@@ -515,6 +515,8 @@ describe('urls guardrail', () => {
       for (const suffix of [
         ',(https://evil.test)',
         ";'https://evil.test'",
+        '！https://evil.test',
+        '？https://evil.test',
         '(https://evil.test)',
         '/(https://evil.test)',
         "/'https://evil.test'",
@@ -522,14 +524,18 @@ describe('urls guardrail', () => {
         const result = await urls({}, `${host}/docs${suffix}`, config);
         expect(result.info.blocked).toContain('https://evil.test');
       }
-      for (const suffix of [',evil.test', ',(evil.test)']) {
+      for (const suffix of [',evil.test', ',(evil.test)', '(evil.test)', "'evil.test'"]) {
         const result = await urls({}, `${host}/docs${suffix}`, config);
         expect(result.info.blocked).toContain('evil.test');
       }
-      const nested = `${host}/docs?next=(https://evil.test)`;
-      const result = await urls({}, nested, config);
-      expect(result.info.detected).toEqual([nested]);
-      expect(result.tripwireTriggered).toBe(false);
+      const ip = await urls({}, `${host}/docs(192.0.2.2)`, config);
+      expect(ip.info.blocked).toContain('192.0.2.2');
+      for (const suffix of ['/evil.test', '?next=(https://evil.test)', '?next=(evil.test)']) {
+        const nested = `${host}/docs${suffix}`;
+        const result = await urls({}, nested, config);
+        expect(result.info.detected).toEqual([nested]);
+        expect(result.tripwireTriggered).toBe(false);
+      }
     }
   );
 
@@ -1031,6 +1037,14 @@ describe('urls guardrail', () => {
       expect(result.info?.allowed).toEqual([candidate]);
     }
   );
+
+  it('keeps wrapped bare hosts inside hostless payloads', async () => {
+    const links = ['javascript:show(192.0.2.1)', "data:text/plain,'example.test'"];
+    const config = UrlsConfig.parse({ allowed_schemes: ['javascript', 'data'] });
+    const result = await urls({}, links.join(' '), config);
+    expect(result.info.detected).toEqual(links);
+    expect(result.tripwireTriggered).toBe(false);
+  });
 
   it('keeps standalone bare domains outside explicit URL spans', async () => {
     const candidate = 'custom://example.com/docs';

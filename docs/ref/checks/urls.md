@@ -24,11 +24,13 @@ The filter uses the WHATWG URL parser to compare hosts and paths. For example,
 allow list restricted to `https://example.com/docs`. Results retain the
 original link text.
 
-- When punctuation between adjacent links could also be part of a URL, the
-  filter checks both the full token and the individual links. If more than
-  16 URL interpretations overlap, the filter blocks the enclosing token and
-  keeps checking individual links. Separate links with whitespace to avoid
-  ambiguity. This limit does not apply to the total number of links in text.
+- Separate links with whitespace. The filter recognizes some adjacent links,
+  such as `https://example.com/docs,https://other.example`, and checks both
+  the full token and the links it identifies. Other punctuation and link
+  combinations may be treated as part of a single URL. If more than 16 URL
+  interpretations overlap, the filter blocks the enclosing token and keeps
+  checking individual links. This limit does not apply to the total number
+  of links in text.
 - A scheme-relative link such as `//example.com/docs` follows the same
   destination rules as a bare URL. Scheme restrictions apply when the link
   includes an explicit scheme.

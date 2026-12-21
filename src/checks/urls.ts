@@ -40,8 +40,8 @@ const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
 const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SCHEME_RE.source})`;
 const BARE_HOST_SOURCE = /(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|(?:\d{1,3}\.){3}\d)/.source;
 const URL_BOUNDARY_SOURCE =
-  `(?<adjacent>[,;，、；。—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
-  `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}))|` +
+  `(?<adjacent>[,;，、；。！？—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
+  `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}|(?<wrappedBare>${BARE_HOST_SOURCE})))|` +
   /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
@@ -357,7 +357,7 @@ function scanUrlBody(
   // or introduce another link, never discard a continuing path.
   const label = inLabel && !/["'<`(]/.test(opener);
   const afterWrapper =
-    /$|[\s<>"{}|^`()[\]]|[,;.!?，、；。—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
+    /$|[\s<>"{}|^`()[\]]|[,;.!?，、；。！？—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
@@ -388,7 +388,7 @@ function scanUrlBody(
     const adjacent =
       match.groups?.adjacent &&
       match.index > contentStart &&
-      !(match.groups.bare && text[contentStart - 1] === ':');
+      !((match.groups.bare || match.groups.wrappedBare) && text[contentStart - 1] === ':');
     if (match.groups?.resume || adjacent) {
       split ??= match.index;
       if (!checkFull) {
