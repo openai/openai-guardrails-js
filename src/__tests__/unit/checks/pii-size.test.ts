@@ -106,20 +106,27 @@ it.each([9_999, 10_000, 10_001])(
   }
 );
 
-it('counts a word-like Base64 prefix toward the folded size limit', async () => {
-  const encoded = Buffer.from(`jim${'x'.repeat(9_998)}`).toString('base64');
-  const result = await pii(
-    {},
-    `${encoded.slice(0, 4)}\r\n${encoded.slice(4)}`,
-    PIIConfig.parse({
-      entities: [PIIEntity.EMAIL_ADDRESS],
-      detect_encoded_pii: true,
-    })
-  );
-  expect(result.tripwireTriggered).toBe(true);
-  expect(result.info.encoded_analysis_incomplete).toBe(true);
-  expect(result.info.error).toContain('10001 bytes');
-});
+it.each([1, 2])(
+  'counts a word-like Base64 prefix with %i folds toward the size limit',
+  async (folds) => {
+    const encoded = Buffer.from(`jim${'x'.repeat(9_998)}`).toString('base64');
+    const result = await pii(
+      {},
+      [
+        encoded.slice(0, 4),
+        ...(folds === 2 ? [encoded.slice(4, 8)] : []),
+        encoded.slice(4 * folds),
+      ].join('\r\n'),
+      PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+      })
+    );
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.encoded_analysis_incomplete).toBe(true);
+    expect(result.info.error).toContain('10001 bytes');
+  }
+);
 
 it('excludes an invalid Base64 prefix before a complete payload at the limit', async () => {
   const encoded = Buffer.alloc(10_000, 'x').toString('base64');
@@ -134,4 +141,31 @@ it('excludes an invalid Base64 prefix before a complete payload at the limit', a
   );
   expect(result.tripwireTriggered).toBe(false);
   expect(result.info.checked_text).toBe(text);
+});
+
+it.each(['next', 'here'])(
+  'does not count trailing prose (%s) as more Base64 input',
+  async (word) => {
+    const text = `${Buffer.alloc(9_999, 'x').toString('base64')} ${word}`;
+    const result = await pii(
+      {},
+      text,
+      PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.checked_text).toBe(text);
+    expect(result.info).not.toHaveProperty('encoded_analysis_incomplete');
+  }
+);
+
+it('counts only the decoded URL candidate before sentence punctuation', async () => {
+  const text = `${'%78'.repeat(10_000)}.`;
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+  );
+  expect(result.tripwireTriggered).toBe(false);
+  expect(result.info.checked_text).toBe(text);
+  expect(result.info).not.toHaveProperty('encoded_analysis_incomplete');
 });

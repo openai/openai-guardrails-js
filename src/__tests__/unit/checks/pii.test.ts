@@ -290,6 +290,18 @@ describe('pii guardrail', () => {
       }
     );
 
+    it('handles plus signs in paths and form values', async () => {
+      const text = 'https://example.invalid/u/alice+%40example.org?address=12+Oak%20St';
+      const result = await pii({}, text, {
+        ...config,
+        entities: [PIIEntity.EMAIL_ADDRESS, PIIEntity.LOCATION],
+      });
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(
+        'https://example.invalid/u/<EMAIL_ADDRESS_ENCODED>?address=<LOCATION_ENCODED>'
+      );
+    });
+
     it('preserves punctuation outside a partial escape', async () => {
       const result = await pii({}, 'Write to alice%40example.org.', config);
       expect(result.tripwireTriggered).toBe(block);
@@ -332,6 +344,18 @@ describe('pii guardrail', () => {
         }
       }
     });
+
+    it.each([
+      ['data:text/plain;base64,', 'amlt\nQGV4\nYW1w\nbGUu\nb3Jn'],
+      ['', 'amlt\r\nQGV4\r\nYW1wbGUub3Jn'],
+    ])(
+      'includes a word-like first fragment of a folded payload after %s',
+      async (prefix, encoded) => {
+        const result = await pii({}, prefix + encoded, config);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe(`${prefix}<EMAIL_ADDRESS_ENCODED>`);
+      }
+    );
 
     it('masks a multiline data URL without its prefix or following text', async () => {
       const result = await pii(

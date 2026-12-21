@@ -602,6 +602,22 @@ function _decodeBytes(encoded: string, encoding: 'hex' | 'base64'): string | nul
   }
 }
 
+// A bounded probe can straddle a UTF-8 code point on either side. Only
+// reject an apparent word when it cannot belong to a valid text payload.
+function _possibleBase64Text(fragment: string, atStart: boolean, atEnd: boolean): boolean {
+  const bytes = Buffer.from(fragment, 'base64');
+  let start = 0;
+  if (!atStart) {
+    while (start < 3 && (bytes[start] & 0xc0) === 0x80) start++;
+  }
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(start), { stream: !atEnd });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function _base64Candidate(
   text: string,
   start: number,
@@ -617,18 +633,17 @@ function _base64Candidate(
   // Count only the payload before compacting folded lines or decoding anything.
   const bytes = (length / 4) * 3 - padding;
   if (bytes > MAX_DECODED_BYTES && possibleProse) {
-    // For an ambiguous sequence of short words, inspect only its first two
-    // quanta. An invalid UTF-8 prefix cannot start a text payload. This also
-    // keeps a word before a full-size payload from extending its byte count.
+    // A neighboring word at either edge may be prose. Inspect no more
+    // than two quanta at each end before applying the combined size limit.
     let prefix = '';
+    let suffix = '';
     for (let i = start; i < end && prefix.length < 8; i++) {
       if (!/\s/.test(text[i])) prefix += text[i];
     }
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(prefix, 'base64'), {
-        stream: true,
-      });
-    } catch {
+    for (let i = end - 1; i >= start && suffix.length < 8; i--) {
+      if (!/\s/.test(text[i])) suffix = text[i] + suffix;
+    }
+    if (!_possibleBase64Text(prefix, true, false) || !_possibleBase64Text(suffix, false, true)) {
       return;
     }
   }
@@ -647,16 +662,15 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
   let previousWord = false;
   let length = 0;
   let parts = 0;
-  let looksEncoded = false;
+  let possibleProse = false;
   for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
     const token = match[0];
     const folded =
       previousLength &&
       (text[end - 1] !== '=' || token === '=') &&
       /^\s+$/.test(text.slice(end, match.index));
-    // Don't join a paragraph of words into an oversized candidate. A split
-    // inside a quartet still needs both pieces, even when one looks like prose.
-    const word = token.length >= 4 && token.length <= 32 && /^[A-Z]?[a-z]+$/.test(token);
+    // Short fragments and ordinary words are ambiguous at a fold.
+    const word = token.length < 4 || (token.length <= 32 && /^[A-Z]?[a-z]+$/.test(token));
 
     if (folded) {
       const pair = _base64Candidate(
@@ -664,18 +678,28 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
         end - previousLength,
         match.index + token.length,
         previousLength + token.length,
-        previousWord
+        previousWord || word
       );
       if (pair) yield pair;
     }
-    if (!folded || word) {
+    // A word-shaped fragment may itself be Base64. Probe the complete
+    // quartets inside it at this run's alignment before splitting the run.
+    const preceding = folded ? length : 0;
+    const skip = (4 - (preceding % 4)) % 4;
+    const complete = token.length - ((token.length - skip) % 4);
+    const boundary =
+      word &&
+      (folded || /\s/.test(text[match.index + token.length])) &&
+      complete > skip &&
+      !_possibleBase64Text(token.slice(skip, complete), !preceding, false);
+    if (!folded || boundary) {
       if (parts > 2) {
-        const candidate = _base64Candidate(text, start, end, length, !looksEncoded);
+        const candidate = _base64Candidate(text, start, end, length, possibleProse);
         if (candidate) yield candidate;
       }
       length = 0;
       parts = 0;
-      looksEncoded = false;
+      possibleProse = false;
     }
 
     end = match.index + token.length;
@@ -683,16 +707,15 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     previousWord = word;
     const single = _base64Candidate(text, match.index, end, token.length);
     if (single) yield single;
-    if (!word) {
+    if (!boundary) {
       if (!length) start = match.index;
       length += token.length;
-      // Short words such as “I am OK” can otherwise form unbounded runs.
-      looksEncoded ||= token.length >= 4 || /[0-9+/=]|[a-z][A-Z]/.test(token);
+      possibleProse ||= word;
       parts++;
     }
   }
   if (parts > 2) {
-    const candidate = _base64Candidate(text, start, end, length, !looksEncoded);
+    const candidate = _base64Candidate(text, start, end, length, possibleProse);
     if (candidate) yield candidate;
   }
 }
@@ -726,15 +749,21 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       i += 3;
     }
     if (escapes > 0) {
-      _checkDecodedSize('URL', i - start - 2 * escapes);
       // Leave unescaped sentence punctuation outside the mask.
       let end = i;
       while (text[end - 1] === '.') end--;
+      _checkDecodedSize('URL', end - start - 2 * escapes);
       const encodedText = text.slice(start, end);
       // Form decoding treats invalid UTF-8 as a separator instead of losing
       // valid addresses elsewhere in the same candidate.
       const decodedText = new URLSearchParams(`v=${encodedText}`).get('v');
       if (decodedText) yield { start, end, encodedText, decodedText };
+      // In paths a literal plus is part of the address. Form data interprets
+      // it as a space, so inspect both readings of an ambiguous candidate.
+      if (encodedText.includes('+')) {
+        const literalPlus = new URLSearchParams(`v=${encodedText.replace(/\+/g, '%2B')}`).get('v');
+        if (literalPlus) yield { start, end, encodedText, decodedText: literalPlus };
+      }
     }
     i++;
   }
