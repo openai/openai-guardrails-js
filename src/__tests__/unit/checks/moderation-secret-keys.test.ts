@@ -227,6 +227,8 @@ describe('secret key guardrail', () => {
         'http://Example123.com',
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
+        'https://example.org/task-list',
+        'https://example.org/reset-token-explanation',
         'https://example.org/documentation-v2.html',
         'https://example.org/documentation-v2.0.HTML',
         'https://example.org/Documentation-v1.2.3',
@@ -251,6 +253,17 @@ describe('secret key guardrail', () => {
         expect(result.tripwireTriggered).toBe(false);
         expect(result.info?.masked_text).toBe(url);
       }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'checks the whole URL for an embedded key prefix in %s mode',
+    async (threshold) => {
+      const link = 'https://example.org/reset-token-34ac02';
+      const result = await secretKeysCheck({}, link, SecretKeysConfig.parse({ threshold }));
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.detected_secrets).toEqual(['<SECRET>']);
+      expect(result.info.masked_text).toBe('<SECRET>');
     }
   );
 

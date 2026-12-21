@@ -58,8 +58,9 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
  * Match keys at lexical boundaries. Retain dotted segments, URL escapes and
  * padding while stopping at surrounding punctuation.
  */
-const PREFIXED_KEY =
-  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[\p{L}\p{M}\p{N}_.%+~-]*=*/gu;
+const KEY_VALUE =
+  /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[\p{L}\p{M}\p{N}_.%+~-]*=*/u;
+const PREFIXED_KEY = new RegExp(`(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_VALUE.source}`, 'gu');
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
@@ -205,6 +206,17 @@ function collectCredentials(
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   let found = alreadyMatched;
+  // A short path can score below the threshold even when the whole URL
+  // qualifies. Keep the URL check for embedded prefixes outside word paths.
+  if (exemptUrl && KEY_VALUE.test(candidate) && looksRandom(candidate, cfg)) {
+    for (const [part] of variants[0].replace(/\*/g, '').matchAll(/[^/#]+/g)) {
+      const embedded = KEY_VALUE.exec(part)?.[0];
+      if (!embedded || isWordPath(part)) continue;
+      rememberValue(credentials, embedded);
+      rememberValue(credentials, part);
+      found = true;
+    }
+  }
   for (const token of variants) {
     for (const [key] of token.matchAll(PREFIXED_KEY)) {
       // The caller already retains whole tokens. A complete key needs no
