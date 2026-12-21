@@ -267,6 +267,28 @@ describe('secret key guardrail', () => {
     }
   );
 
+  it.each(['balanced', 'permissive'] as const)(
+    'masks values repeated outside an already detected URL in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const suffix of ['', ',', '?page=1']) {
+        for (const value of ['token-34ac02', 'SHA:34ac02']) {
+          const input = `https://example.org/reset-${value}${suffix} my-${value}.txt`;
+          const result = await secretKeysCheck({}, input, config);
+          expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+          expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(value);
+        }
+
+        const ordinary = await secretKeysCheck(
+          {},
+          `https://example.org/task-list${suffix} my-sk-list.txt`,
+          config
+        );
+        expect(ordinary.info.masked_text).toContain('my-sk-list.txt');
+      }
+    }
+  );
+
   it.each([
     'https://_Example123.com/Abc456',
     'https:///Example123.com/Abc456',

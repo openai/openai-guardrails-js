@@ -206,17 +206,7 @@ function collectCredentials(
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   let found = alreadyMatched;
-  // A short path can score below the threshold even when the whole URL
-  // qualifies. Keep the URL check for embedded prefixes outside word paths.
-  if (exemptUrl && KEY_VALUE.test(candidate) && looksRandom(candidate, cfg)) {
-    for (const [part] of variants[0].replace(/\*/g, '').matchAll(/[^/#]+/g)) {
-      const embedded = KEY_VALUE.exec(part)?.[0];
-      if (!embedded || isWordPath(part)) continue;
-      rememberValue(credentials, embedded);
-      rememberValue(credentials, part);
-      found = true;
-    }
-  }
+  let urlText: string | undefined;
   for (const token of variants) {
     for (const [key] of token.matchAll(PREFIXED_KEY)) {
       // The caller already retains whole tokens. A complete key needs no
@@ -233,6 +223,7 @@ function collectCredentials(
     // Preserve fragment boundaries when normalizing emphasis inside URLs.
     const urlToken = token === variants[0] ? token : variants[0].replace(/\*/g, '');
     const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
+    if (url) urlText = urlToken;
     if (!url && !found) continue;
     // Keep complete URL components. For other matched tokens also capture
     // values inside wrappers such as JSON and assignments.
@@ -248,12 +239,27 @@ function collectCredentials(
       }
     }
   }
+
+  // A short path can score below the threshold even when the whole URL
+  // qualifies. Retain embedded values even if another rule matched the URL.
+  if (
+    urlText &&
+    KEY_VALUE.test(candidate) &&
+    (found || (exemptUrl && looksRandom(candidate, cfg)))
+  ) {
+    // Keep colons intact for the SHA: prefix.
+    for (const [part] of urlText.matchAll(/[^/?#@&=]+/g)) {
+      const embedded = KEY_VALUE.exec(part)?.[0];
+      if (!embedded || isWordPath(unwrappedValue(part))) continue;
+      rememberValue(credentials, embedded);
+      rememberValue(credentials, part);
+      found = true;
+    }
+  }
   return found;
 }
 
-function rememberValue(credentials: Set<string>, value: string): void {
-  credentials.add(value);
-  // Keep the original and also match repeats without Markdown or punctuation.
+function unwrappedValue(value: string): string {
   let start = 0;
   let end = value.length;
   while (start < end && /[\p{Quotation_Mark}\p{Ps}\p{Pi}<`*_~]/u.test(value[start])) start++;
@@ -262,7 +268,14 @@ function rememberValue(credentials: Set<string>, value: string): void {
     /[\p{Quotation_Mark}\p{Pe}\p{Pf}\p{Terminal_Punctuation}>`*_~…]/u.test(value[end - 1])
   )
     end--;
-  if (start < end && (start > 0 || end < value.length)) credentials.add(value.slice(start, end));
+  return value.slice(start, end);
+}
+
+function rememberValue(credentials: Set<string>, value: string): void {
+  // Keep the original and also match repeats without Markdown or punctuation.
+  credentials.add(value);
+  const unwrapped = unwrappedValue(value);
+  if (unwrapped && unwrapped !== value) credentials.add(unwrapped);
 }
 
 // Keep the original first and the normalized form last, avoiding duplicate work.
