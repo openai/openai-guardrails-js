@@ -279,6 +279,23 @@ it.each([3, 1_800])(
   }
 );
 
+it('masks a periodic location with hundreds of shorter suffixes', async () => {
+  const counts = [124_400, ...Array.from({ length: 400 }, (_, i) => i + 2)];
+  const text = counts.map((n) => '1 St '.repeat(n).trim()).join('|');
+  const result = await pii({}, text, PIIConfig.parse({}));
+  const expected = counts.map(() => '<LOCATION>').join('|');
+  expect(result.info.checked_text).toBe(expected);
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+});
+
+it('recovers a shorter eligible suffix when several longer suffixes lose', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const detected = { FIRST: ['prefixabcde'], LONG: ['abcdef1'], MEDIUM: ['def1'], TAIL: ['f1'] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  expect(client.applyPreflightModifications('prefixabcdef1', results)).toBe('<FIRST><TAIL>');
+});
+
 it('recovers an interior match when a later direct match wins an equal-length tie', () => {
   const first = 'x'.repeat(9_000);
   const second = `${'y'.repeat(4_498)}tail${'z'.repeat(4_498)}`;

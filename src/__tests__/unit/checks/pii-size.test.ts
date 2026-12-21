@@ -182,6 +182,56 @@ it.each([false, true])(
   }
 );
 
+it.each([false, true])(
+  'counts periods before URL delimiters and unescaped literals with block=%s',
+  async (block) => {
+    const config = PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+      block,
+    });
+    function examples(bytes: number) {
+      const path = `https://example.invalid/path/${'%78'.repeat(bytes - 1)}.`;
+      const value = (separator: string) =>
+        `${'@'.repeat(5_000)}${separator}${'@'.repeat(bytes - 5_001)}`;
+      return [
+        `${path}/rest`,
+        `${path}?key=ok`,
+        `${path}#fragment`,
+        ...Array.from("!~*'()", (separator) => `?q=${encodeURIComponent(value(separator))}&ok=1`),
+        `?${new URLSearchParams({ q: value('*') })}`,
+      ];
+    }
+
+    for (const text of examples(10_000)) {
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(false);
+      expect(result.info.checked_text).toBe(text);
+    }
+    const oversized = examples(10_001);
+    const decode = vi.spyOn(globalThis, 'URLSearchParams');
+    for (const text of oversized) {
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+      expect(result.info.error).toContain('URL decoded content too large (10001 bytes)');
+    }
+    expect(decode).not.toHaveBeenCalled();
+  }
+);
+
+it('preserves URL component separators between independent encoded matches', async () => {
+  const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true });
+  const text = '?q=alice%40example.org~bob%40example.org*test%40example.org';
+  const result = await pii({}, text, config);
+  expect(result.info.checked_text).toBe(
+    '?q=<EMAIL_ADDRESS_ENCODED>~<EMAIL_ADDRESS_ENCODED>*<EMAIL_ADDRESS_ENCODED>'
+  );
+  expect(result.info.detected_entities).toEqual({
+    EMAIL_ADDRESS: ['alice%40example.org', 'bob%40example.org', 'test%40example.org'],
+  });
+});
+
 it('counts only the decoded URL candidate before sentence punctuation', async () => {
   const text = `${'%78'.repeat(10_000)}.`;
   const result = await pii(

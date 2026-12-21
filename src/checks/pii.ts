@@ -921,26 +921,40 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   // character each represent one byte. Malformed escapes delimit candidates.
   const percentEscape = /%[0-9A-Fa-f]{2}/y;
   const literal = /[A-Za-z0-9._@+-]+/y;
+  // encodeURIComponent and URLSearchParams can leave ! ~ * ' ( ) unescaped.
+  // Count them inside explicit components, but keep the matching boundaries.
+  const componentLiteral = /[A-Za-z0-9._@+!~*'()-]+/y;
   for (let i = 0; i < text.length; ) {
     const start = i;
+    const explicit = /[=/?#&]/.test(text[start - 1]);
+    const characters = explicit ? componentLiteral : literal;
     let escapes = 0;
     while (i < text.length) {
-      literal.lastIndex = i;
-      if (literal.test(text)) i = literal.lastIndex;
+      characters.lastIndex = i;
+      if (characters.test(text)) i = characters.lastIndex;
       percentEscape.lastIndex = i;
       if (!percentEscape.test(text)) break;
       escapes++;
       i += 3;
     }
     if (escapes > 0) {
-      // Periods in an explicit query value count toward its decoded size.
-      // Outside a value, leave sentence punctuation outside the mask.
+      // A period before a URL delimiter belongs to the path segment.
+      // In prose, exclude unescaped sentence punctuation from the size.
       let end = i;
-      if (text[start - 1] !== '=') {
+      if (text[start - 1] !== '=' && !/[/?#&]/.test(text[end])) {
         while (text[end - 1] === '.') end--;
       }
       _checkDecodedSize('URL', end - start - 2 * escapes);
-      yield _urlCandidate(start, text.slice(start, end));
+      // Only split the component once its decoded size is known to fit.
+      for (const part of text.slice(start, end).matchAll(/[^!~*'()]+/g)) {
+        if (!part[0].includes('%')) continue;
+        const offset = start + part.index;
+        let last = offset + part[0].length;
+        if (text[offset - 1] !== '=') {
+          while (text[last - 1] === '.') last--;
+        }
+        yield _urlCandidate(offset, text.slice(offset, last));
+      }
     }
     i++;
   }

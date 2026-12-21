@@ -244,7 +244,11 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     active.length = remaining;
   }
 
-  function scan(text: string, emit: (start: number, end: number, replacement: string) => void) {
+  function scan(
+    text: string,
+    gaps: Uint8Array | undefined,
+    emit: (start: number, end: number, replacement: string, nested?: boolean) => void
+  ) {
     for (const [key, replacement] of direct) {
       const alone = !terms.size && direct.length === 1;
       let end = 0;
@@ -266,12 +270,18 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     if (!terms.size) return;
     let state = 0;
     for (let i = 0; i < text.length; i++) {
-      state = advance(state, text.charCodeAt(i));
-      for (let hit = state; hit; hit = suffix[hit]) {
-        const match = matches.get(hit);
-        if (!match) continue;
-        emit(i + 1 - match.length, i + 1, match.replacement);
+      // On replay, a value crossing a settled position cannot win.
+      if (gaps && gaps[i] !== pending) {
+        state = 0;
+        continue;
       }
+      state = advance(state, text.charCodeAt(i));
+      // Every shorter suffix ends at the same position. Defer it until
+      // a crossing match displaces the longest eligible value.
+      const hit = matches.has(state) ? state : suffix[state];
+      if (!hit) continue;
+      const match = matches.get(hit);
+      if (match) emit(i + 1 - match.length, i + 1, match.replacement, !!suffix[hit]);
     }
   }
 
@@ -288,7 +298,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     // allocate a span at every offset. A crossing can still trigger replay.
     const containers =
       direct.length && direct.length + terms.size > 1 ? new Uint32Array(text.length) : undefined;
-    scan(text, (start, end, replacement) => {
+    scan(text, gaps, (start, end, replacement, nested) => {
       if (gaps && (gaps[start] !== pending || gaps[end - 1] !== pending)) return;
       if (containers && containers[start] >= end) {
         const outer = ends.get(containers[start]);
@@ -318,6 +328,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
         longest.replacement = replacement;
       }
       const match = longest ?? { start, end, replacement, priority: 1 };
+      if (nested) match.nested = true;
       starts.set(start, match);
       ends.set(end, match);
       if (containers && end - start >= threshold && !containers[start] && !containers[end - 1]) {
