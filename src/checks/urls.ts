@@ -193,7 +193,38 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     String.raw`^(?:${mailbox.source}(?:,${mailbox.source})*|[\p{L}\p{M}\p{N}._+-]+)`,
     'u'
   );
-  const mailQueries: { start: number; end: number }[] = [];
+  // A link after punctuation might own the rest of its path, including
+  // ampersands. Resume mail-field detection at the next raw &name= even
+  // when the full link extends beyond it.
+  const mailFields: { queryStart: number; start: number; end: number }[] = [];
+  let queryEnd = 0;
+  function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
+    const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
+    queryEnd = body.tokenEnd;
+    const fields = /&[^&=?#\s<>"]+=/g;
+    const tail = text.slice(queryStart, queryEnd);
+    let from = queryStart;
+    for (const adjacent of body.adjacentEnds) {
+      if (adjacent < from) continue;
+      mailFields.push({ queryStart, start: from, end: adjacent });
+      fields.lastIndex = adjacent - queryStart;
+      const next = fields.exec(tail);
+      if (!next) return;
+      from = queryStart + next.index;
+    }
+    mailFields.push({ queryStart, start: from, end: queryEnd });
+  }
+  // Each ordered pass through the text advances its own cursor.
+  function mailCursor() {
+    let index = 0;
+    return (start: number): { kind: 'url' | 'mailField'; resume?: number } => {
+      while (index < mailFields.length && mailFields[index].end <= start) index++;
+      const range = mailFields[index];
+      if (!range || start < range.queryStart) return { kind: 'url' };
+      return start < range.start ? { kind: 'url', resume: range.start } : { kind: 'mailField' };
+    };
+  }
+  const schemeMail = mailCursor();
   // Track label openings outside each candidate, including labels such as
   // "[See https://example.test]". Each character is visited at most once.
   let labelDepth = 0;
@@ -214,8 +245,6 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     let reportEnd = end;
     const start = end - candidate[1].length;
     const schemeEnd = candidate[1].startsWith('//') ? start : start + candidate[1].indexOf(':');
-    const query = mailQueries[mailQueries.length - 1];
-    const inMailQuery = query && query.start <= start && start < query.end;
     for (; labelCursor < start; labelCursor++) {
       if (text[labelCursor] === '[') {
         labelDepth++;
@@ -227,12 +256,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     if (candidate[1].toLowerCase() === 'mailto:') {
       // A raw '&' separates mail fields. Bound URLs in each field so a
       // destination in one cannot hide the next. Scan each query only once.
-      if (!inMailQuery) {
+      if (start >= queryEnd) {
         const queryStart = end + (text.slice(end).match(mailRecipients)?.[0].length ?? 0);
-        if (text[queryStart] === '?') {
-          const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
-          mailQueries.push({ start: queryStart, end: body.tokenEnd });
-        }
+        if (text[queryStart] === '?') recordMailFields(start, queryStart, inLabel);
       }
     } else {
       // A nested URL can have its own ambiguous authority or path. Keep
@@ -249,8 +275,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         overLimit.add(text.slice(outer.start, outer.end));
         outer.rejected = true;
       }
+      const context = schemeMail(start);
       const body = scanUrlBody(text, start, end, {
-        kind: inMailQuery ? 'mailField' : 'url',
+        ...context,
         inLabel,
         checkFull,
         containedNames,
@@ -276,6 +303,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           tokenEnd = adjacentEnd;
         }
       }
+      if (context.resume !== undefined) tokenEnd = Math.min(tokenEnd, context.resume);
       schemePattern.lastIndex = end;
     }
     schemeRanges.push({ start, schemeEnd, end, tokenEnd, reportEnd });
@@ -312,7 +340,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   type ExtendedPath = { end: number; outer: string; count: number; adjacentEnds: number[] };
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
-    let queryIndex = 0;
+    const bareMail = mailCursor();
     let continuationEnd = 0;
     let bareContinuationEnd = 0;
     let coveredEnd = 0;
@@ -376,16 +404,14 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
       // Only consume paths for standalone hosts. A domain-like path segment
       // inside an explicit URL must not swallow the next independent link.
-      while (queryIndex < mailQueries.length && mailQueries[queryIndex].end <= candidate.index) {
-        queryIndex++;
-      }
-      const inMailQuery =
-        queryIndex < mailQueries.length && mailQueries[queryIndex].start <= candidate.index;
-      const kind = inMailQuery ? 'mailField' : 'url';
+      const { kind, resume } = bareMail(candidate.index);
+      const inMailQuery = kind === 'mailField';
       const hostEnd = end;
       if (text[end] === '/') {
-        const pathEnd = text.slice(end).search(inMailQuery ? MAIL_PATH_END_RE : BARE_PATH_END_RE);
-        end = pathEnd === -1 ? text.length : end + pathEnd;
+        const pathEnd = text
+          .slice(end, resume)
+          .search(inMailQuery ? MAIL_PATH_END_RE : BARE_PATH_END_RE);
+        end = pathEnd === -1 ? (resume ?? text.length) : end + pathEnd;
         pattern.lastIndex = end;
         token += text.slice(hostEnd, end);
         // Preserve the enclosing bare link for path<https://... without a
@@ -402,7 +428,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       let extendedPath = extendedPaths[kind];
       // Resolve the same complete path as an explicit URL. Find its end
       // once and bound the number of overlapping suffixes we validate.
-      if (text[end] === '\\' || (end > hostEnd && BARE_SEPARATOR_RE.test(text[end]))) {
+      if (
+        text[end] === '\\' ||
+        (end > hostEnd && (end === resume || BARE_SEPARATOR_RE.test(text[end])))
+      ) {
         if (!extendedPath || end >= extendedPath.end) {
           const body = scanUrlBody(text, candidate.index, hostEnd, { kind, containedNames });
           extendedPath = {
@@ -414,7 +443,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           extendedPaths[kind] = extendedPath;
         }
         // The next scheme controls its own containment, including mail queries.
-        bareContinuationEnd = Math.min(extendedPath.end, range?.start ?? text.length);
+        bareContinuationEnd = Math.min(
+          extendedPath.end,
+          range?.start ?? text.length,
+          resume ?? text.length
+        );
         if (++extendedPath.count <= MAX_OVERLAPPING_URLS) {
           match = text.slice(candidate.index, extendedPath.end);
           const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
@@ -446,7 +479,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           const tailPattern = inMailQuery
             ? /^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`&]*/
             : /^(?:[?#]|:\d+(?=[/?#]))[^\s<>"{}|^`]*/;
-          const tail = text.slice(end).match(tailPattern);
+          const tail = text.slice(end, resume).match(tailPattern);
           coveredEnd = end + (tail?.[0].length ?? 0);
           urlRanges.push({ start: candidate.index, end: coveredEnd });
         }
@@ -488,6 +521,7 @@ function scanUrlBody(
   contentStart: number,
   options: {
     kind: 'url' | 'mailQuery' | 'mailField';
+    resume?: number;
     inLabel?: boolean;
     checkFull?: boolean;
     containedNames?: Set<number>;
@@ -498,9 +532,9 @@ function scanUrlBody(
   destinationEnd: number | undefined;
   adjacentEnds: number[];
 } {
-  const { kind, inLabel = false, checkFull = true, containedNames } = options;
+  const { kind, resume, inLabel = false, checkFull = true, containedNames } = options;
   const boundary = new RegExp(
-    kind === 'mailField' ? `&|${URL_BOUNDARY_SOURCE}` : URL_BOUNDARY_SOURCE,
+    kind === 'mailField' || resume !== undefined ? `&|${URL_BOUNDARY_SOURCE}` : URL_BOUNDARY_SOURCE,
     'gi'
   );
   // Skip only the bracketed IP, including any embedded dotted IPv4.
@@ -579,7 +613,7 @@ function scanUrlBody(
     afterDelimiter.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
-      match[0] === '&' ||
+      (kind === 'mailField' && match[0] === '&') ||
       (closesDelimiter && afterDelimiter.test(text)) ||
       (closesWrapper && afterWrapper.test(text))
     ) {
@@ -607,20 +641,7 @@ function scanUrlBody(
       match.groups?.adjacent &&
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && hostless);
-    // A bare host ending inside a field, e.g. FYI(example.test), cannot
-    // own the next '&'. Leave adjacent links with their own paths intact.
-    if (kind === 'mailQuery' && adjacent) {
-      const host = name ?? match.groups?.bare;
-      if (host) {
-        let hostStart = match.index + 1;
-        while (text[hostStart] === '(' || text[hostStart] === "'") hostStart++;
-        const afterHost = text[hostStart + host.length];
-        if (afterHost === '&' || BARE_SEPARATOR_RE.test(afterHost)) continue;
-      }
-      tokenEnd = match.index;
-      break;
-    }
-    if (URL_RESUME_RE.test(match[0]) || adjacent) {
+    if (match.index === resume || URL_RESUME_RE.test(match[0]) || adjacent) {
       // A path can resume prefix scanning before its first adjacent link.
       // Keep the link boundaries separately so overlapping bare paths can
       // each use their own first separator without rescanning the token.

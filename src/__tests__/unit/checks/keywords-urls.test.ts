@@ -1301,26 +1301,53 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual(['//evil.test/docs', '192.0.2.2']);
   });
 
-  it.each(['FYI(example.test)', 'FYI[example.test]', 'FYI(192.0.2.1)', 'FYI,(example.test)'])(
-    'keeps later mail fields visible after the subject %s',
-    async (subject) => {
-      const config = UrlsConfig.parse({
-        allowed_schemes: ['https', 'mailto'],
-        url_allow_list: ['example.test', '[::1]', '192.0.2.1'],
-      });
-      for (const link of ['//[::1]/docs', '//3221225985/docs']) {
-        const mail = `mailto:to@example.test?subject=${subject}&x-doc=${link}`;
-        for (const [body, blocked] of [
-          ['https://evil.test', 'https://evil.test'],
-          ['java\tscript:1', 'java\tscript:'],
-        ]) {
-          const result = await urls({}, `${mail}&body=${body}`, config);
-          expect(result.info.allowed).toContain(link);
-          expect(result.info.blocked).toEqual([blocked]);
-        }
+  it.each([
+    'FYI(example.test)',
+    'FYI[example.test]',
+    'FYI(192.0.2.1)',
+    'FYI,(example.test)',
+    'FYI(example.test:443)',
+    'FYI(example.test:8443)',
+    'FYI,example.test%20update',
+    'FYI(example.test/docs)',
+    'FYI(192.0.2.1/docs)',
+    'FYI(https://example.test/docs)',
+  ])('keeps later mail fields visible after the subject %s', async (subject) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test', '[::1]', '192.0.2.1'],
+    });
+    for (const link of ['//[::1]/docs', '//3221225985/docs']) {
+      const mail = `mailto:to@example.test?subject=${subject}&x-doc=${link}`;
+      for (const [body, blocked] of [
+        ['https://evil.test', 'https://evil.test'],
+        ['java\tscript:1', 'java\tscript:'],
+        ['evil.test', 'evil.test'],
+        ['192.0.2.2', '192.0.2.2'],
+      ]) {
+        const result = await urls({}, `${mail}&body=${body}`, config);
+        expect(result.info.allowed).toContain(link);
+        expect(result.info.blocked).toEqual([blocked]);
       }
     }
-  );
+  });
+
+  it('checks a full path after punctuation and each subsequent mail field', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs', '[::1]'],
+    });
+    const path = 'https://example.test/docs/ok&x=/../../private';
+    const text = `mailto:?subject=hi,${path}&x-doc=//[::1]/docs&body=https://evil.test`;
+    const result = await urls({}, text, config);
+    expect(result.info.allowed).toContain('//[::1]/docs');
+    expect(result.info.blocked).toEqual(
+      expect.arrayContaining([
+        `${path}&x-doc=//[::1]/docs&body=https://evil.test`,
+        'https://evil.test',
+      ])
+    );
+  });
 
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({
