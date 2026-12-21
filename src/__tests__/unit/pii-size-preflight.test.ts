@@ -140,6 +140,18 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
 
   const overlapping = 'https://example.invalid/x4242 4242 4242 4242 4242';
   it.each([
+    ...['+1', '+1-', '+1.'].map((prefix) => ({
+      description: `a repeated domestic number after ${prefix}`,
+      entities: [PIIEntity.PHONE_NUMBER],
+      text: `Call${prefix}\u200e212-555-1234 / direct 212-555-1234x567`,
+      expected: 'Call<PHONE_NUMBER> / direct <PHONE_NUMBER>x567',
+    })),
+    {
+      description: 'a CVV without masking a repeated fragment',
+      entities: [PIIEntity.CVV],
+      text: 'CVV: 123\u200e4 / code 123x',
+      expected: 'CVV: <CVV> / code 123x',
+    },
     {
       description: 'plain, invisible and encoded addresses',
       entities: [PIIEntity.EMAIL_ADDRESS],

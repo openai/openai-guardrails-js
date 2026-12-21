@@ -587,7 +587,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     isolated: boolean;
   }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
-  type Coverage = { end: number; firstSpace: number; lastSpace: number };
+  type Coverage = { start: number; end: number; firstSpace: number; lastSpace: number };
   const covered = new Map<string, Coverage>();
 
   function record(start: number, end: number, entities: string[], boundary: boolean) {
@@ -598,10 +598,17 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     for (const entity of entities) {
       const outer = covered.get(entity);
       if (boundary && outer && outer.end >= end) {
+        // Both phone matches require the complete ten-digit number. A
+        // suffix ending at the same digit can omit the country prefix.
+        const domesticPhone =
+          !encoded &&
+          entity === PIIEntity.PHONE_NUMBER &&
+          start > outer.start &&
+          end === outer.end &&
+          readings[0].text[outer.start] === '+';
         // Clients join text parts with a space but mask each separately.
-        // Retain an independent literal when the enclosing match extends
-        // across a space, without adding a second span for the joined text.
-        if (start > outer.firstSpace || end <= outer.lastSpace) {
+        // Retain independent literals without adding a second mask span.
+        if (domesticPhone || start > outer.firstSpace || end <= outer.lastSpace) {
           mapping[entity].add(literal);
         }
         continue;
@@ -611,6 +618,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
         if (!coverage) {
           const first = value.indexOf(' ');
           coverage = {
+            start,
             end,
             firstSpace: first < 0 ? end : start + first,
             lastSpace: first < 0 ? start : start + value.lastIndexOf(' '),
