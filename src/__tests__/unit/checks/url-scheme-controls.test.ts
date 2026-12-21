@@ -82,7 +82,12 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     'rejects control-bearing schemes adjacent to %s',
     async (host) => {
       const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
-      for (const suffix of [',java\tscript:1', ';(java\tscript:1)', "，'java\tscript:1'"]) {
+      for (const suffix of [
+        ',java\tscript:1',
+        ';(java\tscript:1)',
+        "，'java\tscript:1'",
+        '/(java\tscript:1)',
+      ]) {
         const result = await urls({}, `${host}/docs${suffix}`, config);
         expect(result.info.blocked).toContain('java\tscript:');
       }

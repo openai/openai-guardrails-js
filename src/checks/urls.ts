@@ -41,7 +41,7 @@ const ADJACENT_SCHEME_SOURCE = `(?:${URL_PREFIX_RE.source}|${CONTROL_TOLERANT_SC
 const BARE_HOST_SOURCE = /(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}|(?:\d{1,3}\.){3}\d)/.source;
 const URL_BOUNDARY_SOURCE =
   `(?<adjacent>[,;，、；。—](?=['(]*(?:${ADJACENT_SCHEME_SOURCE}|(?<bare>${BARE_HOST_SOURCE})))|` +
-  `(?<![/?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}))|` +
+  `(?<![?#=&])['()](?=${ADJACENT_SCHEME_SOURCE}))|` +
   /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
 
 function normalizeAllowedSchemes(value: unknown): Set<string> {
@@ -235,35 +235,39 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     // Consume a failed hostname in one match instead of
     // retrying the same suffix at each hyphen or dot.
     /\b[a-z0-9](?:[a-z0-9.-]*\.[a-z]{2,}(?:\/\S*)?|(?<miss>[a-z0-9.-]*))/gi,
-    // Include continuing DNS labels, including internationalized names,
-    // so a numeric prefix cannot be validated as a standalone IP.
-    /\b(?<ip>(?:\d{1,3}\.){3}\d+)(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:\/\S*)?/gu,
+    /\b(?<ip>(?:\d{1,3}\.){3}\d+)/g,
   ];
   for (const pattern of barePatterns) {
     let rangeIndex = 0;
     let coveredEnd = 0;
     let backslashPath: { end: number; outer: string; count: number } | undefined;
-    for (const candidate of text.matchAll(pattern)) {
+    for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
       if (candidate.groups?.miss !== undefined) {
         continue;
       }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
         rangeIndex++;
       }
-      let token = candidate[0];
-      let end = candidate.index + token.length;
-      const ip = candidate.groups?.ip;
-      if (
-        ip &&
-        (end === text.length || /\s/.test(text[end])) &&
-        /^[，、；。！？]+$/.test(token.slice(ip.length))
-      ) {
-        token = ip;
-        end = candidate.index + ip.length;
-      }
       const range = schemeRanges[rangeIndex];
       if (range && range.start <= candidate.index) {
         continue;
+      }
+      let token = candidate[0];
+      let end = pattern.lastIndex;
+      if (candidate.groups?.ip) {
+        // Only bare IPs need to consume continuing DNS labels. An IP inside
+        // a mail recipient must leave the next address visible after Unicode
+        // punctuation. Advance past each suffix once, including IDNA labels.
+        const suffix =
+          text.slice(end).match(/^(?:[\w.%-]|(?!\s)\P{ASCII})*(?::\d+)?(?:\/\S*)?/u)?.[0] ?? '';
+        pattern.lastIndex += suffix.length;
+        const trailing =
+          (pattern.lastIndex === text.length || /\s/.test(text[pattern.lastIndex])) &&
+          /^[，、；。！？]+$/.test(suffix);
+        if (!trailing) {
+          token += suffix;
+          end = pattern.lastIndex;
+        }
       }
       // A prefixed dotted scheme can look like a bare domain. Exclude that
       // fragment, but retain an independent IP preceding an adjacent scheme.

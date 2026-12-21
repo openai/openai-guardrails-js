@@ -516,6 +516,8 @@ describe('urls guardrail', () => {
         ',(https://evil.test)',
         ";'https://evil.test'",
         '(https://evil.test)',
+        '/(https://evil.test)',
+        "/'https://evil.test'",
       ]) {
         const result = await urls({}, `${host}/docs${suffix}`, config);
         expect(result.info.blocked).toContain('https://evil.test');
@@ -831,6 +833,21 @@ describe('urls guardrail', () => {
         UrlsConfig.parse({ allowed_schemes: ['mailto'], url_allow_list: ['example.com'] })
       );
       expect(result.info.blocked).toEqual(['other.test']);
+    }
+  );
+
+  it.each(['，', '、', '；', '。', '—'])(
+    'checks a bare IP after a numeric mail domain separated by %s',
+    async (separator) => {
+      const recipient = 'mailto:support@192.0.2.1.example.test';
+      const target = '192.0.2.2/path';
+      const result = await urls(
+        {},
+        recipient + separator + target,
+        UrlsConfig.parse({ allowed_schemes: ['mailto'] })
+      );
+      expect(result.info.allowed).toEqual([recipient]);
+      expect(result.info.blocked).toEqual([target]);
     }
   );
 
