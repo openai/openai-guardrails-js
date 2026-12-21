@@ -503,6 +503,40 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual([expect.stringContaining('//[2001:db8::1]')]);
   });
 
+  it.each([
+    'https://example.test/private\\x',
+    'example.test/docs\\..',
+    'example.test\\docs\\..',
+    '//example.test/private/[x]',
+    'https://[::1]/private/{x}',
+    '192.0.2.1/private/|x',
+  ])('checks %s before a link that changes the combined path', async (first) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+    });
+    for (const second of [
+      'https://example.test/../../../../docs',
+      '//example.test/../../../../docs',
+      'example.test/../../../../docs',
+    ]) {
+      const text = `${first},${second}`;
+      const result = await urls({}, text, config);
+      expect(result.info.allowed).toEqual(expect.arrayContaining([text, second]));
+      expect(result.info.blocked).toEqual([first]);
+    }
+  });
+
+  it('checks each bare path before the next adjacent link', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const first = 'example.test/docs\\..';
+    const second = 'example.test/private/[x]';
+    const last = 'example.test/../../../../../../docs';
+    const text = `${first},${second};${last}`;
+    const result = await urls({}, text, config);
+    expect(result.info.allowed).toEqual([text, `${second};${last}`, last]);
+    expect(result.info.blocked).toEqual([first, second]);
+  });
+
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
     'checks traversal past path punctuation on %s',
     async (host) => {

@@ -233,10 +233,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
         overlapping.push({ start, end: reportEnd, rejected: false });
-        if (!URL_RESUME_RE.test(text[split])) {
+        const adjacentEnd = body.adjacentEnds[0];
+        if (adjacentEnd !== undefined) {
           detectedUrls.push(text.slice(start, reportEnd));
-          reportEnd = end;
-          tokenEnd = end;
+          reportEnd = adjacentEnd;
+          tokenEnd = adjacentEnd;
         }
       }
       schemePattern.lastIndex = end;
@@ -280,7 +281,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     let continuationEnd = 0;
     let bareContinuationEnd = 0;
     let coveredEnd = 0;
-    let extendedPath: { end: number; outer: string; count: number } | undefined;
+    let extendedPath:
+      | { end: number; outer: string; count: number; adjacentEnds: number[] }
+      | undefined;
     for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
       if (candidate.groups?.miss !== undefined) {
         continue;
@@ -357,13 +360,22 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // once and bound the number of overlapping suffixes we validate.
       if (text[end] === '\\' || (end > hostEnd && BARE_SEPARATOR_RE.test(text[end]))) {
         if (!extendedPath || end >= extendedPath.end) {
-          const { tokenEnd } = scanUrlBody(text, candidate.index, hostEnd, false, true);
-          extendedPath = { end: tokenEnd, outer: text.slice(candidate.index, tokenEnd), count: 0 };
+          const body = scanUrlBody(text, candidate.index, hostEnd, false, true);
+          extendedPath = {
+            end: body.tokenEnd,
+            outer: text.slice(candidate.index, body.tokenEnd),
+            count: 0,
+            adjacentEnds: body.adjacentEnds,
+          };
         }
         // The next scheme controls its own containment, including mail queries.
         bareContinuationEnd = Math.min(extendedPath.end, range?.start ?? text.length);
         if (++extendedPath.count <= MAX_OVERLAPPING_URLS) {
           match = text.slice(candidate.index, extendedPath.end);
+          const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
+          if (adjacentEnd !== undefined) {
+            detectedUrls.push(text.slice(candidate.index, adjacentEnd));
+          }
         } else {
           overLimit.add(extendedPath.outer);
         }
@@ -428,7 +440,12 @@ function scanUrlBody(
   contentStart: number,
   inLabel: boolean,
   checkFull: boolean
-): { split: number | undefined; tokenEnd: number; destinationEnd: number | undefined } {
+): {
+  split: number | undefined;
+  tokenEnd: number;
+  destinationEnd: number | undefined;
+  adjacentEnds: number[];
+} {
   const boundary = new RegExp(URL_BOUNDARY_SOURCE, 'gi');
   // Skip only the bracketed IP, including any embedded dotted IPv4.
   // Potential userinfo before it can contain independent links.
@@ -455,6 +472,7 @@ function scanUrlBody(
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
+  const adjacentEnds: number[] = [];
   let destinationEnd: number | undefined;
   let tokenEnd = text.length;
   for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
@@ -491,9 +509,17 @@ function scanUrlBody(
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && text[contentStart - 1] === ':');
     if (match.groups?.resume || adjacent) {
+      // A path can resume prefix scanning before its first adjacent link.
+      // Keep the link boundaries separately so overlapping bare paths can
+      // each use their own first separator without rescanning the token.
+      // An appended Markdown destination does not end a URL at its label.
+      const afterLabel = split !== undefined && match[0] === '(' && text[match.index - 1] === ']';
+      if (adjacent && !afterLabel) {
+        adjacentEnds.push(match.index);
+      }
       split ??= match.index;
       if (!checkFull) {
-        return { split, tokenEnd: split, destinationEnd };
+        return { split, tokenEnd: split, destinationEnd, adjacentEnds };
       }
     }
   }
@@ -503,7 +529,7 @@ function scanUrlBody(
   ) {
     tokenEnd--;
   }
-  return { split, tokenEnd, destinationEnd };
+  return { split, tokenEnd, destinationEnd, adjacentEnds };
 }
 
 /**
