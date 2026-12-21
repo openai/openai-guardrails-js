@@ -17,6 +17,12 @@ const DEFAULT_PORTS: Record<string, number> = {
 // Bound the total work of checking overlapping interpretations of a token.
 const MAX_OVERLAPPING_URLS = 16;
 const SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2})/i;
+// Use the same prefix for standalone links and those following punctuation.
+const URL_PREFIX_RE =
+  /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
+const URL_BOUNDARY_SOURCE =
+  `(?<adjacent>[,;，、；。—](?=${URL_PREFIX_RE.source}))|` +
+  /(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/.source;
 const HOSTLESS_SCHEMES = new Set(['data', 'javascript', 'vbscript', 'mailto']);
 const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // WHATWG removes TAB/LF/CR before parsing. Recognize these scheme prefixes
@@ -130,8 +136,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // schemes can also start with an arbitrary bracketed payload.
   // Consume non-letter prefixes at token boundaries without retrying every
   // suffix of a long scheme-like token. The capture retains only the prefix.
-  const schemePattern =
-    /(?<![a-z0-9+.-])[0-9+.-]*([a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2}|(?<![0-9/])\/\/(?=\/*[^/\s<>"{}|^`])|data:|javascript:|vbscript:|mailto:)(?=[^\s<>"{}|^`\]])/gi;
+  const schemePattern = new RegExp(URL_PREFIX_RE);
   // Track label openings outside each candidate, including labels such as
   // "[See https://example.test]". Each character is visited at most once.
   let labelDepth = 0;
@@ -272,7 +277,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           // even when the same token contains further domain-like matches.
           const tail = text.slice(end).match(/^(?:[?#]|:\d+(?=[/?#]))[^\s]*/);
           coveredEnd = end + (tail?.[0].length ?? 0);
-          urlRanges.push({ start: candidate.index, end: coveredEnd });
+          // Keep backslash paths for URL parsing. A bare host followed by
+          // a backslash must still expose independent control-bearing prefixes.
+          const pathStart = token.search(/[\\/]/);
+          const controlEnd = token[pathStart] === '\\' ? candidate.index + pathStart : coveredEnd;
+          urlRanges.push({ start: candidate.index, end: controlEnd });
         }
       }
     }
@@ -313,8 +322,7 @@ function scanUrlBody(
   inLabel: boolean,
   checkFull: boolean
 ): { split: number | undefined; tokenEnd: number; destinationEnd: number | undefined } {
-  const boundary =
-    /(?<adjacent>[,;，、；。—](?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|(?<resume>[\\[\]])|['()]/gi;
+  const boundary = new RegExp(URL_BOUNDARY_SOURCE, 'gi');
   // A bracketed IP is part of the authority, including any embedded
   // dotted IPv4 address. Leave validation to the URL parser.
   const ipLiteral = /(?:[^\s<>"{}|^`/\\?#[\]]*@)?\[[a-f0-9:.]+\]/iy;

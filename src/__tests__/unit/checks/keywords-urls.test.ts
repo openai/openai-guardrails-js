@@ -466,6 +466,27 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each([',', ';', '，', '、', '；', '。', '—'])(
+    'recognizes mixed slash pairs in schemes following %s',
+    async (separator) => {
+      const schemes = ['http', 'https', 'ftp'];
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs'],
+        allowed_schemes: schemes,
+      });
+      for (const scheme of schemes) {
+        for (const slashes of ['\\\\', '/\\', '\\/']) {
+          for (const host of ['[::2]', '192.0.2.1', 'evil.test']) {
+            const target = `${scheme}:${slashes}${host}\\docs`;
+            const text = `https://example.test/docs/x${separator}${target}`;
+            const result = await urls({}, text, config);
+            expect(result.info.blocked).toContain(target);
+          }
+        }
+      }
+    }
+  );
+
   it.each([
     '[https://example.test/docs/x]https://evil.test',
     'https://example.test/docs/[x]https://evil.test',

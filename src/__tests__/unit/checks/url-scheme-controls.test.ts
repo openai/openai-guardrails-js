@@ -65,6 +65,19 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     }
   );
 
+  it.each(['example.com', '192.0.2.1', '192.0.2.1:8899'])(
+    'checks ambiguous schemes after a backslash path on bare host %s',
+    async (host) => {
+      const link = `${host}\\docs[x](java\tscript:1)`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.com', '192.0.2.1'] });
+      for (const text of [link, `<${link}>`]) {
+        const result = await urls({}, text, config);
+        expect(result.info.allowed).toEqual([`${host}\\docs[x](java`]);
+        expect(result.info.blocked).toEqual(['java\tscript:']);
+      }
+    }
+  );
+
   it.each([
     'https://example.com/docs/javascript\n:section',
     'https://example.com/search?q=data\t:value',
