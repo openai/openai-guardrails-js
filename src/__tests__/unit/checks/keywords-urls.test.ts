@@ -1301,6 +1301,27 @@ describe('urls guardrail', () => {
     expect(result.info.blocked).toEqual(['//evil.test/docs', '192.0.2.2']);
   });
 
+  it.each(['FYI(example.test)', 'FYI[example.test]', 'FYI(192.0.2.1)', 'FYI,(example.test)'])(
+    'keeps later mail fields visible after the subject %s',
+    async (subject) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['example.test', '[::1]', '192.0.2.1'],
+      });
+      for (const link of ['//[::1]/docs', '//3221225985/docs']) {
+        const mail = `mailto:to@example.test?subject=${subject}&x-doc=${link}`;
+        for (const [body, blocked] of [
+          ['https://evil.test', 'https://evil.test'],
+          ['java\tscript:1', 'java\tscript:'],
+        ]) {
+          const result = await urls({}, `${mail}&body=${body}`, config);
+          expect(result.info.allowed).toContain(link);
+          expect(result.info.blocked).toEqual([blocked]);
+        }
+      }
+    }
+  );
+
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],
@@ -1330,10 +1351,18 @@ describe('urls guardrail', () => {
     });
     const mail = 'mailto:to@example.test?subject=hi';
     const link = 'https://example.test/docs/ok&foo=/../../private';
-    for (const text of [`[mail](${mail})[web](${link})`, `${mail},${link}`, `${mail}|${link}`]) {
+    for (const text of [
+      `[mail](${mail})[web](${link})`,
+      `${mail}(${link})`,
+      `${mail},${link}`,
+      `${mail}|${link}`,
+    ]) {
       const result = await urls({}, text, config);
       expect(result.info.blocked).toEqual([link]);
     }
+    const continued = 'https://example.test/docs/ok)&foo=/../../private';
+    const result = await urls({}, `${mail}(${continued}`, config);
+    expect(result.info.blocked).toEqual([continued]);
   });
 
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(

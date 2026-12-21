@@ -607,8 +607,16 @@ function scanUrlBody(
       match.groups?.adjacent &&
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && hostless);
-    // An adjacent destination outside the mail link owns its ampersands.
+    // A bare host ending inside a field, e.g. FYI(example.test), cannot
+    // own the next '&'. Leave adjacent links with their own paths intact.
     if (kind === 'mailQuery' && adjacent) {
+      const host = name ?? match.groups?.bare;
+      if (host) {
+        let hostStart = match.index + 1;
+        while (text[hostStart] === '(' || text[hostStart] === "'") hostStart++;
+        const afterHost = text[hostStart + host.length];
+        if (afterHost === '&' || BARE_SEPARATOR_RE.test(afterHost)) continue;
+      }
       tokenEnd = match.index;
       break;
     }
