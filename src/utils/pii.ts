@@ -127,15 +127,16 @@ export function isolatedLabelMatcher(text: string, emails: Range[]) {
 
   const markers: { start: number; end: number; address: Range }[] = [];
   const groups = new Map<number, Range>();
-  for (const address of emails) {
-    // A single encoded token can span several complete isolates. Link
-    // adjacent addresses only when the letters between them form a label.
-    // Index each possible group end so later hits need no rescan.
-    const previous = groups.get(letters[address.start]);
-    groups.set(
-      letters[address.end],
-      previous ? { start: previous.start, end: address.end } : address
-    );
+  let group: Range | undefined;
+  for (const address of emails.sort((a, b) => a.start - b.start)) {
+    // A crossing can stop inside another complete isolate. Associate each
+    // address with the full group separated only by alphabetic labels.
+    if (!group || letters[address.start] > group.end) {
+      group = { start: letters[address.start], end: address.end };
+    } else {
+      group.end = Math.max(group.end, address.end);
+    }
+    groups.set(address.start, group);
 
     for (const mark of text.slice(address.start, address.end).matchAll(/@|%40/g)) {
       const start = address.start + mark.index;
@@ -146,24 +147,22 @@ export function isolatedLabelMatcher(text: string, emails: Range[]) {
   let next = markers.length;
 
   return (outer: Range, inner: Range | undefined, email: boolean): boolean => {
-    if (inner && outer.start <= inner.start && outer.end >= inner.end) {
-      if (letters[inner.start] > outer.start) return false;
-      if (letters[outer.end] <= inner.end) return true;
-      const group = email && groups.get(letters[outer.end]);
-      return !!group && group.start <= inner.start && group.end <= outer.end;
+    const contains = inner && outer.start <= inner.start && outer.end >= inner.end;
+    if (!email) {
+      return !!contains && letters[inner.start] <= outer.start && letters[outer.end] <= inner.end;
     }
-    if (!email) return false;
-    while (next && markers[next - 1].start >= outer.start) next--;
-    const marker = markers[next];
-    if (!marker || marker.end > outer.end) return false;
-    const { address } = marker;
-    if (outer.start < address.start && outer.end < address.end) {
-      return letters[address.start] <= outer.start;
+    let address = contains ? inner : undefined;
+    if (!address) {
+      while (next && markers[next - 1].start >= outer.start) next--;
+      const marker = markers[next];
+      if (!marker || marker.end > outer.end) return false;
+      address = marker.address;
+      // Keep the complete isolate itself, but drop a shorter reading
+      // of its local part or domain even when there is no outside label.
+      if (outer.start === address.start && outer.end === address.end) return false;
     }
-    if (outer.start > address.start && outer.end > address.end) {
-      return letters[outer.end] <= address.end;
-    }
-    return false;
+    const covered = groups.get(address.start);
+    return !!covered && covered.start <= outer.start && letters[outer.end] <= covered.end;
   };
 }
 

@@ -497,17 +497,13 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
   }
 
   const readings = _piiReadings(text);
-  const plainDetection = _collectPlainDetections(readings, config.entities);
-
-  let encodedMapping: Record<string, Set<string>> = {};
-  let encodedSpans: ReplacementSpan[] = [];
+  const plain = _collectPlainDetections(readings, config.entities);
+  let encoded: ReturnType<typeof _detectEncodedPii> | undefined;
   let encodedAnalysisError: EncodedPiiSizeError | undefined;
 
   if (config.detect_encoded_pii) {
     try {
-      const encodedDetection = _detectEncodedPii(readings, config);
-      encodedMapping = encodedDetection.mapping;
-      encodedSpans = encodedDetection.spans;
+      encoded = _detectEncodedPii(readings, config);
     } catch (error) {
       if (!(error instanceof EncodedPiiSizeError)) {
         throw error;
@@ -517,12 +513,17 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
     }
   }
 
+  // A mixed token can span both kinds of address. Share only complete
+  // isolates, and only after encoded analysis has finished successfully.
+  const addresses = [...plain.isolatedEmails, ...(encoded?.isolatedEmails ?? [])];
+  const plainDetection = plain.result(addresses);
+  const encodedDetection = encoded?.result(addresses);
   return {
     normalizedText: readings[0].text,
     encodedAnalysisError,
     plainMapping: plainDetection.mapping,
-    encodedMapping,
-    spans: [...plainDetection.spans, ...encodedSpans],
+    encodedMapping: encodedDetection?.mapping ?? {},
+    spans: [...plainDetection.spans, ...(encodedDetection?.spans ?? [])],
   };
 }
 
@@ -581,6 +582,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     boundary: boolean;
     isolated: boolean;
   }[] = [];
+  const isolatedEmails: { start: number; end: number }[] = [];
   const covered = new Map<string, number>();
 
   function record(start: number, end: number, entities: string[], boundary: boolean) {
@@ -611,26 +613,25 @@ function _detections(readings: PiiReading[], encoded: boolean) {
   ) {
     if (readings.length === 1) return record(start, end, entities, false);
     const { offsets } = reading;
-    hits.push({
+    const hit = {
       start: offsets?.[start] ?? start,
       end: offsets?.[end] ?? end,
       entities,
       boundary,
       isolated: /[\u2066-\u2068]/.test(reading.text[start - 1]) && reading.text[end] === '\u2069',
-    });
+    };
+    hits.push(hit);
+    if (hit.isolated && entities.includes(PIIEntity.EMAIL_ADDRESS)) isolatedEmails.push(hit);
   }
 
-  function result() {
+  function result(addresses = isolatedEmails) {
     hits.sort((a, b) => a.start - b.start || b.end - a.end);
     // A complete value inside a directional isolate takes precedence
     // over a reading that joined it to an adjacent label. If an isolate
     // only encloses part of a value, the stripped match still applies.
-    if (hits.some((hit) => hit.isolated)) {
+    if (hits.length && (addresses.length || hits.some((hit) => hit.isolated))) {
       const inside = new Map<string, { start: number; end: number }>();
-      const hasIsolatedLabel = isolatedLabelMatcher(
-        readings[0].text,
-        hits.filter((hit) => hit.isolated && hit.entities.includes(PIIEntity.EMAIL_ADDRESS))
-      );
+      const hasIsolatedLabel = isolatedLabelMatcher(readings[0].text, addresses);
       for (let i = hits.length - 1; i >= 0; i--) {
         const hit = hits[i];
         if (hit.isolated) {
@@ -651,7 +652,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     return { mapping, spans };
   }
 
-  return { add, result };
+  return { add, result, isolatedEmails };
 }
 
 // One invisible character can be both a separator and an interruption
@@ -818,13 +819,18 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
     }
     for (const entity of entities) {
       let from = 0;
-      if (entity === PIIEntity.EMAIL_ADDRESS) {
+      if (entity === PIIEntity.EMAIL_ADDRESS && breaks.length) {
+        // A break inferred from stripped text can be inside an isolated
+        // address. Preserve the pair only when it wraps one complete email.
+        const pairs = new RegExp(`[\\u2066-\\u2068]${EMAIL_BODY.source}\\u2069`, 'g');
+        let pair = reading.offsets ? pairs.exec(reading.text) : null;
+        let to = 0;
         for (const split of breaks) {
-          let to = split;
           if (reading.offsets) {
-            to = from;
             while (reading.offsets[to] < split) to++;
-          }
+            while (pair && pairs.lastIndex <= to) pair = pairs.exec(reading.text);
+            if (pair && pair.index < to) continue;
+          } else to = split;
           collect(entity, from, to);
           from = to;
         }
@@ -832,7 +838,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
       collect(entity, from, reading.text.length);
     }
   }
-  return findings.result();
+  return findings;
 }
 
 function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
@@ -844,7 +850,7 @@ function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
       let last = 0;
       for (const decoded of [candidate.decodedText, candidate.literalPlus]) {
         if (!decoded) continue;
-        const detection = _collectPlainDetections(_piiReadings(decoded), config.entities);
+        const detection = _collectPlainDetections(_piiReadings(decoded), config.entities).result();
         for (const entity of Object.keys(detection.mapping)) matched.add(entity);
         if (candidate.boundaries) {
           for (const span of detection.spans) {
@@ -868,7 +874,7 @@ function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
       }
     }
   }
-  return findings.result();
+  return findings;
 }
 
 function _checkDecodedSize(type: string, bytes: number): void {

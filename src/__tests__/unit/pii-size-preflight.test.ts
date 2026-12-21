@@ -377,6 +377,70 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     );
   });
 
+  it.each([
+    ['alice@example.co\u200bm', 'bob@example.org'],
+    ['%61%40%62.co', '%63%40%64.c\u200bo'],
+    ['alice@example.org', '%63%40%64.co'],
+    ['%63%40%64.co', 'alice@example.org'],
+    ['a%40b.c\u200bo', 'bo\u200bb@example.org'],
+    ['ali\u200bce@example.org', 'c%4\u200b0d.co'],
+  ])('preserves both complete isolates around %s and %s', async (first, second) => {
+    const text = `To\u2066${first}\u2069or\u2066${second}\u2069`;
+    const token = (address: string) =>
+      address.includes('%') ? '<EMAIL_ADDRESS_ENCODED>' : '<EMAIL_ADDRESS>';
+    const values = [first, second].map((address) => address.replace('\u200b', ''));
+    // Plain values are reported before encoded values.
+    if (first.includes('%') && !second.includes('%')) values.reverse();
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: values });
+    expect(result.info.checked_text).toBe(
+      `To\u2066${token(first)}\u2069or\u2066${token(second)}\u2069`
+    );
+    expect(client.applyPreflightModifications(text, [result])).toBe(
+      'To\u2066<EMAIL_ADDRESS>\u2069or\u2066<EMAIL_ADDRESS>\u2069'
+    );
+  });
+
+  it('reports only the full domain when the first isolate has no label', async () => {
+    const text = '\u2066alice@example.co\u200bm\u2069or\u2067bob@example.org\u2069';
+    const result = await pii({}, text, config);
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: ['alice@example.com', 'bob@example.org'],
+    });
+    expect(result.info.checked_text).toBe(
+      '\u2066<EMAIL_ADDRESS>\u2069or\u2067<EMAIL_ADDRESS>\u2069'
+    );
+    expect(client.applyPreflightModifications(text, [result])).toBe(result.info.checked_text);
+  });
+
+  it('keeps separate addresses within a single isolate', async () => {
+    const text = '\u2066alice@example.org\u2063bob@private.example\u2069';
+    const result = await pii({}, text, config);
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: ['alice@example.org', 'bob@private.example'],
+    });
+    expect(result.info.checked_text).toBe('\u2066<EMAIL_ADDRESS>\u2063<EMAIL_ADDRESS>\u2069');
+    expect(client.applyPreflightModifications(text, [result])).toBe(result.info.checked_text);
+  });
+
+  it('uses only plain findings when encoded analysis is disabled or incomplete', async () => {
+    const text = 'To\u2066alice@example.org\u2069or\u2066%63%40%64.co\u2069';
+    const masked = 'To\u2066<EMAIL_ADDRESS>\u2069or\u2066%63%40%64.co\u2069';
+    const plain = await pii({}, text, { ...config, detect_encoded_pii: false });
+    expect(plain.tripwireTriggered).toBe(block);
+    expect(plain.info.detected_entities).toEqual({ EMAIL_ADDRESS: ['alice@example.org'] });
+    expect(plain.info.checked_text).toBe(masked);
+    expect(client.applyPreflightModifications(text, [plain])).toBe(masked);
+
+    const oversized = '%78'.repeat(10_001);
+    const incomplete = await pii({}, `${text} ${oversized}`, config);
+    expect(incomplete.tripwireTriggered).toBe(true);
+    expect(incomplete.info.encoded_analysis_incomplete).toBe(true);
+    expect(incomplete.info.detected_entities).toEqual(plain.info.detected_entities);
+    expect(incomplete.info.checked_text).toBe(`${masked} ${oversized}`);
+  });
+
   it.each(['or3', 'or+'])(
     'keeps the full mask when %s extends an isolated address',
     async (between) => {
