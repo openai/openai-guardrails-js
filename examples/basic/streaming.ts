@@ -128,8 +128,13 @@ async function processInput(
  * Simple REPL loop: read from stdin, process, and stream results.
  */
 async function main(): Promise<void> {
-  // Initialize GuardrailsOpenAI with the pipeline configuration
-  const guardrailsClient = await GuardrailsOpenAI.create(PIPELINE_CONFIG);
+  // Stop the turn if a check fails, including when a model returns an invalid decision.
+  const raiseGuardrailErrors = true;
+  const guardrailsClient = await GuardrailsOpenAI.create(
+    PIPELINE_CONFIG,
+    undefined,
+    raiseGuardrailErrors
+  );
 
   let responseId: string | null = null;
 
