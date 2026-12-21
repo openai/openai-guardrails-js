@@ -436,6 +436,33 @@ describe('secret key guardrail', () => {
   );
 
   it.each(['balanced', 'permissive'] as const)(
+    'retains short numeric values in fragment assignments in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const digits of ['1', '123456', '12345678']) {
+        const key = `token-${digits}`;
+        for (const [suffix, other] of [
+          [`#access_token=reset-${key}`, 'my-token-654321.txt'],
+          [`?file=my-api-reference.md#id=reset-${key}`, 'my-token-654321.txt'],
+          [`#id=reset-token-654321&access_token=reset-${key}&page=1`, '<SECRET>'],
+        ]) {
+          const input = `https://example.org/download${suffix} my-${key}.txt my-token-654321.txt my-api-reference.md`;
+          const result = await secretKeysCheck({}, input, config);
+          expect(result.tripwireTriggered).toBe(true);
+          expect(result.info.masked_text).toBe(`<SECRET> <SECRET> ${other} my-api-reference.md`);
+          const plainTextError = await checkPlainText(input, {
+            guardrails: [{ name: 'Secret Keys', config }],
+          }).catch((err: unknown) => err);
+          expect(plainTextError).toBeInstanceOf(Error);
+          for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+            expect(JSON.stringify(data)).not.toContain(key);
+          }
+        }
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
     'still detects keys at the start of emphasized URL components in %s mode',
     async (threshold) => {
       for (const url of [

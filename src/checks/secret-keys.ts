@@ -366,7 +366,11 @@ function collectCredentials(
             queryStart !== -1 &&
             index > queryStart &&
             (fragmentStart === -1 || index < fragmentStart);
-          if (!found || !inQuery || hasAllowedExtension(part)) continue;
+          // In a flagged URL, fragment assignments carry values like query
+          // parameters. Leave ordinary named anchors and filenames alone.
+          const fragmentValue =
+            fragmentStart !== -1 && index > fragmentStart && urlText[index - 1] === '=';
+          if (!found || !(inQuery || fragmentValue) || hasAllowedExtension(part)) continue;
         }
         let end = 0;
         let retained = false;
