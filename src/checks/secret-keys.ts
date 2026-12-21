@@ -251,15 +251,14 @@ function collectCredentials(
   // A filename in the query must not exempt a key in the path. Check the
   // whole URL once and retain every embedded value for repeat masking.
   if (urlForms && KEY_PREFIX.test(candidate) && (found || looksRandom(candidate, cfg))) {
-    // Joining a fragment can restore a split prefix. Only consider new prefixes
-    // across that boundary, so an ordinary path plus an anchor stays exempt.
-    let boundaries: Uint8Array | undefined;
-    if (!urlForms.has(candidate)) {
-      boundaries = new Uint8Array(candidate.length);
+    const original = variants[0];
+    const joinedFragment = !urlForms.has(candidate);
+    let originalOffsets: Uint32Array | undefined;
+    if (variants.length > 1) {
+      originalOffsets = new Uint32Array(candidate.length);
       let offset = 0;
-      for (const char of variants[0]) {
-        if (char === '#') boundaries[offset] = 1;
-        else if (char !== '*') offset += char.length;
+      for (let i = 0; i < original.length; i++) {
+        if (original[i] !== '#' && original[i] !== '*') originalOffsets[offset++] = i;
       }
       urlForms.add(candidate);
     }
@@ -270,12 +269,23 @@ function collectCredentials(
         let end = 0;
         for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
           const afterPrefix = start + prefix.length;
-          if (
-            boundaries &&
-            urlText === candidate &&
-            !boundaries.subarray(index + start + 1, index + afterPrefix).includes(1)
-          ) {
-            continue;
+          if (originalOffsets && urlText === candidate) {
+            const rawStart = originalOffsets[index + start];
+            const rawEnd = originalOffsets[index + afterPrefix - 1] + 1;
+            const split = rawEnd - rawStart > prefix.length;
+            const crossesFragment = split && original.slice(rawStart, rawEnd).includes('#');
+            if (split && (found || !joinedFragment || crossesFragment)) {
+              // Joining a split prefix can also erase the next separator.
+              // These original tails cannot overlap because each stops at
+              // the first marker, including one inside the next split prefix.
+              KEY_TAIL.lastIndex = rawEnd;
+              KEY_TAIL.test(original);
+              if (KEY_TAIL.lastIndex > rawEnd) {
+                rememberValue(credentials, prefix + original.slice(rawEnd, KEY_TAIL.lastIndex));
+              }
+            }
+            // Keep ordinary paths plus anchors exempt unless a prefix spans #.
+            if (joinedFragment && !crossesFragment) continue;
           }
 
           // An incidental prefix (as in "task-token-...") may precede the

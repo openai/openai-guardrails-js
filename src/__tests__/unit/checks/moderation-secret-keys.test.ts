@@ -322,6 +322,11 @@ describe('secret key guardrail', () => {
         'https://example.org/reset-token-34ac02,reset-token-68ad03',
         'https://example.org/reset-token-34ac02*reset-token-68ad03',
         'https://example.org/reset-to*ken-34ac02,reset-to*ken-68ad03',
+        'https://example.org/reset-to#ken-34ac02*reset-token-68ad03',
+        'https://example.org/reset-to*ken-34ac02#reset-token-68ad03',
+        'https://example.org/reset-to#ken-34ac02#reset-token-68ad03',
+        'https://example.org/reset-to*ken-34ac02*reset-token-68ad03',
+        'https://example.org/reset-to**#ken-34ac02##*reset-to#*ken-68ad03',
         'https://reset-token-34ac02:reset-token-68ad03@example.org',
       ]) {
         const input = `${url} my-token-34ac02.txt my-token-68ad03.txt`;
