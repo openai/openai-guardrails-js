@@ -464,13 +464,19 @@ export async function runLLM<TOutput extends ZodTypeAny>(
       response_format: { type: 'json_object' },
     };
 
-    // GPT-6 reasoning requests require the model's default sampling settings.
-    if (!/^gpt-6(?:[.-]|$)/.test(model)) {
+    const sendSafetyIdentifier = supportsSafetyIdentifier(client);
+    const isOpenAIChatAlias =
+      model === 'chat-latest' &&
+      sendSafetyIdentifier &&
+      client.baseURL?.replace(/\/$/, '') === 'https://api.openai.com/v1';
+
+    // The moving Chat alias can also require the default sampling settings.
+    if (!isOpenAIChatAlias && !/^gpt-6(?:[.-]|$)/.test(model)) {
       params.temperature = model.includes('gpt-5') ? 1 : 0;
     }
 
     // Only include safety_identifier for official OpenAI API (not Azure or local providers)
-    if (supportsSafetyIdentifier(client)) {
+    if (sendSafetyIdentifier) {
       params.safety_identifier = SAFETY_IDENTIFIER;
 
       // Limit schema enforcement to the GPT-4.1 family and our standard outputs.

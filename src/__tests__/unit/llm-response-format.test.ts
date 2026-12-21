@@ -100,7 +100,7 @@ describe('Jailbreak response format', () => {
     expect(result.info.reason).toBe('Analysis.');
   });
 
-  it.each(['gpt-6-luna', 'gpt-6.2-sol'])(
+  it.each(['gpt-6-luna', 'gpt-6.2-sol', 'chat-latest'])(
     'omits the unsupported temperature for %s',
     async (model) => {
       const client = new OpenAI({ apiKey: 'test-key' });
@@ -119,6 +119,13 @@ describe('Jailbreak response format', () => {
       expect(result.tripwireTriggered).toBe(true);
     }
   );
+
+  it('keeps the temperature for a custom deployment named chat-latest', async () => {
+    const client = new OpenAI({ apiKey: 'test-key', baseURL: 'https://example.invalid/v1' });
+    const create = mockCompletion(client, '{"flagged":false,"confidence":0.1}');
+    await jailbreak({ guardrailLlm: client }, 'Example', LLMConfig.parse({ model: 'chat-latest' }));
+    expect(create.mock.calls[0][0].temperature).toBe(0);
+  });
 
   it.each([
     ['gpt-5.6-terra', 1],
