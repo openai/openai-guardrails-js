@@ -611,6 +611,8 @@ function scanUrlBody(
   const field = /\[[\w.-]*\]/y;
   let fieldsEnd = 0;
   let authorityCursor = contentStart;
+  let pathCursor = contentStart;
+  let inSlashPath = false;
   let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
@@ -666,9 +668,32 @@ function scanUrlBody(
       tokenEnd = match.index;
       break;
     }
+    const name = match.groups?.wrappedBare;
+    // As in bare paths, array[logo.png] is one segment. Only a closed
+    // dotted name attached to a segment can qualify. Keep numeric IPs
+    // and Markdown labels before a destination independently visible.
+    let bracketedName = false;
+    if (
+      match[0] === '[' &&
+      name &&
+      /[a-z]$/i.test(name) &&
+      text[match.index + name.length + 1] === ']' &&
+      text[match.index + name.length + 2] !== '(' &&
+      /[\w-]/.test(text[match.index - 1]) &&
+      kind === 'url' &&
+      text.startsWith('//', contentStart - 2) &&
+      adjacentEnds.length === 0
+    ) {
+      // Advance once through the path and stop at a query, fragment or backslash.
+      while (pathCursor < match.index && !/[\\?#]/.test(text[pathCursor])) {
+        if (text[pathCursor] === '/') inSlashPath = true;
+        pathCursor++;
+      }
+      bracketedName = inSlashPath && pathCursor === match.index;
+      if (bracketedName) containedNames?.add(match.index + 1);
+    }
     // A word-internal apostrophe can precede a dotted filename suffix.
     // The authority can end at a path, query or fragment.
-    const name = match.groups?.wrappedBare;
     if (match[0] === "'" && name && /^[a-z]/i.test(name) && /[a-z]/i.test(text[match.index - 1])) {
       while (authorityCursor < match.index && !/[\\/?#]/.test(text[authorityCursor])) {
         authorityCursor++;
@@ -685,6 +710,7 @@ function scanUrlBody(
     // are content rather than separate links.
     const adjacent =
       match.groups?.adjacent &&
+      !bracketedName &&
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && hostless);
     if (match.index === resume || URL_RESUME_RE.test(match[0]) || adjacent) {

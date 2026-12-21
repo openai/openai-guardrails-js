@@ -569,6 +569,40 @@ describe('urls guardrail', () => {
     expect(result.tripwireTriggered).toBe(false);
   });
 
+  it.each(['https://example.test', '//example.test', 'https://[::1]'])(
+    'keeps a bracketed filename inside a slash path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
+      const link = `${host}/docs/array[logo.png]`;
+      for (const text of [link, `<a href="${link}">image</a>`]) {
+        const result = await urls({}, text, config);
+        expect(result.info.detected).toEqual([link]);
+        expect(result.tripwireTriggered).toBe(false);
+      }
+      const outside = `${link}/../../private`;
+      const result = await urls({}, outside, config);
+      expect(result.info.blocked).toEqual([outside]);
+    }
+  );
+
+  it.each([
+    'https://example.test/docs/array[logo.png][evil.test]',
+    'https://example.test/docs/array/[evil.test]',
+    'https://example.test/docs/array[evil.test](/relative)',
+    'https://example.test/docs/array[evil.test:443]',
+    'https://example.test/docs\\array[evil.test]',
+    '//example.test/docs?value=array[evil.test]',
+    '//example.test/docs#array[evil.test]',
+    'mailto:user@example.test?body=https://example.test/docs/array[evil.test]',
+  ])('keeps a separate bracketed host visible in %s', async (text) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test/docs'],
+      allowed_schemes: ['mailto', 'https'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
     'checks traversal past path punctuation on %s',
     async (host) => {
