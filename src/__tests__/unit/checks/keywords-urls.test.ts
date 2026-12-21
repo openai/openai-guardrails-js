@@ -599,6 +599,9 @@ describe('urls guardrail', () => {
         '/x[0]/logo.png',
         '?images[]=logo.png',
         '?filter[user.name]=alice',
+        '?filter[user.email][eq]=alice',
+        '?filter[user.name][]=alice',
+        '?filter[][user.name][user.email]=alice',
         '?file=[logo.png]',
         '/x[0]?file=[logo.png]&filter[user.name]=alice',
         '/{user}/logo.png',
@@ -619,14 +622,25 @@ describe('urls guardrail', () => {
     'checks links immediately after a bracketed query field on %s',
     async (host) => {
       const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
-      const link = `${host}/docs?filter[user.name]=[192.0.2.2]`;
-      for (const target of ['evil.test', 'https://evil.test']) {
-        const result = await urls({}, `${link}[${target}]`, config);
-        expect(result.info.allowed).toContain(link);
-        expect(result.info.blocked).toEqual([target]);
+      for (const key of ['[user.name]', '[user.name][eq]', '[user.name][]']) {
+        const link = `${host}/docs?filter${key}=[192.0.2.2]`;
+        for (const target of ['evil.test', 'https://evil.test']) {
+          const result = await urls({}, `${link}[${target}]`, config);
+          expect(result.info.allowed).toContain(link);
+          expect(result.info.blocked).toEqual([target]);
+        }
       }
     }
   );
+
+  it('checks the next host after long bracket chains with and without an assignment', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const prefix = `https://example.test/docs?filter${'[]'.repeat(20000)}`;
+    for (const suffix of ['', '[user.email][eq]=alice']) {
+      const result = await urls({}, `${prefix}${suffix}[evil.test]`, config);
+      expect(result.info.blocked).toEqual(['evil.test']);
+    }
+  });
 
   it.each(['example.test', 'https://example.test'])(
     'checks a separate mail query after a path on %s',

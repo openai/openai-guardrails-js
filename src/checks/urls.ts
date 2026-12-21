@@ -484,7 +484,8 @@ function scanUrlBody(
   );
   let brackets = 0;
   let inQuery = false;
-  const field = /\[[\w.-]+\]/y;
+  const field = /\[[\w.-]*\]/y;
+  let fieldsEnd = 0;
   let labelStart: number | undefined;
   let parentheses = 0;
   let split: number | undefined;
@@ -505,16 +506,17 @@ function scanUrlBody(
         labelStart = text[match.index - 1] === '!' ? match.index - 1 : match.index;
       }
       brackets++;
-      // Dotted query keys and values such as filter[user.name]=[logo.png]
-      // belong to this URL. Exclude only the field from the bare scans.
-      field.lastIndex = match.index;
-      if (
-        inQuery &&
-        field.test(text) &&
-        (text[match.index - 1] === '=' || text[field.lastIndex] === '=')
-      ) {
-        queryFields.add(match.index + 1);
-        continue;
+      if (inQuery) {
+        // Read a chain such as [user.name][eq] once, even if it has no '='.
+        // Only the first bracket after '=' belongs to the value.
+        if (match.index >= fieldsEnd) {
+          field.lastIndex = match.index;
+          while (field.test(text)) fieldsEnd = field.lastIndex;
+        }
+        if (match.index < fieldsEnd && (text[fieldsEnd] === '=' || text[match.index - 1] === '=')) {
+          if (text[match.index + 1] !== ']') queryFields.add(match.index + 1);
+          continue;
+        }
       }
     }
     if (match[0] === ']') brackets--;
