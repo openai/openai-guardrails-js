@@ -298,6 +298,15 @@ const KNOWN_BIC_REGEX = new RegExp(
   'g'
 );
 
+const EMAIL_BODY = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const SSN_BODY = /\d{3}-\d{2}-\d{4}|\d{9}/;
+
+// Consume a failed local part as one unit even when checking the original
+// word boundary separately after removing invisible characters.
+function _emailPattern(boundary: string): RegExp {
+  return new RegExp(`\\b(?:(${EMAIL_BODY.source}${boundary})|[A-Za-z0-9._%+-]+)`, 'g');
+}
+
 /**
  * Default regex patterns for PII entity types.
  */
@@ -308,14 +317,12 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
     { regex: /\b(0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])[/-](19|20)\d{2}\b/g },
   ],
   [PIIEntity.EMAIL_ADDRESS]: [
-    // On failure consume the whole local-part run without emitting a capture.
-    // Every later word boundary in this run would retry the same @ and domain.
     {
-      regex: /\b(?:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)|[A-Za-z0-9._%+-]+)/g,
+      regex: _emailPattern('\\b'),
       group: 1,
     },
     {
-      regex: /(?<=[?&=/])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+      regex: new RegExp(`(?<=[?&=/])${EMAIL_BODY.source}`, 'g'),
     },
   ],
   [PIIEntity.IBAN_CODE]: [{ regex: /\b[A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7}([A-Z0-9]?){0,16}\b/g }],
@@ -354,7 +361,7 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
   [PIIEntity.US_DRIVER_LICENSE]: [{ regex: /\b[A-Z]\d{7}\b/g }],
   [PIIEntity.US_ITIN]: [{ regex: /\b9\d{2}-\d{2}-\d{4}\b/g }],
   [PIIEntity.US_PASSPORT]: [{ regex: /\b[A-Z]\d{8}\b/g }],
-  [PIIEntity.US_SSN]: [{ regex: /\b\d{3}-\d{2}-\d{4}\b|\b\d{9}\b/g }],
+  [PIIEntity.US_SSN]: [{ regex: new RegExp(`\\b(?:${SSN_BODY.source})\\b`, 'g') }],
 
   // UK
   [PIIEntity.UK_NHS]: [{ regex: /\b\d{3} \d{3} \d{4}\b/g }],
@@ -485,6 +492,7 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
 interface PiiReading {
   text: string;
   offsets?: Uint32Array;
+  boundaries?: Uint8Array;
 }
 
 // Removing invisible characters can also remove a word boundary, for
@@ -512,7 +520,12 @@ function _piiReadings(text: string): PiiReading[] {
     for (const match of alternate.matchAll(/\p{Default_Ignorable_Code_Point}/gu)) {
       offsets.fill(1, match.index + 1, match.index + 1 + match[0].length);
     }
-    for (let i = 1; i < offsets.length; i++) offsets[i] = offsets[i - 1] + 1 - offsets[i];
+    const boundaries = alternate === raw ? new Uint8Array(normalized.length + 1) : undefined;
+    for (let i = 1; i < offsets.length; i++) {
+      if (boundaries && offsets[i]) boundaries[offsets[i - 1]] = 1;
+      offsets[i] = offsets[i - 1] + 1 - offsets[i];
+    }
+    if (boundaries) readings[0].boundaries = boundaries;
     readings.push({ text: alternate, offsets });
   }
   return readings;
@@ -524,7 +537,13 @@ function _piiReadings(text: string): PiiReading[] {
 function _detections(readings: PiiReading[], encoded: boolean) {
   const mapping: Record<string, Set<string>> = {};
   const spans: ReplacementSpan[] = [];
-  const hits: { start: number; end: number; entities: string[]; boundary: boolean }[] = [];
+  const hits: {
+    start: number;
+    end: number;
+    entities: string[];
+    boundary: boolean;
+    isolated: boolean;
+  }[] = [];
   const covered = new Map<string, number>();
 
   function record(start: number, end: number, entities: string[], boundary: boolean) {
@@ -546,21 +565,44 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     }
   }
 
-  function add(reading: PiiReading, start: number, end: number, entities: string[]) {
+  function add(
+    reading: PiiReading,
+    start: number,
+    end: number,
+    entities: string[],
+    boundary = !!reading.offsets
+  ) {
     if (readings.length === 1) return record(start, end, entities, false);
     const { offsets } = reading;
     hits.push({
       start: offsets?.[start] ?? start,
       end: offsets?.[end] ?? end,
       entities,
-      boundary: !!offsets,
+      boundary,
+      isolated: /[\u2066-\u2068]/.test(reading.text[start - 1]) && reading.text[end] === '\u2069',
     });
   }
 
   function result() {
+    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+    // A complete value inside a directional isolate takes precedence
+    // over a reading that joined it to an adjacent label. If an isolate
+    // only encloses part of a value, the stripped match still applies.
+    if (hits.some((hit) => hit.isolated)) {
+      const inside = new Map<string, number>();
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const hit = hits[i];
+        if (hit.isolated) {
+          for (const entity of hit.entities) inside.set(entity, hit.end);
+        } else {
+          hit.entities = hit.entities.filter(
+            (entity) => (inside.get(entity) ?? Infinity) > hit.end
+          );
+        }
+      }
+    }
     // Visit containing spans first so a single end offset per entity
     // tells us whether a boundary reading is entirely covered.
-    hits.sort((a, b) => a.start - b.start || b.end - a.end);
     for (const { start, end, entities, boundary } of hits) {
       record(start, end, entities, boundary);
     }
@@ -568,6 +610,38 @@ function _detections(readings: PiiReading[], encoded: boolean) {
   }
 
   return { add, result };
+}
+
+// One invisible character can be both a separator and an interruption
+// inside the same value. Check the stripped body using boundary positions
+// in the original, without trying each combination of retained controls.
+function* _boundaryMatches(
+  { text, boundaries }: PiiReading,
+  entity: PIIEntity
+): Generator<[number, number]> {
+  if (!boundaries) return;
+  if (entity === PIIEntity.US_SSN) {
+    // These bodies are fixed-length. Look ahead so a run of digits can
+    // still have an eligible start after an ineligible one.
+    for (const match of text.matchAll(new RegExp(`(?=(${SSN_BODY.source}))`, 'g'))) {
+      const start = match.index;
+      const end = start + match[1].length;
+      if (!boundaries[start] && !boundaries[end]) continue;
+      if (start && !boundaries[start] && /\w/.test(text[start - 1])) continue;
+      if (end < text.length && !boundaries[end] && /\w/.test(text[end])) continue;
+      yield [start, end];
+    }
+  } else if (entity === PIIEntity.EMAIL_ADDRESS) {
+    for (const match of text.matchAll(_emailPattern(''))) {
+      if (!match[1]) continue;
+      // A following word or number can hide the end of the TLD. Examine
+      // this suffix once, keeping at least two letters after the dot.
+      const minimum = match.index + match[1].lastIndexOf('.') + 3;
+      let end = match.index + match[1].length;
+      while (end >= minimum && !boundaries[end]) end--;
+      if (end >= minimum) yield [match.index, end];
+    }
+  }
 }
 
 function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) {
@@ -591,6 +665,9 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
           seen.add(key);
           findings.add(reading, start, end, [entity]);
         }
+      }
+      for (const [start, end] of _boundaryMatches(reading, entity)) {
+        findings.add(reading, start, end, [entity], true);
       }
     }
   }
@@ -960,7 +1037,12 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   // byte. Malformed escapes delimit candidates.
   const percentEscape = /%[0-9A-Fa-f]{2}/y;
   const literal = /[A-Za-z0-9._@+-]+/y;
-  const componentLiteral = /[A-Za-z0-9._@+!~*'()-]+/y;
+  // A path segment can contain any RFC 3986 pchar, including & and =.
+  // In a query those delimit keys and values, while / can be literal.
+  const componentLiteral = /[A-Za-z0-9._@+!~*'():$,;-]+/y;
+  const pathLiteral = /[A-Za-z0-9._@+!~*'():$,;&=[\]|-]+/y;
+  const queryLiteral = /[A-Za-z0-9._@+!~*'():$,;?/[\]|-]+/y;
+  const valueLiteral = /[A-Za-z0-9._@+!~*'():$,;?/=[\]|-]+/y;
   function scan(start: number, characters: RegExp) {
     let i = start;
     let escapes = 0;
@@ -984,7 +1066,12 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   }
   for (let i = 0; i < text.length; ) {
     const start = i;
-    const { end, escapes } = scan(start, componentLiteral);
+    const previous = text[start - 1];
+    let characters = componentLiteral;
+    if (previous === '/') characters = pathLiteral;
+    if (/[?&]/.test(previous)) characters = queryLiteral;
+    if (previous === '=') characters = valueLiteral;
+    const { end, escapes } = scan(start, characters);
     i = end + 1;
     if (!escapes) continue;
     // encodeURIComponent and URLSearchParams can leave ! ~ * ' ( ) unescaped.

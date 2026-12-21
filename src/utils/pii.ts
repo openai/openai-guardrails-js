@@ -97,10 +97,48 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
   return accepted;
 }
 
-export function maskPii(text: string, normalized: string, spans: ReplacementSpan[]): string {
+// A longer detected literal elsewhere in the message can coincide with
+// the label plus the isolated value. Recover the complete inner mapping
+// before overlap selection, keeping every other entity's candidates.
+function isolateMappings(text: string, spans: ReplacementSpan[], mappings: Record<string, string>) {
+  if (!/[\u2066-\u2068]/.test(text)) return spans;
+  const raw = text.normalize('NFKC');
+  const isolated = new Set<ReplacementSpan>();
+  let cursor = 0;
+  let end = 0;
+  for (const match of raw.matchAll(/[\u2066-\u2068]([^\u2066-\u2069]+)\u2069/g)) {
+    const start = end + normalizePii(raw.slice(cursor, match.index)).length;
+    const value = normalizePii(match[1]);
+    end = start + value.length;
+    cursor = match.index + match[0].length;
+    const replacement = mappings[value];
+    if (value && typeof replacement === 'string') {
+      isolated.add({ start, end, replacement, priority: 1 });
+    }
+  }
+  if (!isolated.size) return spans;
+  const inside = new Map<string, number>();
+  return [...isolated, ...spans]
+    .sort((a, b) => b.start - a.start || a.end - b.end)
+    .filter((span) => {
+      if ((inside.get(span.replacement) ?? Infinity) <= span.end) return false;
+      if (isolated.has(span)) inside.set(span.replacement, span.end);
+      return true;
+    });
+}
+
+export function maskPii(
+  text: string,
+  normalized: string,
+  spans: ReplacementSpan[],
+  mappings?: Record<string, string>
+): string {
   if (!spans.length) return text;
 
-  const accepted = selectSpans(normalized, spans);
+  const accepted = selectSpans(
+    normalized,
+    mappings ? isolateMappings(text, spans, mappings) : spans
+  );
   const mapped = sourceSpans(text, normalized, accepted);
   const source = mapped ? text : normalized;
   const chunks: string[] = [];

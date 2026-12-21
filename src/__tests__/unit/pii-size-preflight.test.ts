@@ -159,7 +159,22 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     ['SSN\u200e123-45-\u00ad6789', 'SSN\u200e<US_SSN>', 'US_SSN'],
     ['SSN\u200b123-45-\u00ad6789', 'SSN\u200b<US_SSN>', 'US_SSN'],
     ['SSN\u2063123-45-\u00ad6789', 'SSN\u2063<US_SSN>', 'US_SSN'],
+    ['SSN\u2063123-45-6\u2063789', 'SSN\u2063<US_SSN>', 'US_SSN'],
+    ['SSN\u2063123-4\u20635-6789\u2063ok', 'SSN\u2063<US_SSN>\u2063ok', 'US_SSN'],
     ['alice@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
+    ['alice\u2063@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
+    ['ali\u2063ce@example.org\u2063abc123', '<EMAIL_ADDRESS>\u2063abc123', 'EMAIL_ADDRESS'],
+    [
+      'Email\u2066alice@example.org\u2069, ok',
+      'Email\u2066<EMAIL_ADDRESS>\u2069, ok',
+      'EMAIL_ADDRESS',
+    ],
+    [
+      'Email\u2067ali\u00adce@example.org\u2069next',
+      'Email\u2067<EMAIL_ADDRESS>\u2069next',
+      'EMAIL_ADDRESS',
+    ],
+    ['ali\u2066ce\u2069@example.org', '<EMAIL_ADDRESS>', 'EMAIL_ADDRESS'],
     ['\u2066alice\u00ad@example.org\u2069123', '\u2066<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
     ['\u2066ali\u00adce@example.org\u2069123', '\u2066<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
     ['\u2068ali\u2063ce@example.org\u2069123', '\u2068<EMAIL_ADDRESS>\u2069123', 'EMAIL_ADDRESS'],
@@ -197,6 +212,15 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     expect(client.applyPreflightModifications(text, [result])).toBe(
       'tag\u2066<EMAIL_ADDRESS>\u2069123 ; <EMAIL_ADDRESS>'
     );
+  });
+
+  it('keeps a label even when its merged spelling matches a different address', async () => {
+    const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
+    const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
   });
 });
 

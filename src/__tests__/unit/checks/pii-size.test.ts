@@ -196,6 +196,11 @@ it.each([false, true])(
       const form = new URLSearchParams([[key, '1']]).toString();
       const value = (separator: string) =>
         `${'@'.repeat(5_000)}${separator}${'@'.repeat(bytes - 5_001)}`;
+      const segment = (separator: string) => {
+        const url = new URL('https://example.invalid/');
+        url.pathname = ' '.repeat(5_000) + separator + ' '.repeat(bytes - 5_001);
+        return url.href;
+      };
       return [
         `?${form}`,
         form,
@@ -207,6 +212,11 @@ it.each([false, true])(
         `${path}/rest`,
         `${path}?key=ok`,
         `${path}#fragment`,
+        ...Array.from(':$,;&=', segment),
+        ...Array.from(
+          ':/=',
+          (separator) => `?q=${'%20'.repeat(5_000)}${separator}${'%20'.repeat(bytes - 5_001)}&ok=1`
+        ),
         ...Array.from("!~*'()", (separator) => `?q=${encodeURIComponent(value(separator))}&ok=1`),
         `?${new URLSearchParams({ q: value('*') })}`,
       ];
@@ -228,6 +238,21 @@ it.each([false, true])(
     expect(decode).not.toHaveBeenCalled();
   }
 );
+
+it('counts URL segments, query fields and standalone tokens separately', async () => {
+  const piece = '%20'.repeat(6_000);
+  const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true });
+  for (const text of [
+    `https://example.invalid/${piece}/${piece}?q=${piece}&ok=${piece}`,
+    `/${piece}/${piece}`,
+    `?q=/path/${piece}&ok=${piece}`,
+    `${piece},${piece}`,
+  ]) {
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.checked_text).toBe(text);
+  }
+});
 
 it('preserves URL component separators between independent encoded matches', async () => {
   const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true });
