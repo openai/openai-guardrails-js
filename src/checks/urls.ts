@@ -430,12 +430,13 @@ function scanUrlBody(
   checkFull: boolean
 ): { split: number | undefined; tokenEnd: number; destinationEnd: number | undefined } {
   const boundary = new RegExp(URL_BOUNDARY_SOURCE, 'gi');
-  // A bracketed IP is part of the authority, including any embedded
-  // dotted IPv4 address. Leave validation to the URL parser.
-  const ipLiteral = /(?:[^\s<>"{}|^`/\\?#[\]]*@)?\[[a-f0-9:.]+\]/iy;
+  // Skip only the bracketed IP, including any embedded dotted IPv4.
+  // Potential userinfo before it can contain independent links.
+  const ipLiteral = /(?:[^\s<>"{}|^`/\\?#[\]]*@)?(\[[a-f0-9:.]+\])/iy;
   ipLiteral.lastIndex = contentStart;
-  boundary.lastIndex =
-    text[contentStart - 1] !== ':' && ipLiteral.test(text) ? ipLiteral.lastIndex : contentStart;
+  const authority = text[contentStart - 1] === ':' ? null : ipLiteral.exec(text);
+  const literalStart = authority ? ipLiteral.lastIndex - authority[1].length : undefined;
+  boundary.lastIndex = contentStart;
   const opening = precedingNonSpace(text, start);
   const opener = text[opening];
   // A label outside a quoted or angle-delimited destination cannot close
@@ -457,6 +458,10 @@ function scanUrlBody(
   let destinationEnd: number | undefined;
   let tokenEnd = text.length;
   for (let match = boundary.exec(text); match; match = boundary.exec(text)) {
+    if (match.index === literalStart) {
+      boundary.lastIndex = ipLiteral.lastIndex;
+      continue;
+    }
     if (match[0] === '[') brackets++;
     if (match[0] === ']') brackets--;
     if (match[0] === '(') parentheses++;

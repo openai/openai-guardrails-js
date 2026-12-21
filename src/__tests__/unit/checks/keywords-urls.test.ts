@@ -437,6 +437,35 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each([
+    ['//3221225985', ',', 'data:,hello', 'data:,hello@[::1]'],
+    ['//3221225985', ',', 'mailto:admin', 'mailto:admin'],
+    ['https://example.test', ';', 'mailto:admin', 'mailto:admin'],
+  ])(
+    'checks %s and the adjacent scheme after %s before an IPv6 literal',
+    async (first, separator, second, blocked) => {
+      const link = `${first}${separator}${second}@[::1]`;
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]'], block_userinfo: false });
+      const result = await urls({}, link, config);
+      expect(result.info.allowed).toEqual([link]);
+      expect(result.info.blocked).toEqual([first, blocked]);
+    }
+  );
+
+  it.each(['reader.name:pass.word', 'reader.name:one,two', 'reader+tag;alias'])(
+    'keeps ordinary userinfo %s with its IPv6 host when permitted',
+    async (user) => {
+      const links = [`https://${user}@[::1]/docs`, `//${user}@[::ffff:192.0.2.1]/docs`];
+      const config = UrlsConfig.parse({
+        url_allow_list: ['[::1]', '[::ffff:192.0.2.1]'],
+        block_userinfo: false,
+      });
+      const result = await urls({}, links.join(' '), config);
+      expect(result.info.detected).toEqual(links);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+  );
+
   it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
     'checks the canonical path after backslashes in %s',
     async (host) => {
