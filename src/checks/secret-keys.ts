@@ -62,6 +62,7 @@ const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-
 const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
 const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
 const MARKED_VALUE = /[a-zA-Z0-9]+(?:[*#]+[a-zA-Z0-9]+)+/y;
+const URL_SCHEME = /https?:\/\//i;
 const PREFIXED_KEY = new RegExp(
   `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_PREFIX.source}${KEY_TAIL.source}`,
   'gu'
@@ -211,6 +212,21 @@ function collectCredentials(
   const candidate = variants[variants.length - 1];
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
+  const original = variants[0];
+  let urlSource = original;
+  if (original !== candidate && original.includes('#')) {
+    const scheme = URL_SCHEME.exec(candidate);
+    if (scheme && !URL_SCHEME.test(original.replace(/\*/g, ''))) {
+      // Restore only through the scheme. Later markers can separate keys
+      // or introduce a real fragment and must remain available for scanning.
+      const end = scheme.index + scheme[0].length;
+      let rawEnd = end;
+      for (let i = 0; i < rawEnd; i++) {
+        if (original[i] === '#' || original[i] === '*') rawEnd++;
+      }
+      urlSource = candidate.slice(0, end) + original.slice(rawEnd);
+    }
+  }
   let found = alreadyMatched;
   let urlForms: Set<string> | undefined;
   for (const token of variants) {
@@ -227,7 +243,7 @@ function collectCredentials(
     }
 
     // Preserve fragment boundaries when normalizing emphasis inside URLs.
-    const urlToken = token === variants[0] ? token : variants[0].replace(/\*/g, '');
+    const urlToken = token === original ? urlSource : urlSource.replace(/\*/g, '');
     const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
     if (url) {
       urlForms ??= new Set<string>();
@@ -241,7 +257,7 @@ function collectCredentials(
       : token.matchAll(/[\w.%+~-]+=*/g);
     for (const [part] of parts) {
       if (part === token) continue;
-      if (exemptUrl && isWordPath(part)) continue;
+      if (exemptUrl && isWordPath(unwrappedValue(part))) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;
@@ -252,7 +268,6 @@ function collectCredentials(
   // A filename in the query must not exempt a key in the path. Check the
   // whole URL once and retain every embedded value for repeat masking.
   if (urlForms && KEY_PREFIX.test(candidate) && (found || looksRandom(candidate, cfg))) {
-    const original = variants[0];
     const joinedFragment = !urlForms.has(candidate);
     let originalOffsets: Uint32Array | undefined;
     if (variants.length > 1) {

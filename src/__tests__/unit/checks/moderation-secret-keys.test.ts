@@ -229,6 +229,7 @@ describe('secret key guardrail', () => {
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/task-list',
         'https://example.org/task-list#section2',
+        'ht#tps://example.org/task-list#section2',
         'https://example.org/task-list.html#usage',
         'https://example.org/task-list?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
@@ -241,6 +242,9 @@ describe('secret key guardrail', () => {
         'https://example.org/documentation-v2.html',
         'https://example.org/documentation-v2.0.HTML',
         'https://example.org/Documentation-v1.2.3',
+        '*https://example.org/Documentation-v1.2.3*',
+        '**https://example.org/quick-start-guide-v2.html**',
+        '**ht#tps://example.org/quick-start-guide-v2.html#usage**',
         'https://example.org/quick-start-guide-v2.html',
         'https://example.org/quick-start-guide-v2.0.html',
         'https://example.org/openai-guardrails-js-v1.2.3.js',
@@ -278,6 +282,30 @@ describe('secret key guardrail', () => {
         expect(result.tripwireTriggered).toBe(true);
         expect(result.info.detected_secrets).toEqual(['<SECRET>']);
         expect(result.info.masked_text).toBe('<SECRET>');
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'checks URLs with a split scheme and masks repeated keys in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const link of [
+        'ht#tps://example.org/reset-token-34ac02',
+        'ht*tp#s://example.org/reset-token-34ac02#usage',
+        'http:/#/example.org/reset-token-34ac02?file=notes.txt',
+      ]) {
+        const input = `${link} my-token-34ac02.txt`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+        const plainTextError = await checkPlainText(input, {
+          guardrails: [{ name: 'Secret Keys', config }],
+        }).catch((err: unknown) => err);
+        expect(plainTextError).toBeInstanceOf(Error);
+        for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+          expect(JSON.stringify(data)).not.toContain('token-34ac02');
+        }
       }
     }
   );
