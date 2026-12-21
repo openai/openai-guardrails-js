@@ -1928,6 +1928,28 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each([
+    ['', ''],
+    ['mailto:?body=%20%28', '%29'],
+  ])('counts a final mailto link against the overlap limit after %j', async (open, close) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test'],
+    });
+    const prefix = 'https://example.test/docs[x=';
+    const within = `${prefix.repeat(15)}mailto:a@example.test`;
+    const allowed = await urls({}, open + within + close, config);
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toContain(within);
+
+    const outer = prefix + within;
+    const rejected = await urls({}, open + outer + close, config);
+    expect(rejected.info.blocked).toEqual([outer]);
+    expect(rejected.info.blocked_reasons).toEqual([
+      `${outer}: More than 16 overlapping URL interpretations`,
+    ]);
+  });
+
   it('keeps checking independent mail fields past the overlap limit', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['https', 'mailto'],

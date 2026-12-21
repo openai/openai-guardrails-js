@@ -451,6 +451,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       }
     }
     const inLabel = labelDepth > 0;
+    // Every scheme can overlap enclosing links, including a final mailto
+    // whose recipients are read separately below.
+    const checkFull = canCheckFull(overlapping, start);
     if (prefix.toLowerCase() === 'mailto:') {
       // Advance even on a miss so adjacent mailto: prefixes never repeat
       // the same search for a query.
@@ -463,7 +466,6 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // A nested URL can have its own ambiguous authority or path. Keep
       // checking complete destinations until the overlap limit, then block
       // the enclosing token and continue looking for individual links.
-      const checkFull = canCheckFull(overlapping, start);
       const context = schemeMail(start);
       const body = scanUrlBody(text, start, end, {
         ...context,
