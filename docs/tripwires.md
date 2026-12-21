@@ -35,7 +35,7 @@ try {
   console.log(response.output_text);
 } catch (err) {
   if (err instanceof GuardrailTripwireTriggered) {
-    console.log(`Guardrail triggered: ${JSON.stringify(err.guardrailResult.info)}`);
+    console.log(`Guardrail triggered: ${err.guardrailResult.info.guardrail_name}`);
   } else {
     throw err;
   }
