@@ -652,10 +652,47 @@ function _base64Candidate(
   return decodedText ? { start, end, encodedText, decodedText } : undefined;
 }
 
+// An ordinary word can sit on either side of a fold without punctuation.
+// Keep both readings of each ambiguous edge, including the one that keeps
+// the entire run. This bounds the work to at most four scans of each run.
+function* _foldedBase64Candidates(
+  text: string,
+  start: number,
+  end: number,
+  length: number,
+  possibleProse: boolean
+): Generator<EncodedCandidate> {
+  const whole = _base64Candidate(text, start, end, length, possibleProse);
+  if (whole) yield whole;
+  if (!possibleProse) return;
+
+  const run = text.slice(start, end);
+  const first = /^([A-Za-z]{1,32})\s+/.exec(run);
+  const last = /\s([A-Za-z]{1,32})$/.exec(run);
+  let lastEnd = end;
+  if (last) {
+    lastEnd = start + last.index;
+    while (lastEnd > start && /\s/.test(text[lastEnd - 1])) lastEnd--;
+    const candidate = _base64Candidate(text, start, lastEnd, length - last[1].length, true);
+    if (candidate) yield candidate;
+  }
+  if (first) {
+    const next = start + first[0].length;
+    const remaining = length - first[1].length;
+    const candidate = _base64Candidate(text, next, end, remaining, true);
+    if (candidate) yield candidate;
+    if (last) {
+      const inner = _base64Candidate(text, next, lastEnd, remaining - last[1].length, true);
+      if (inner) yield inner;
+    }
+  }
+}
+
 // Check standalone tokens and each adjacent pair independently of surrounding
 // prose. For longer folds, use ordinary words as boundaries. Count payload
 // characters without copying whitespace or retaining a list of fragments.
-function* _base64Candidates(text: string): Generator<EncodedCandidate> {
+function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedCandidate> {
+  const separator = linesOnly ? /^[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*$/ : /^\s+$/;
   let start = 0;
   let end = 0;
   let previousLength = 0;
@@ -668,11 +705,12 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     const folded =
       previousLength &&
       (text[end - 1] !== '=' || token === '=') &&
-      /^\s+$/.test(text.slice(end, match.index));
+      separator.test(text.slice(end, match.index));
     // Short fragments and ordinary words are ambiguous at a fold.
-    const word = token.length < 4 || (token.length <= 32 && /^[A-Z]?[a-z]+$/.test(token));
+    const word =
+      token.length < 4 || (token.length <= 32 && /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(token));
 
-    if (folded) {
+    if (folded && !linesOnly) {
       const pair = _base64Candidate(
         text,
         end - previousLength,
@@ -688,14 +726,14 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     const skip = (4 - (preceding % 4)) % 4;
     const complete = token.length - ((token.length - skip) % 4);
     const boundary =
+      !linesOnly &&
       word &&
       (folded || /\s/.test(text[match.index + token.length])) &&
       complete > skip &&
       !_possibleBase64Text(token.slice(skip, complete), !preceding, false);
     if (!folded || boundary) {
       if (parts > 2) {
-        const candidate = _base64Candidate(text, start, end, length, possibleProse);
-        if (candidate) yield candidate;
+        yield* _foldedBase64Candidates(text, start, end, length, possibleProse);
       }
       length = 0;
       parts = 0;
@@ -705,8 +743,10 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     end = match.index + token.length;
     previousLength = token.length;
     previousWord = word;
-    const single = _base64Candidate(text, match.index, end, token.length);
-    if (single) yield single;
+    if (!linesOnly) {
+      const single = _base64Candidate(text, match.index, end, token.length);
+      if (single) yield single;
+    }
     if (!boundary) {
       if (!length) start = match.index;
       length += token.length;
@@ -715,8 +755,7 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     }
   }
   if (parts > 2) {
-    const candidate = _base64Candidate(text, start, end, length, possibleProse);
-    if (candidate) yield candidate;
+    yield* _foldedBase64Candidates(text, start, end, length, possibleProse);
   }
 }
 
@@ -732,6 +771,9 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   }
 
   yield* _base64Candidates(text);
+  // A line-wrapped payload can be adjacent to multiple words. Also inspect
+  // consecutive single line breaks without absorbing prose or blank lines.
+  if (/[\r\n]/.test(text)) yield* _base64Candidates(text, true);
 
   // Scan each mixed token once. A valid %HH escape and a literal ASCII
   // character each represent one byte. Malformed escapes delimit candidates.

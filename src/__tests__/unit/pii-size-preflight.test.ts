@@ -106,9 +106,9 @@ it('masks many distinct checked addresses without searching the text for each va
   const results = await client.runStageGuardrails('pre_flight', text);
   const indexOf = vi.spyOn(String.prototype, 'indexOf');
   const output = client.applyPreflightModifications(text, results);
-  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  const searches = indexOf.mock.calls.filter((_, i) => indexOf.mock.contexts[i] === text);
   indexOf.mockRestore();
-  expect(searches).toHaveLength(0);
+  expect(new Set(searches.map(([key]) => key)).size).toBeLessThanOrEqual(4);
   expect(output).toBe('<EMAIL_ADDRESS> '.repeat(4_000).trim());
 });
 
@@ -154,5 +154,23 @@ it('handles a single long value without building a per-character matcher', () =>
   ];
   expect(client.applyPreflightModifications(`${email}, ${email}`, results)).toBe(
     '<EMAIL_ADDRESS>, <EMAIL_ADDRESS>'
+  );
+});
+
+it('keeps unusually long and ordinary values in the same mask', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const addresses = [
+    `${'x'.repeat(1_000_000)}@example.org`,
+    'a@b.co',
+    'b@c.co',
+    'c@d.co',
+    'd@e.co',
+    'e@f.co',
+  ];
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: addresses } } },
+  ];
+  expect(client.applyPreflightModifications(addresses.join(' '), results)).toBe(
+    addresses.map(() => '<EMAIL_ADDRESS>').join(' ')
   );
 });

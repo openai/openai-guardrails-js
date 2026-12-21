@@ -357,6 +357,18 @@ describe('pii guardrail', () => {
       }
     );
 
+    it.each([
+      ['Here is\n\n', 'YWxpY2VA\r\nZXhhbXBs\r\nZS5vcmc=', ''],
+      ['See\n\n', 'YWxpY2VA\r\nZXhhbXBs\r\nZS5vcmc=', ''],
+      ['data:text/plain;base64,', 'amlt\r\nQGV4\r\nYW1wbGUub3Jn', ' end'],
+      ['See\n\n', 'amlt\r\nQGV4\r\nYW1wbGUub3Jn', ' end'],
+      ['Here is a\n\n', 'amlt\r\nQGV4\r\nYW1wbGUub3Jn', ' end now'],
+    ])('masks a folded payload between %j, %j and %j', async (prefix, encoded, suffix) => {
+      const result = await pii({}, prefix + encoded + suffix, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(`${prefix}<EMAIL_ADDRESS_ENCODED>${suffix}`);
+    });
+
     it('masks a multiline data URL without its prefix or following text', async () => {
       const result = await pii(
         {},
@@ -401,6 +413,7 @@ describe('pii guardrail', () => {
     'YWxpY2VA:ZXhhbXBsZS5vcmc=',
     'It is a long story to go '.repeat(1_000),
     'I am OK '.repeat(3_000),
+    'HTTP POST '.repeat(2_000),
   ])('leaves malformed encodings and ordinary prose alone', async (text) => {
     const result = await pii(
       {},

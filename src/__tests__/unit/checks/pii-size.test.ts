@@ -128,20 +128,23 @@ it.each([1, 2])(
   }
 );
 
-it('excludes an invalid Base64 prefix before a complete payload at the limit', async () => {
-  const encoded = Buffer.alloc(10_000, 'x').toString('base64');
-  const text = `Here ${encoded}`;
-  const result = await pii(
-    {},
-    text,
-    PIIConfig.parse({
-      entities: [PIIEntity.EMAIL_ADDRESS],
-      detect_encoded_pii: true,
-    })
-  );
-  expect(result.tripwireTriggered).toBe(false);
-  expect(result.info.checked_text).toBe(text);
-});
+it.each(['Here', 'NOTE'])(
+  'excludes invalid prefix %s before Base64 at the limit',
+  async (prefix) => {
+    const encoded = Buffer.alloc(10_000, 'x').toString('base64');
+    const text = `${prefix} ${encoded}`;
+    const result = await pii(
+      {},
+      text,
+      PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+      })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.checked_text).toBe(text);
+  }
+);
 
 it.each(['next', 'here'])(
   'does not count trailing prose (%s) as more Base64 input',
@@ -168,4 +171,29 @@ it('counts only the decoded URL candidate before sentence punctuation', async ()
   expect(result.tripwireTriggered).toBe(false);
   expect(result.info.checked_text).toBe(text);
   expect(result.info).not.toHaveProperty('encoded_analysis_incomplete');
+});
+
+it.each(['Here is\n\n', 'See\n\n'])('checks wrapped Base64 after %j', async (prefix) => {
+  const encoded = Buffer.alloc(10_001, 'x').toString('base64');
+  const text = prefix + encoded.match(/.{1,76}/g)?.join('\r\n');
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+  );
+  expect(result.tripwireTriggered).toBe(true);
+  expect(result.info.encoded_analysis_incomplete).toBe(true);
+  expect(result.info.error).toContain('10001 bytes');
+});
+
+it('checks an unpadded folded payload before trailing prose', async () => {
+  const encoded = Buffer.alloc(10_002, 'x').toString('base64');
+  const text = `${encoded.slice(0, 4)}\r\n${encoded.slice(4, 8)}\r\n${encoded.slice(8)} end`;
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+  );
+  expect(result.tripwireTriggered).toBe(true);
+  expect(result.info.error).toContain('10002 bytes');
 });

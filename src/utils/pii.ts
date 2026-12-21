@@ -109,19 +109,24 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     const key = normalizePii(value);
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
-  if (!terms.size) return () => [];
-  if (terms.size === 1) {
-    const [[key, replacement]] = terms;
-    return (text) => {
-      const spans: ReplacementSpan[] = [];
+  // Keep up to four longest values out of the per-character transition
+  // table. An unusually long address can otherwise dominate its memory.
+  const direct = Array.from(terms)
+    .sort(([a], [b]) => b.length - a.length)
+    .slice(0, 4);
+  for (const [key] of direct) terms.delete(key);
+  function directMatches(text: string): ReplacementSpan[] {
+    const spans: ReplacementSpan[] = [];
+    for (const [key, replacement] of direct) {
       let start = text.indexOf(key);
       while (start !== -1) {
         spans.push({ start, end: start + key.length, replacement, priority: 1 });
         start = text.indexOf(key, start + key.length);
       }
-      return spans;
-    };
+    }
+    return spans;
   }
+  if (!terms.size) return directMatches;
 
   // State zero is the root. One sparse transition table avoids allocating
   // a map per character. Pair a state number with a 16-bit code unit.
@@ -160,7 +165,7 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   }
 
   return (text) => {
-    const spans: ReplacementSpan[] = [];
+    const spans = directMatches(text);
     const nextStart = new Map<number, number>();
     let state = 0;
     for (let i = 0; i < text.length; i++) {
