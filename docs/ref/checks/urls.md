@@ -25,8 +25,10 @@ allow list restricted to `https://example.com/docs`. Results retain the
 original link text.
 
 - When punctuation between adjacent links could also be part of a URL, the
-  filter checks both the full token and the individual links. Use whitespace
-  between links to keep their destinations unambiguous.
+  filter checks both the full token and the individual links. If more than
+  16 URL interpretations overlap, the filter blocks the enclosing token and
+  keeps checking individual links. Separate links with whitespace to avoid
+  ambiguity. This limit does not apply to the total number of links in text.
 - A scheme-relative link such as `//example.com/docs` follows the same
   destination rules as a bare URL. Scheme restrictions apply when the link
   includes an explicit scheme.

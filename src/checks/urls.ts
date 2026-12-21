@@ -14,6 +14,8 @@ const DEFAULT_PORTS: Record<string, number> = {
   https: 443,
 };
 
+// Bound the total work of checking overlapping interpretations of a token.
+const MAX_OVERLAPPING_URLS = 16;
 const SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp):[\\/]{2})/i;
 const HOSTLESS_SCHEMES = new Set(['data', 'javascript', 'vbscript', 'mailto']);
 const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
@@ -116,11 +118,12 @@ function ipToInt(ip: string): number | null {
 /**
  * Detect URLs in text using robust regex patterns.
  */
-function detectUrls(text: string): string[] {
+function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<string> } {
   // Pattern for cleaning trailing punctuation (] must be escaped)
   const PUNCTUATION_CLEANUP = /[.,;:!?)\\]]+$/;
 
   const detectedUrls: string[] = [];
+  const overLimit = new Set<string>();
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -133,7 +136,7 @@ function detectUrls(text: string): string[] {
   // "[See https://example.test]". Each character is visited at most once.
   let labelDepth = 0;
   let labelCursor = 0;
-  let checkedThrough = 0;
+  const overlapping: { start: number; end: number; rejected: boolean }[] = [];
   const schemeRanges: { start: number; schemeEnd: number; end: number; reportEnd: number }[] = [];
   for (let candidate = schemePattern.exec(text); candidate; candidate = schemePattern.exec(text)) {
     // Exclude only the captured URL, leaving discarded prefixes available
@@ -151,14 +154,24 @@ function detectUrls(text: string): string[] {
         }
       }
 
-      // Punctuation can also be URL content, changing the authority or
-      // canonical path. Check that interpretation once per unbroken token,
-      // as well as each adjacent link, without rescanning every suffix.
-      const checkFull = start >= checkedThrough;
+      // A nested URL can have its own ambiguous authority or path. Keep
+      // checking complete destinations until the overlap limit, then block
+      // the enclosing token and continue looking for individual links.
+      for (let index = overlapping.length - 1; index >= 0; index--) {
+        if (overlapping[index].end <= start) {
+          overlapping.splice(index, 1);
+        }
+      }
+      const checkFull = overlapping.length < MAX_OVERLAPPING_URLS;
+      if (!checkFull && !overlapping[0].rejected) {
+        const outer = overlapping[0];
+        overLimit.add(text.slice(outer.start, outer.end));
+        outer.rejected = true;
+      }
       const { split, tokenEnd } = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
       end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
-        checkedThrough = tokenEnd;
+        overlapping.push({ start, end: tokenEnd, rejected: false });
         if (text[split] === '(') {
           // Rescan a potential Markdown destination, without reporting the
           // truncated text before the opening parenthesis as a separate URL.
@@ -271,7 +284,7 @@ function detectUrls(text: string): string[] {
     }
   }
 
-  return [...new Set(detectedUrls)];
+  return { detectedUrls: [...new Set(detectedUrls)], overLimit };
 }
 
 // Only close delimiters opened outside the URL. Balanced brackets in an
@@ -291,7 +304,8 @@ function scanUrlBody(
   // that destination. Otherwise a closing wrapper must also end the token
   // or introduce another link, never discard a continuing path.
   const label = inLabel && !/["'<`(]/.test(opener);
-  const afterWrapper = /$|[\s<>"{}|^`()[\]]|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
+  const afterWrapper =
+    /$|[\s<>"{}|^`()[\]]|[,;.!?，、；。—](?=$|\s|!?\[)|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
@@ -672,13 +686,21 @@ export const urls: CheckFn<UrlsContext, string, UrlsConfig> = async (_ctx, data,
   const actualConfig = UrlsConfig.parse(config || {});
 
   // Detect URLs in the text
-  const detectedUrls = detectUrls(data);
+  const { detectedUrls, overLimit } = detectUrls(data);
 
   const allowed: string[] = [];
   const blocked: string[] = [];
   const blockedReasons: string[] = [];
 
   for (const urlString of detectedUrls) {
+    if (overLimit.has(urlString)) {
+      blocked.push(urlString);
+      blockedReasons.push(
+        `${urlString}: More than ${MAX_OVERLAPPING_URLS} overlapping URL interpretations`
+      );
+      continue;
+    }
+
     // Validate URL with security checks
     const { parsedUrl, reason, hadScheme } = validateUrlSecurity(urlString, actualConfig);
 

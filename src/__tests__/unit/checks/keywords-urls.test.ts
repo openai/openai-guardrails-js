@@ -549,10 +549,51 @@ describe('urls guardrail', () => {
     }
   });
 
-  it('scans a long chain of adjacent links once and still checks its last target', async () => {
+  it.each([
+    'https://allow.test;mailto:reader@evil.test',
+    'https://example.test/docs/x[foo](bar)\\..\\..\\private',
+    'https://example.test/docs/x;//allow.test/../../../../private',
+  ])('checks the full ambiguous destination %s inside another link', async (target) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['allow.test', 'example.test/docs'],
+    });
+    for (const text of [
+      `https://allow.test/x[x](${target})`,
+      `https://allow.test/x,${target}`,
+      `https://allow.test/x[x](https://allow.test/y[y](${target}))`,
+    ]) {
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toContain(target);
+    }
+  });
+
+  it('bounds overlapping interpretations without limiting separate links', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
+    const link = 'https://example.test/docs';
+    const links = Array<string>(16).fill(link);
+    for (const text of [
+      links.join(','),
+      `${link} `.repeat(64),
+      `[x](${link})`.repeat(64),
+      `[x](${link}),`.repeat(64),
+    ]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+    const ambiguous = [...links, link].join(',');
+    const result = await urls({}, ambiguous, config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.blocked).toEqual([ambiguous]);
+    expect(result.info.blocked_reasons).toEqual([
+      `${ambiguous}: More than 16 overlapping URL interpretations`,
+    ]);
+  });
+
+  it('still checks the last target after the overlap limit', async () => {
     const text = `${'https://example.test/docs,'.repeat(10000)}https://other.test`;
     const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
-    expect(result.info.blocked).toEqual(['https://other.test']);
+    expect(result.info.blocked).toEqual([text, 'https://other.test']);
   });
 
   it('checks long slash runs before a path segment', async () => {
