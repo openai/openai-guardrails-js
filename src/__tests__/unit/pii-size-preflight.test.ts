@@ -81,8 +81,9 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
     const resource = new OpenAI({ apiKey: 'test-key', fetch });
     const client = new PreflightClient(resource, false);
     const text =
-      '👩‍💻 Ａ jane@example.org, alice\u2063@example.org, test%40example.org, YWxpY\r\n2VAZXhhbXBsZS5vcmc= ✈️';
-    const expected = '👩‍💻 Ａ <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS> ✈️';
+      '  👩‍💻 ㄱㅏ Ａ jane@example.org, alice\u2063@example.org, test%40example.org, YWxpY\r\n2VAZXhhbXBsZS5vcmc= ✈️  ';
+    const expected =
+      '  👩‍💻 ㄱㅏ Ａ <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS> ✈️  ';
 
     if (api === 'chat') {
       await new Chat(client).completions.create({
@@ -97,4 +98,61 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
     const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
     expect(api === 'chat' ? body.messages[0].content : body.input).toBe(expected);
   });
+});
+
+it('masks many distinct checked addresses without searching the text for each value', async () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const text = Array.from({ length: 4_000 }, (_, i) => `user${i}@example.org`).join(' ');
+  const results = await client.runStageGuardrails('pre_flight', text);
+  const indexOf = vi.spyOn(String.prototype, 'indexOf');
+  const output = client.applyPreflightModifications(text, results);
+  const searches = indexOf.mock.contexts.filter((context) => context === text);
+  indexOf.mockRestore();
+  expect(searches).toHaveLength(0);
+  expect(output).toBe('<EMAIL_ADDRESS> '.repeat(4_000).trim());
+});
+
+it('uses the current message and keeps masks from multiple preflight checks', async () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const address = 'jane@example.org';
+  const results = await client.runStageGuardrails('pre_flight', `Send: ${address}`);
+  const changed = [{ role: 'user' as const, content: `${address} first` }];
+  expect(client.applyPreflightModifications(changed, results)).toEqual([
+    { role: 'user', content: '<EMAIL_ADDRESS> first' },
+  ]);
+  const extra = { tripwireTriggered: false, info: { detected_entities: { LABEL: ['Send'] } } };
+  expect(client.applyPreflightModifications(`Send: ${address}`, [...results, extra])).toBe(
+    '<LABEL>: <EMAIL_ADDRESS>'
+  );
+});
+
+it('masks literal suffixes, repeats and contextual values embedded in larger tokens', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const results = [
+    {
+      tripwireTriggered: false,
+      info: {
+        detected_entities: {
+          EMAIL_ADDRESS: ['user@example.org', 'xuser@example.org.uk'],
+          CVV: ['123'],
+          US_SSN: ['123456789'],
+        },
+      },
+    },
+  ];
+  const text = '👩‍💻 xuser@example.org xuser@example.org.uk CVV 123 copy x123y 123456789';
+  expect(client.applyPreflightModifications(text, results)).toBe(
+    '👩‍💻 x<EMAIL_ADDRESS> <EMAIL_ADDRESS> CVV <CVV> copy x<CVV>y <US_SSN>'
+  );
+});
+
+it('handles a single long value without building a per-character matcher', () => {
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  const email = `${'x'.repeat(100_000)}@example.org`;
+  const results = [
+    { tripwireTriggered: false, info: { detected_entities: { EMAIL_ADDRESS: [email] } } },
+  ];
+  expect(client.applyPreflightModifications(`${email}, ${email}`, results)).toBe(
+    '<EMAIL_ADDRESS>, <EMAIL_ADDRESS>'
+  );
 });

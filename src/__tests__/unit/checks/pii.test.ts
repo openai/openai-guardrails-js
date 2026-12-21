@@ -275,6 +275,8 @@ describe('pii guardrail', () => {
 
     it.each([
       'alice%40example.org',
+      '%6a%69%6d%40example.org%FF',
+      '%FFjim%40example.org',
       'alice@example%2Eorg',
       'al%69ce%40ex%61mple.org',
       'a+tag%40example.org',
@@ -306,7 +308,7 @@ describe('pii guardrail', () => {
     it.each(['\u00ad', '\u2063', '\u202e', '\ufe0f', '\u{e0100}'])(
       'ignores %j for matching and preserves unrelated Unicode',
       async (hidden) => {
-        const prefix = '👩‍💻 ✈️ Ａ ﬀ e\u0301 ';
+        const prefix = '👩‍💻 ㄱㅏ ✈️ Ａ ﬀ e\u0301 ';
         const encoded = Buffer.from(`test${hidden}@example.org`).toString('base64');
         const result = await pii({}, `${prefix}ﬀoo${hidden}＠example.org; ${encoded} ✈️`, config);
         expect(result.tripwireTriggered).toBe(block);
@@ -320,7 +322,7 @@ describe('pii guardrail', () => {
     );
 
     it.each([' ', '\t', '\r\n'])('masks Base64 folded with %j at any position', async (gap) => {
-      for (const email of ['a@b.co', 'john@example.com']) {
+      for (const email of ['a@b.co', 'john@example.com', 'jim@example.org']) {
         const raw = Buffer.from(email).toString('base64');
         for (let i = 1; i < raw.length; i++) {
           const encoded = raw.slice(0, i) + gap + raw.slice(i);
@@ -374,6 +376,7 @@ describe('pii guardrail', () => {
     '%FF%FF%FF %4G%',
     'YWxpY2VA:ZXhhbXBsZS5vcmc=',
     'It is a long story to go '.repeat(1_000),
+    'I am OK '.repeat(3_000),
   ])('leaves malformed encodings and ordinary prose alone', async (text) => {
     const result = await pii(
       {},

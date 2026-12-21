@@ -20,17 +20,24 @@ function sourceSpans(
 ): ReplacementSpan[] | undefined {
   if (text === normalized) return spans;
 
+  // NFKC can compose adjacent graphemes (e.g. Hangul compatibility jamo).
+  // Compare offsets in decomposed form, whose lengths add across boundaries.
+  let cursor = 0;
+  let decomposedOffset = 0;
+  const decomposed = spans.map((span) => {
+    const start = decomposedOffset + normalized.slice(cursor, span.start).normalize('NFD').length;
+    decomposedOffset = start + normalized.slice(span.start, span.end).normalize('NFD').length;
+    cursor = span.end;
+    return { ...span, start, end: decomposedOffset };
+  });
+
   const mapped: ReplacementSpan[] = [];
   let start = 0;
   let offset = 0;
   for (const { segment, index } of new Intl.Segmenter().segment(text)) {
-    const chunk = normalizePii(segment);
-    // Compatibility composition across graphemes can change the normalization.
-    // In that case scrub the exact text we scanned, never use uncertain offsets.
-    if (!normalized.startsWith(chunk, offset)) return;
-    const end = offset + chunk.length;
-    while (mapped.length < spans.length) {
-      const span = spans[mapped.length];
+    const end = offset + normalizePii(segment).normalize('NFD').length;
+    while (mapped.length < decomposed.length) {
+      const span = decomposed[mapped.length];
       if (span.start >= end) break;
       if (span.start >= offset) start = index;
       if (span.end > end) break;
@@ -38,7 +45,7 @@ function sourceSpans(
     }
     offset = end;
   }
-  return offset === normalized.length ? mapped : undefined;
+  return offset === normalized.normalize('NFD').length ? mapped : undefined;
 }
 
 function selectSpans(length: number, spans: ReplacementSpan[]): ReplacementSpan[] {
@@ -91,4 +98,82 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
   }
   chunks.push(source.slice(cursor));
   return chunks.join('');
+}
+
+// Match client mappings even outside their original detection context. Build
+// failure links once (Aho–Corasick) instead of rescanning the message for
+// every distinct value. Use UTF-16 offsets throughout, as String.slice does.
+export function piiMatcher(mappings: Record<string, string>): (text: string) => ReplacementSpan[] {
+  const terms = new Map<string, string>();
+  for (const [value, replacement] of Object.entries(mappings)) {
+    const key = normalizePii(value);
+    if (key && !terms.has(key)) terms.set(key, replacement);
+  }
+  if (!terms.size) return () => [];
+  if (terms.size === 1) {
+    const [[key, replacement]] = terms;
+    return (text) => {
+      const spans: ReplacementSpan[] = [];
+      let start = text.indexOf(key);
+      while (start !== -1) {
+        spans.push({ start, end: start + key.length, replacement, priority: 1 });
+        start = text.indexOf(key, start + key.length);
+      }
+      return spans;
+    };
+  }
+
+  // State zero is the root. One sparse transition table avoids allocating
+  // a map per character. Pair a state number with a 16-bit code unit.
+  const transitions = new Map<number, number>();
+  const fallback = [0];
+  const suffix = [0];
+  const matches = new Map<number, { length: number; replacement: string }>();
+  function advance(state: number, code: number): number {
+    while (state && !transitions.has(state * 65536 + code)) state = fallback[state];
+    return transitions.get(state * 65536 + code) ?? 0;
+  }
+
+  // Process one depth at a time so every shorter suffix is already known.
+  const active = Array.from(terms, ([key, replacement]) => ({ key, replacement, state: 0 }));
+  for (let depth = 0; active.length; depth++) {
+    let remaining = 0;
+    for (const term of active) {
+      const code = term.key.charCodeAt(depth);
+      const edge = term.state * 65536 + code;
+      let child = transitions.get(edge);
+      if (child === undefined) {
+        child = fallback.length;
+        transitions.set(edge, child);
+        const fail = term.state ? advance(fallback[term.state], code) : 0;
+        fallback.push(fail);
+        suffix.push(matches.has(fail) ? fail : suffix[fail]);
+      }
+      term.state = child;
+      if (depth + 1 === term.key.length) {
+        matches.set(child, { length: term.key.length, replacement: term.replacement });
+      } else {
+        active[remaining++] = term;
+      }
+    }
+    active.length = remaining;
+  }
+
+  return (text) => {
+    const spans: ReplacementSpan[] = [];
+    const nextStart = new Map<number, number>();
+    let state = 0;
+    for (let i = 0; i < text.length; i++) {
+      state = advance(state, text.charCodeAt(i));
+      for (let hit = state; hit; hit = suffix[hit]) {
+        const match = matches.get(hit);
+        if (!match) continue;
+        const start = i + 1 - match.length;
+        if (start < (nextStart.get(hit) ?? 0)) continue;
+        spans.push({ start, end: i + 1, replacement: match.replacement, priority: 1 });
+        nextStart.set(hit, i + 1);
+      }
+    }
+    return spans;
+  };
 }

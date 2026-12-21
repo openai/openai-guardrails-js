@@ -61,7 +61,6 @@
 import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
-
 import { maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
 
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
@@ -607,7 +606,8 @@ function _base64Candidate(
   text: string,
   start: number,
   end: number,
-  length: number
+  length: number,
+  possibleProse = false
 ): EncodedCandidate | undefined {
   if (length % 4 !== 0 || length < 8) return;
   const encodedText = text.slice(start, end);
@@ -615,7 +615,24 @@ function _base64Candidate(
   if (!padding && /^[\da-fA-F\s]+$/.test(encodedText)) return; // Likely hex.
 
   // Count only the payload before compacting folded lines or decoding anything.
-  _checkDecodedSize('Base64', (length / 4) * 3 - padding);
+  const bytes = (length / 4) * 3 - padding;
+  if (bytes > MAX_DECODED_BYTES && possibleProse) {
+    // For an ambiguous sequence of short words, inspect only its first two
+    // quanta. An invalid UTF-8 prefix cannot start a text payload. This also
+    // keeps a word before a full-size payload from extending its byte count.
+    let prefix = '';
+    for (let i = start; i < end && prefix.length < 8; i++) {
+      if (!/\s/.test(text[i])) prefix += text[i];
+    }
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(prefix, 'base64'), {
+        stream: true,
+      });
+    } catch {
+      return;
+    }
+  }
+  _checkDecodedSize('Base64', bytes);
   const decodedText = _decodeBytes(encodedText.replace(/\s+/g, ''), 'base64');
   return decodedText ? { start, end, encodedText, decodedText } : undefined;
 }
@@ -630,6 +647,7 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
   let previousWord = false;
   let length = 0;
   let parts = 0;
+  let looksEncoded = false;
   for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
     const token = match[0];
     const folded =
@@ -640,22 +658,24 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     // inside a quartet still needs both pieces, even when one looks like prose.
     const word = token.length >= 4 && token.length <= 32 && /^[A-Z]?[a-z]+$/.test(token);
 
-    if (folded && ((!word && !previousWord) || token.length % 4 !== 0)) {
+    if (folded) {
       const pair = _base64Candidate(
         text,
         end - previousLength,
         match.index + token.length,
-        previousLength + token.length
+        previousLength + token.length,
+        previousWord
       );
       if (pair) yield pair;
     }
     if (!folded || word) {
       if (parts > 2) {
-        const candidate = _base64Candidate(text, start, end, length);
+        const candidate = _base64Candidate(text, start, end, length, !looksEncoded);
         if (candidate) yield candidate;
       }
       length = 0;
       parts = 0;
+      looksEncoded = false;
     }
 
     end = match.index + token.length;
@@ -666,11 +686,13 @@ function* _base64Candidates(text: string): Generator<EncodedCandidate> {
     if (!word) {
       if (!length) start = match.index;
       length += token.length;
+      // Short words such as “I am OK” can otherwise form unbounded runs.
+      looksEncoded ||= token.length >= 4 || /[0-9+/=]|[a-z][A-Z]/.test(token);
       parts++;
     }
   }
   if (parts > 2) {
-    const candidate = _base64Candidate(text, start, end, length);
+    const candidate = _base64Candidate(text, start, end, length, !looksEncoded);
     if (candidate) yield candidate;
   }
 }
@@ -709,12 +731,10 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       let end = i;
       while (text[end - 1] === '.') end--;
       const encodedText = text.slice(start, end);
-      try {
-        const decodedText = decodeURIComponent(encodedText.replace(/\+/g, '%20'));
-        yield { start, end, encodedText, decodedText };
-      } catch {
-        // Invalid UTF-8.
-      }
+      // Form decoding treats invalid UTF-8 as a separator instead of losing
+      // valid addresses elsewhere in the same candidate.
+      const decodedText = new URLSearchParams(`v=${encodedText}`).get('v');
+      if (decodedText) yield { start, end, encodedText, decodedText };
     }
     i++;
   }

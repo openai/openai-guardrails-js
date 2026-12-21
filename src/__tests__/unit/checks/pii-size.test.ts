@@ -19,7 +19,7 @@ describe.each(fixtures)('$encoding analysis size limit', ({ encoding, encode }) 
       detect_encoded_pii: true,
     });
     const decode =
-      encoding === 'URL' ? vi.spyOn(globalThis, 'decodeURIComponent') : vi.spyOn(Buffer, 'from');
+      encoding === 'URL' ? vi.spyOn(globalThis, 'URLSearchParams') : vi.spyOn(Buffer, 'from');
     const result = await pii({}, `john@example.com ${text}`, config);
 
     expect(decode).not.toHaveBeenCalled();
@@ -105,3 +105,33 @@ it.each([9_999, 10_000, 10_001])(
     expect(result.tripwireTriggered).toBe(size > 10_000);
   }
 );
+
+it('counts a word-like Base64 prefix toward the folded size limit', async () => {
+  const encoded = Buffer.from(`jim${'x'.repeat(9_998)}`).toString('base64');
+  const result = await pii(
+    {},
+    `${encoded.slice(0, 4)}\r\n${encoded.slice(4)}`,
+    PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+    })
+  );
+  expect(result.tripwireTriggered).toBe(true);
+  expect(result.info.encoded_analysis_incomplete).toBe(true);
+  expect(result.info.error).toContain('10001 bytes');
+});
+
+it('excludes an invalid Base64 prefix before a complete payload at the limit', async () => {
+  const encoded = Buffer.alloc(10_000, 'x').toString('base64');
+  const text = `Here ${encoded}`;
+  const result = await pii(
+    {},
+    text,
+    PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+    })
+  );
+  expect(result.tripwireTriggered).toBe(false);
+  expect(result.info.checked_text).toBe(text);
+});

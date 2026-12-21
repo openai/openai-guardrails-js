@@ -24,8 +24,7 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-
-import { maskPii, normalizePii, type ReplacementSpan } from './utils/pii';
+import { maskPii, normalizePii, piiMatcher } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -225,6 +224,7 @@ export abstract class GuardrailsBaseClient {
     }
 
     const originalStringData = typeof data === 'string' ? data : undefined;
+    const findMatches = piiMatcher(piiMappings);
 
     const maskText = (text: string): string => {
       if (typeof text !== 'string') {
@@ -232,17 +232,7 @@ export abstract class GuardrailsBaseClient {
       }
 
       const normalized = normalizePii(text);
-      const spans: ReplacementSpan[] = [];
-      for (const [originalPii, replacement] of Object.entries(piiMappings)) {
-        const key = normalizePii(originalPii);
-        if (!key) continue;
-        let start = normalized.indexOf(key);
-        while (start !== -1) {
-          spans.push({ start, end: start + key.length, replacement, priority: 1 });
-          start = normalized.indexOf(key, start + key.length);
-        }
-      }
-
+      const spans = findMatches(normalized);
       if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
