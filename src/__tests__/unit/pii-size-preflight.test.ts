@@ -265,6 +265,29 @@ it('masks periodic locations without rescanning overlapping intervals', async ()
   expect(masked).toBe(expected);
 });
 
+it.each([3, 1_800])(
+  'skips interior occurrences of the shorter location with %i repeats',
+  async (n) => {
+    const locations = [256_000, n].map((count) => '1 St '.repeat(count).trim());
+    const text = locations.join('|');
+    const result = await pii({}, text, PIIConfig.parse({}));
+    expect(result.info.detected_entities).toEqual({ LOCATION: locations });
+    const mappings = Object.fromEntries(locations.map((value) => [value, '<LOCATION>']));
+    expect(piiMatcher(mappings)(text)).toHaveLength(2);
+    const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+    expect(client.applyPreflightModifications(text, [result])).toBe('<LOCATION>|<LOCATION>');
+  }
+);
+
+it('recovers an interior match when a later direct match wins an equal-length tie', () => {
+  const first = 'x'.repeat(9_000);
+  const second = `${'y'.repeat(4_498)}tail${'z'.repeat(4_498)}`;
+  const detected = { SECOND: [`!${second}`], FIRST: [`${first}!`], TAIL: ['tail'] };
+  const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
+  const client = new PreflightClient(new OpenAI({ apiKey: 'test-key' }), false);
+  expect(client.applyPreflightModifications(`${first}!${second}`, results)).toBe('<FIRST><TAIL>');
+});
+
 it.each([200, 400, 512])('keeps one span per address with %i nested suffixes', (count) => {
   const addresses = Array.from({ length: count }, (_, i) => `${'x'.repeat(i + 1)}@example.org`);
   const repeated = `${addresses.at(-1)} `.repeat(4_000);

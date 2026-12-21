@@ -189,7 +189,9 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
     threshold = minimum;
     capacity = countStates(threshold);
   }
-  const direct = Array.from(terms).filter(([key]) => key.length >= threshold);
+  const direct = Array.from(terms)
+    .filter(([key]) => key.length >= threshold)
+    .sort(([a], [b]) => b.length - a.length);
   for (const [key] of direct) terms.delete(key);
 
   // Most states along a long address have a single child. Only additional
@@ -281,8 +283,20 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
   function longestMatches(text: string, gaps?: Uint8Array): Map<number, Match> {
     const starts = new Map<number, Match>();
     const ends = new Map<number, Match>();
+    // Direct matches arrive longest first, before the shorter shared terms.
+    // Index disjoint ranges once so a repeated interior value need not
+    // allocate a span at every offset. A crossing can still trigger replay.
+    const containers =
+      direct.length && direct.length + terms.size > 1 ? new Uint32Array(text.length) : undefined;
     scan(text, (start, end, replacement) => {
       if (gaps && (gaps[start] !== pending || gaps[end - 1] !== pending)) return;
+      if (containers && containers[start] >= end) {
+        const outer = ends.get(containers[start]);
+        if (outer) {
+          outer.nested = true;
+          return;
+        }
+      }
       const suffix = ends.get(end);
       if (suffix && suffix.start <= start) {
         suffix.nested = true;
@@ -306,6 +320,9 @@ export function piiMatcher(mappings: Record<string, string>): (text: string) => 
       const match = longest ?? { start, end, replacement, priority: 1 };
       starts.set(start, match);
       ends.set(end, match);
+      if (containers && end - start >= threshold && !containers[start] && !containers[end - 1]) {
+        containers.fill(end, start, end);
+      }
     });
     return starts;
   }

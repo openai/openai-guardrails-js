@@ -933,9 +933,12 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       i += 3;
     }
     if (escapes > 0) {
-      // Leave unescaped sentence punctuation outside the mask.
+      // Periods in an explicit query value count toward its decoded size.
+      // Outside a value, leave sentence punctuation outside the mask.
       let end = i;
-      while (text[end - 1] === '.') end--;
+      if (text[start - 1] !== '=') {
+        while (text[end - 1] === '.') end--;
+      }
       _checkDecodedSize('URL', end - start - 2 * escapes);
       yield _urlCandidate(start, text.slice(start, end));
     }

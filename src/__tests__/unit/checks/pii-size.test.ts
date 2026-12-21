@@ -162,6 +162,26 @@ it.each(['next', 'here'])(
   }
 );
 
+it.each([false, true])(
+  'counts literal periods in explicit query values with block=%s',
+  async (block) => {
+    const config = PIIConfig.parse({ detect_encoded_pii: true, block });
+    const atLimit = `?q=${'%78'.repeat(9_999)}.&ok=1`;
+    const allowed = await pii({}, atLimit, config);
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.checked_text).toBe(atLimit);
+
+    const decode = vi.spyOn(globalThis, 'URLSearchParams');
+    for (const text of [`?q=${'%78'.repeat(10_000)}.&ok=1`, `?ok=1&q=${'%78'.repeat(9_999)}..`]) {
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+      expect(result.info.error).toContain('URL decoded content too large (10001 bytes)');
+    }
+    expect(decode).not.toHaveBeenCalled();
+  }
+);
+
 it('counts only the decoded URL candidate before sentence punctuation', async () => {
   const text = `${'%78'.repeat(10_000)}.`;
   const result = await pii(
