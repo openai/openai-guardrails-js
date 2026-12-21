@@ -215,6 +215,30 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     );
   });
 
+  it.each([false, true])(
+    'masks repeated escaped SSNs outside a narrowed match with SSN-only=%s',
+    async (ssnOnly) => {
+      const options = PIIConfig.parse({
+        block,
+        entities: ssnOnly ? [PIIEntity.US_SSN] : undefined,
+        detect_encoded_pii: true,
+      });
+      const split = '%31%32%33%2d\u200b%34%35%2d%36%37%38%39';
+      const bounded = '%31%31%31%2d%32%32%2d%33%33%33%33';
+      for (const suffix of ['', `\u200b+ssn_${split}`]) {
+        const text = `?ref=ssn_${split}+ssn_\u200b${bounded}${suffix}`;
+        const result = await pii({}, text, options);
+        const masked = `?ref=ssn_<US_SSN>+ssn_\u200b<US_SSN>${suffix ? '\u200b+ssn_<US_SSN>' : ''}`;
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.detected_entities).toEqual({
+          US_SSN: [split.replace('\u200b', ''), bounded],
+        });
+        expect(result.info.checked_text).toBe(masked.replaceAll('<US_SSN>', '<US_SSN_ENCODED>'));
+        expect(client.applyPreflightModifications(text, [result])).toBe(masked);
+      }
+    }
+  );
+
   it.each([
     ['alice\u2063%40example.org\u2063123', 'alice%40example.org'],
     ['ali\u2063ce%4\u20630example.org\u2063123', 'alice%40example.org'],

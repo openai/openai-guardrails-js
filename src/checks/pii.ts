@@ -884,7 +884,12 @@ function _detectEncodedPii(readings: PiiReading[], config: PIIConfig) {
     }
     const hits = [whole];
     for (const part of parts) {
-      const entities = part.entities.filter((type) => !whole.entities.includes(type));
+      // Restored boundaries can narrow the token mask to just one
+      // occurrence. Suppress duplicate types only inside that mask.
+      const covered = whole.start <= part.start && whole.end >= part.end;
+      const entities = covered
+        ? part.entities.filter((type) => !whole.entities.includes(type))
+        : part.entities;
       if (entities.length) hits.push({ ...part, entities });
     }
     return hits;
