@@ -58,10 +58,13 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
  * Match keys at lexical boundaries. Retain dotted segments, URL escapes and
  * padding while stopping at surrounding punctuation.
  */
-const KEY_VALUE =
-  /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[\p{L}\p{M}\p{N}_.%+~-]*=*/u;
-const EMBEDDED_KEY = new RegExp(KEY_VALUE.source, 'gu');
-const PREFIXED_KEY = new RegExp(`(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_VALUE.source}`, 'gu');
+const KEY_PREFIX = /(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)/u;
+const KEY_TAIL = /[\p{L}\p{M}\p{N}_.%+~-]*=*/uy;
+const EMBEDDED_PREFIX = new RegExp(KEY_PREFIX.source, 'gu');
+const PREFIXED_KEY = new RegExp(
+  `(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])${KEY_PREFIX.source}${KEY_TAIL.source}`,
+  'gu'
+);
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
@@ -201,8 +204,9 @@ function collectCredentials(
   variants: string[],
   cfg: (typeof CONFIGS)[string],
   credentials: Set<string>,
-  alreadyMatched: boolean
-): boolean {
+  alreadyMatched: boolean,
+  budget: { remaining: number }
+): boolean | undefined {
   const candidate = variants[variants.length - 1];
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
@@ -246,18 +250,50 @@ function collectCredentials(
 
   // A filename in the query must not exempt a key in the path. Check the
   // whole URL once and retain every embedded value for repeat masking.
-  if (urlForms && KEY_VALUE.test(candidate) && (found || looksRandom(candidate, cfg))) {
-    // An asterisk can separate two keys or interrupt a single key.
+  if (urlForms && KEY_PREFIX.test(candidate) && (found || looksRandom(candidate, cfg))) {
+    // Joining a fragment can restore a split prefix. Only consider new prefixes
+    // across that boundary, so an ordinary path plus an anchor stays exempt.
+    let boundaries: Uint8Array | undefined;
+    if (!urlForms.has(candidate)) {
+      boundaries = new Uint8Array(candidate.length);
+      let offset = 0;
+      for (const char of variants[0]) {
+        if (char === '#') boundaries[offset] = 1;
+        else if (char !== '*') offset += char.length;
+      }
+      urlForms.add(candidate);
+    }
     for (const urlText of urlForms) {
       // Keep colons intact for the SHA: prefix.
-      for (const [part] of urlText.matchAll(/[^/?#@&=]+/g)) {
+      for (const { 0: part, index } of urlText.matchAll(/[^/?#@&=]+/g)) {
         if (isWordPath(unwrappedValue(part))) continue;
-        let matched = false;
-        for (const [embedded] of part.matchAll(EMBEDDED_KEY)) {
-          rememberValue(credentials, embedded);
-          matched = true;
+        let end = 0;
+        for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
+          const afterPrefix = start + prefix.length;
+          if (
+            boundaries &&
+            urlText === candidate &&
+            !boundaries.subarray(index + start + 1, index + afterPrefix).includes(1)
+          ) {
+            continue;
+          }
+
+          // An incidental prefix (as in "task-token-...") may precede the
+          // actual key. Share the tail scan and bound overlapping suffix work.
+          const nested = start < end;
+          if (nested && !/[-_]/.test(part[start - 1])) continue;
+          if (afterPrefix > end) {
+            KEY_TAIL.lastIndex = afterPrefix;
+            KEY_TAIL.test(part);
+            end = KEY_TAIL.lastIndex;
+          }
+          if (nested) {
+            budget.remaining -= end - start;
+            if (budget.remaining < 0) return undefined;
+          }
+          rememberValue(credentials, part.slice(start, end));
         }
-        if (matched) {
+        if (end) {
           rememberValue(credentials, part);
           found = true;
         }
@@ -343,11 +379,15 @@ function markCustomMatches(
  * credential length. Bound the total number of code units compared even for
  * many different lengths or one very long token.
  */
-function maskRepeats(text: string, mask: Uint8Array, credentials: Set<string>): boolean {
+function maskRepeats(
+  text: string,
+  mask: Uint8Array,
+  credentials: Set<string>,
+  remaining: number
+): boolean {
   const lengths = [...new Set(Array.from(credentials, (value) => value.length))].sort(
     (a, b) => a - b
   );
-  let remaining = MAX_REPEAT_COMPARISONS;
   for (const { 0: token, index } of text.matchAll(/\S+/g)) {
     if (mask[index]) continue;
     for (const size of lengths) {
@@ -411,6 +451,7 @@ function detectSecretKeys(
     }
   }
 
+  const budget = { remaining: MAX_REPEAT_COMPARISONS };
   let bearerStart = -1;
   let hasUnmaskedTokens = false;
   for (const { 0: token, index } of text.matchAll(/\S+/g)) {
@@ -418,7 +459,9 @@ function detectSecretKeys(
     const candidate = variants[variants.length - 1];
     const end = index + token.length;
     const matched = bearerStart !== -1 || mask.subarray(index, end).includes(1);
-    if (collectCredentials(variants, cfg, credentials, matched)) {
+    const detected = collectCredentials(variants, cfg, credentials, matched, budget);
+    if (detected === undefined) return blockedResult();
+    if (detected) {
       // A partial custom match must not expose the remainder of a credential.
       mask.fill(1, bearerStart === -1 ? index : bearerStart, end);
       for (const value of variants) {
@@ -434,7 +477,11 @@ function detectSecretKeys(
     }
     bearerStart = BEARER.test(candidate) ? index : -1;
   }
-  if (hasUnmaskedTokens && credentials.size && !maskRepeats(text, mask, credentials)) {
+  if (
+    hasUnmaskedTokens &&
+    credentials.size &&
+    !maskRepeats(text, mask, credentials, budget.remaining)
+  ) {
     return blockedResult();
   }
 

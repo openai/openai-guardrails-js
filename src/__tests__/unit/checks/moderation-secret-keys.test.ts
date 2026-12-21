@@ -228,6 +228,8 @@ describe('secret key guardrail', () => {
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/task-list',
+        'https://example.org/task-list#section2',
+        'https://example.org/task-list.html#usage',
         'https://example.org/task-list?file=notes.txt',
         'https://example.org/download?file=my-api-reference.md',
         'https://example.org/reset-token-explanation',
@@ -287,6 +289,27 @@ describe('secret key guardrail', () => {
           config
         );
         expect(ordinary.info.masked_text).toContain('my-sk-list.txt');
+      }
+    }
+  );
+
+  it.each(['balanced', 'permissive'] as const)(
+    'retains URL keys split by markers or following an incidental prefix in %s mode',
+    async (threshold) => {
+      const config = SecretKeysConfig.parse({ threshold });
+      for (const path of ['reset-to#ken-34ac02', 'task-token-34ac02', 'task-to#ken-34ac02']) {
+        const input = `https://example.org/${path} my-token-34ac02.txt`;
+        const result = await secretKeysCheck({}, input, config);
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(
+          'token-34ac02'
+        );
+        const plainTextError = await checkPlainText(input, {
+          guardrails: [{ name: 'Secret Keys', config }],
+        }).catch((err: unknown) => err);
+        expect(plainTextError).toBeInstanceOf(Error);
+        expect(JSON.stringify(plainTextError)).not.toContain('token-34ac02');
       }
     }
   );
@@ -641,6 +664,7 @@ describe('secret key guardrail', () => {
     for (const text of [
       'é'.repeat(524_289),
       'sk-a '.repeat(100_001),
+      `https://example.org/${'token-'.repeat(5000)}34ac02`,
       `sk-very-long-example ${'b'.repeat(500_000)}`,
     ]) {
       const result = await secretKeysCheck({}, text, SecretKeysConfig.parse({}));
