@@ -485,9 +485,41 @@ describe('urls guardrail', () => {
   });
 
   it.each([
+    'https://evil.test',
+    'mailto:user@evil.test',
+    '//[::1]',
+    '//3221225985',
+    'javascript:[1]',
+  ])(
+    'checks Markdown links and images appended to an allowed URL with target %s',
+    async (target) => {
+      for (const label of ['[x]', '![x]']) {
+        const text = `https://example.test/docs${label}(${target})`;
+        const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+        expect(result.info.blocked).toEqual([target]);
+        expect(result.info.allowed).toEqual([text]);
+      }
+    }
+  );
+
+  it.each(['[<a href="URL">link</a>]', "[<a href='URL'>link</a>]", '[<URL>]', '[See URL'])(
+    'keeps the complete destination after a closing bracket in %s',
+    async (wrapper) => {
+      const link = 'https://example.test/docs/x]\\..\\..\\private';
+      const result = await urls(
+        {},
+        wrapper.replace('URL', link),
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual([link]);
+    }
+  );
+
+  it.each([
     'https://example.test/docs/x)[y](z)\\..\\..\\private',
     '<https://example.test/docs)[label](bar)/../private>',
     '[link](https://example.test/docs/x(foo)[y](z)\\..\\..\\private)',
+    '(https://example.test/docs/x)\\..\\..\\private',
   ])('keeps Markdown-like punctuation within a path in %s', async (text) => {
     const result = await urls(
       {},

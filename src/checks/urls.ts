@@ -134,11 +134,12 @@ function detectUrls(text: string): string[] {
   let labelDepth = 0;
   let labelCursor = 0;
   let checkedThrough = 0;
-  const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
+  const schemeRanges: { start: number; schemeEnd: number; end: number; reportEnd: number }[] = [];
   for (let candidate = schemePattern.exec(text); candidate; candidate = schemePattern.exec(text)) {
     // Exclude only the captured URL, leaving discarded prefixes available
     // for independent domain/IP validation.
     let end = schemePattern.lastIndex;
+    let reportEnd: number | undefined;
     const start = end - candidate[1].length;
     const schemeEnd = candidate[1].startsWith('//') ? start : start + candidate[1].indexOf(':');
     if (candidate[1].toLowerCase() !== 'mailto:') {
@@ -155,14 +156,20 @@ function detectUrls(text: string): string[] {
       // as well as each adjacent link, without rescanning every suffix.
       const checkFull = start >= checkedThrough;
       const { split, tokenEnd } = scanUrlBody(text, start, end, labelDepth > 0, checkFull);
+      end = split ?? tokenEnd;
       if (checkFull && split !== undefined) {
         checkedThrough = tokenEnd;
-        detectedUrls.push(text.slice(start, tokenEnd));
+        if (text[split] === '(') {
+          // Rescan a potential Markdown destination, without reporting the
+          // truncated text before the opening parenthesis as a separate URL.
+          reportEnd = tokenEnd;
+        } else {
+          detectedUrls.push(text.slice(start, tokenEnd));
+        }
       }
-      end = split ?? tokenEnd;
       schemePattern.lastIndex = end;
     }
-    schemeRanges.push({ start, schemeEnd, end });
+    schemeRanges.push({ start, schemeEnd, end, reportEnd: reportEnd ?? end });
   }
 
   // Read mail recipients only up to the next scheme. A comma continues a
@@ -171,7 +178,7 @@ function detectUrls(text: string): string[] {
   const mailbox = /[\p{L}\p{M}\p{N}.!$%&'*+_~=-]+@[\p{L}\p{M}\p{N}._-]+/u;
   const mailRecipients = new RegExp(`^${mailbox.source}(?:,${mailbox.source})*`, 'u');
   for (const [index, range] of schemeRanges.entries()) {
-    let end = range.end;
+    let end = range.reportEnd;
     if (end === range.schemeEnd + 1) {
       const tail = text.slice(end, schemeRanges[index + 1]?.start);
       const recipients =
@@ -277,9 +284,14 @@ function scanUrlBody(
   checkFull: boolean
 ): { split: number | undefined; tokenEnd: number } {
   const boundary =
-    /(?<adjacent>(?:[,;，、；。—[]|\](?!\/))(?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|[()[\]]/gi;
+    /(?<adjacent>(?:[,;，、；。—[]|\](?!\/))(?=(?:[a-z][a-z0-9+.-]*:)?\/\/|data:|javascript:|vbscript:|mailto:))|(?<delimiter>[\s<>"{}|^`])|['()[\]]/gi;
   boundary.lastIndex = contentStart;
-  const inParentheses = text[start - 1] === '(';
+  const opener = text[start - 1];
+  // A label outside a quoted or angle-delimited destination cannot close
+  // that destination. Otherwise a closing wrapper must also end the token
+  // or introduce another link, never discard a continuing path.
+  const label = inLabel && !/["'<`(]/.test(opener);
+  const afterWrapper = /$|[\s<>"{}|^`()[\]]|:?(?:[a-z][a-z0-9+.-]*:|\/\/)/iy;
   let brackets = 0;
   let parentheses = 0;
   let split: number | undefined;
@@ -289,15 +301,23 @@ function scanUrlBody(
     if (match[0] === ']') brackets--;
     if (match[0] === '(') parentheses++;
     if (match[0] === ')') parentheses--;
+    const closesWrapper =
+      (match[0] === ']' && label && brackets < 0) ||
+      (match[0] === ')' && opener === '(' && parentheses < 0);
+    afterWrapper.lastIndex = match.index + 1;
     if (
       match.groups?.delimiter ||
-      (inLabel && brackets < 0) ||
-      (inParentheses && parentheses < 0)
+      (match[0] === "'" && opener === "'") ||
+      (closesWrapper && afterWrapper.test(text))
     ) {
       tokenEnd = match.index;
       break;
     }
-    if (match.groups?.adjacent && match.index > contentStart) {
+    // A new Markdown link or image can start inside a preceding URL token.
+    // Leave its destination visible to both prefix scans while also checking
+    // the original token, which may contain a path traversal across "](".
+    const destination = match[0] === '(' && text[match.index - 1] === ']';
+    if ((match.groups?.adjacent || destination) && match.index > contentStart) {
       split ??= match.index;
       if (!checkFull) {
         return { split, tokenEnd: split };

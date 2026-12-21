@@ -47,10 +47,13 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.info.blocked).toContain(prefix);
   });
 
-  it('checks a bracketed control-bearing scheme after an allowed link', async () => {
-    const result = await urls({}, 'https://example.com/docs/x[java\nscript:1]', config);
-    expect(result.info.blocked).toContain('java\nscript:');
-  });
+  it.each(['[java\nscript:1]', '[x](java\nscript:1)', '![x](java\nscript:1)'])(
+    'checks a control-bearing scheme in %j after an allowed link',
+    async (suffix) => {
+      const result = await urls({}, `https://example.com/docs/x${suffix}`, config);
+      expect(result.info.blocked).toContain('java\nscript:');
+    }
+  );
 
   it.each(['1', '1.', '+', '-.', '123+.-'])(
     'preserves the existing URL boundary after prefix %j',
