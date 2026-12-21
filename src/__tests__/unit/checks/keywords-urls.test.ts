@@ -394,6 +394,11 @@ describe('urls guardrail', () => {
     "['mailto:user@example.com','https://other.test']",
     'mailto:user@example.com;https://other.test',
     '(mailto:user@example.com)(https://other.test)',
+    'mailto:user@example.com，https://other.test',
+    'mailto:user@example.com、https://other.test',
+    'mailto:user@example.com；https://other.test',
+    'mailto:user@example.com。https://other.test',
+    'mailto:user@example.com—https://other.test',
   ])('checks the separate URL next to an allowed mail link in %s', async (text) => {
     const result = await urls(
       {},
@@ -410,6 +415,27 @@ describe('urls guardrail', () => {
     const result = await urls({}, link, UrlsConfig.parse({ allowed_schemes: ['mailto'] }));
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info.detected).toEqual([link]);
+  });
+
+  it.each(['，', '&', '?body='])(
+    'checks bare domains after a recipient and %s',
+    async (separator) => {
+      const result = await urls(
+        {},
+        `mailto:user@example.com${separator}other.test`,
+        UrlsConfig.parse({ allowed_schemes: ['mailto'], url_allow_list: ['example.com'] })
+      );
+      expect(result.info.blocked).toEqual(['other.test']);
+    }
+  );
+
+  it('checks explicit destinations even inside an allowed mail link', async () => {
+    const result = await urls(
+      {},
+      'mailto:user@example.com?body=https://other.test',
+      UrlsConfig.parse({ allowed_schemes: ['mailto', 'https'], url_allow_list: ['example.com'] })
+    );
+    expect(result.info.blocked).toEqual(['https://other.test']);
   });
 
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(
