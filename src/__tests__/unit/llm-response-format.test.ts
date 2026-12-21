@@ -121,13 +121,37 @@ describe('Jailbreak response format', () => {
   );
 
   it.each([
-    ['https://API.OPENAI.COM:443/v1/', undefined],
-    ['https://example.invalid/v1', 0],
-  ] as const)('selects the temperature for chat-latest on %s', async (baseURL, temperature) => {
-    const client = new OpenAI({ apiKey: 'test-key', baseURL });
+    ['https://API.OPENAI.COM:443/v1/', undefined, true],
+    ['https://mtls.api.openai.com/v1', undefined, false],
+    ['https://eu.api.openai.com/v1', 0, false],
+    ['https://example.invalid/v1', 0, false],
+    ['/v1', 0, false],
+  ] as const)(
+    'selects the temperature for chat-latest on %s',
+    async (baseURL, temperature, identifier) => {
+      const client = new OpenAI({ apiKey: 'test-key', baseURL });
+      const create = mockCompletion(client, '{"flagged":false,"confidence":0.1}');
+      await jailbreak(
+        { guardrailLlm: client },
+        'Example',
+        LLMConfig.parse({ model: 'chat-latest' })
+      );
+      const params = create.mock.calls[0][0];
+      expect(params.temperature).toBe(temperature);
+      expect('safety_identifier' in params).toBe(identifier);
+    }
+  );
+
+  it('keeps Azure deployment settings even with a matching base URL', async () => {
+    const client = new AzureOpenAI({
+      apiKey: 'test-key',
+      baseURL: 'https://mtls.api.openai.com/v1',
+      apiVersion: '2024-10-21',
+    });
     const create = mockCompletion(client, '{"flagged":false,"confidence":0.1}');
     await jailbreak({ guardrailLlm: client }, 'Example', LLMConfig.parse({ model: 'chat-latest' }));
-    expect(create.mock.calls[0][0].temperature).toBe(temperature);
+    expect(create.mock.calls[0][0].temperature).toBe(0);
+    expect(create.mock.calls[0][0]).not.toHaveProperty('safety_identifier');
   });
 
   it.each([

@@ -21,7 +21,11 @@ import {
   tokenUsageToDict,
 } from '../types';
 import type { NormalizedConversationEntry } from '../utils/conversation';
-import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../utils/safety-identifier';
+import {
+  isAzureClient,
+  SAFETY_IDENTIFIER,
+  supportsSafetyIdentifier,
+} from '../utils/safety-identifier';
 
 /**
  * Default maximum number of conversation turns to include for multi-turn analysis.
@@ -403,6 +407,14 @@ function logLLMError(level: 'error' | 'warn', ...args: unknown[]): void {
   }
 }
 
+function isGlobalOpenAIEndpoint(client: OpenAI): boolean {
+  if (isAzureClient(client)) return false;
+  const { baseURL } = client;
+  const endpoint =
+    typeof baseURL === 'string' ? URL.parse(baseURL)?.href.replace(/\/$/, '') : undefined;
+  return endpoint === 'https://api.openai.com/v1' || endpoint === 'https://mtls.api.openai.com/v1';
+}
+
 /**
  * Run an LLM analysis for a given prompt and user input.
  *
@@ -464,20 +476,14 @@ export async function runLLM<TOutput extends ZodTypeAny>(
       response_format: { type: 'json_object' },
     };
 
-    const sendSafetyIdentifier = supportsSafetyIdentifier(client);
-    const isOpenAIChatAlias =
-      model === 'chat-latest' &&
-      sendSafetyIdentifier &&
-      typeof client.baseURL === 'string' &&
-      new URL(client.baseURL).href.replace(/\/$/, '') === 'https://api.openai.com/v1';
-
     // The moving Chat alias can also require the default sampling settings.
+    const isOpenAIChatAlias = model === 'chat-latest' && isGlobalOpenAIEndpoint(client);
     if (!isOpenAIChatAlias && !/^gpt-6(?:[.-]|$)/.test(model)) {
       params.temperature = model.includes('gpt-5') ? 1 : 0;
     }
 
     // Only include safety_identifier for official OpenAI API (not Azure or local providers)
-    if (sendSafetyIdentifier) {
+    if (supportsSafetyIdentifier(client)) {
       params.safety_identifier = SAFETY_IDENTIFIER;
 
       // Limit schema enforcement to the GPT-4.1 family and our standard outputs.
