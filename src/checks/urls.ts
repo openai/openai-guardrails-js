@@ -488,12 +488,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         // the rest of the token resolves to a different path.
         detectedUrls.push(text.slice(start, destinationEnd));
       }
-      // Check the full destination but resume scanning at the ordinary
-      // token boundary. Count overlapping Markdown destinations too.
+      // A full destination can overlap later links whenever it extends
+      // past the point where scanning resumes, regardless of its source.
       const markdownEnd = checkFull ? markdownEnds.get(start) : undefined;
       reportEnd = Math.max(tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
-      if (checkFull && (split !== undefined || markdownEnd !== undefined)) {
+      if (checkFull && reportEnd > end) {
         // A later mail field can change the host or canonical path. Check
         // the field's own destination as well as the full ambiguous link.
         if (context.resume !== undefined && context.resume < tokenEnd) {
@@ -675,11 +675,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           resume ?? text.length
         );
       }
-      const markdownEnd = markdownEnds.get(candidate.index);
       // An ordinary last link can still overlap all the preceding paths.
-      const checkFull =
-        canCheckFull(bareOverlaps, candidate.index) &&
-        (extendedPath !== undefined || markdownEnd !== undefined);
+      const checkFull = canCheckFull(bareOverlaps, candidate.index);
       if (checkFull && extendedPath) {
         match = text.slice(candidate.index, extendedPath.end);
         if (resume !== undefined && resume < extendedPath.end) {
@@ -697,7 +694,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           imageEnd ??
           images.sources.get(candidate.index) ??
           quotedAttributeEnd(text, candidate.index) ??
-          (checkFull ? markdownEnd : undefined);
+          (checkFull ? markdownEnds.get(candidate.index) : undefined);
         if (destinationEnd !== undefined) {
           const value = text.slice(candidate.index, destinationEnd);
           if (imageEnd === undefined && value.length + 1 < match.length) {
@@ -708,11 +705,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         }
         const target = combined ? match : mailTarget(candidate.index, match);
         detectedUrls.push(target);
-        if (checkFull) {
-          bareOverlaps.push({
-            end: Math.max(extendedPath?.end ?? 0, candidate.index + match.length),
-            target,
-          });
+        const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
+        if (checkFull && reportEnd > pattern.lastIndex) {
+          bareOverlaps.push({ end: reportEnd, target });
         }
         if (candidate.index >= coveredEnd) {
           // Extend containment only, leaving extraction and validation unchanged.

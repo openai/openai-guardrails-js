@@ -1272,6 +1272,28 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'counts a quoted destination extending past a token boundary on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      const link = `${host}/docs/f`;
+      const within = `${host}/docs/x>${Array<string>(15).fill(link).join(',')}`;
+      const outer = `${within},${link}`;
+      for (const template of ['<a href="URL">', "<img src='URL'>", '<img srcset="URL 1x">']) {
+        const separate = template.replace('URL', within).repeat(2);
+        const allowed = await urls({}, separate, config);
+        expect(allowed.tripwireTriggered).toBe(false);
+        expect(allowed.info.allowed).toContain(within);
+
+        const result = await urls({}, template.replace('URL', outer), config);
+        expect(result.info.blocked).toEqual([outer]);
+        expect(result.info.blocked_reasons).toEqual([
+          `${outer}: More than 16 overlapping URL interpretations`,
+        ]);
+      }
+    }
+  );
+
   it('allows complete quoted paths and separate list entries', async () => {
     const first = "https://example.test/docs/O'Brien";
     const second = 'https://example.test/guide';
