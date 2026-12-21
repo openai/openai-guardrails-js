@@ -120,11 +120,14 @@ describe('Jailbreak response format', () => {
     }
   );
 
-  it('keeps the temperature for a custom deployment named chat-latest', async () => {
-    const client = new OpenAI({ apiKey: 'test-key', baseURL: 'https://example.invalid/v1' });
+  it.each([
+    ['https://API.OPENAI.COM:443/v1/', undefined],
+    ['https://example.invalid/v1', 0],
+  ] as const)('selects the temperature for chat-latest on %s', async (baseURL, temperature) => {
+    const client = new OpenAI({ apiKey: 'test-key', baseURL });
     const create = mockCompletion(client, '{"flagged":false,"confidence":0.1}');
     await jailbreak({ guardrailLlm: client }, 'Example', LLMConfig.parse({ model: 'chat-latest' }));
-    expect(create.mock.calls[0][0].temperature).toBe(0);
+    expect(create.mock.calls[0][0].temperature).toBe(temperature);
   });
 
   it.each([

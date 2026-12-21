@@ -468,7 +468,8 @@ export async function runLLM<TOutput extends ZodTypeAny>(
     const isOpenAIChatAlias =
       model === 'chat-latest' &&
       sendSafetyIdentifier &&
-      client.baseURL?.replace(/\/$/, '') === 'https://api.openai.com/v1';
+      typeof client.baseURL === 'string' &&
+      new URL(client.baseURL).href.replace(/\/$/, '') === 'https://api.openai.com/v1';
 
     // The moving Chat alias can also require the default sampling settings.
     if (!isOpenAIChatAlias && !/^gpt-6(?:[.-]|$)/.test(model)) {
