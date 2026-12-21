@@ -118,8 +118,25 @@ type Range = Pick<ReplacementSpan, 'start' | 'end'>;
 // Both callers visit candidates from right to left. Keep the first isolated
 // @ (or %40) at or after the candidate start without scanning its text.
 export function isolatedLabelMatcher(text: string, emails: Range[]) {
+  // Only alphabetic text outside an isolate can be treated as a label.
+  // Record the start of each run once for all overlapping candidates.
+  const letters = new Uint32Array(text.length + 1);
+  for (let i = 0; i < text.length; i++) {
+    letters[i + 1] = /[A-Za-z]/.test(text[i]) ? letters[i] : i + 1;
+  }
+
   const markers: { start: number; end: number; address: Range }[] = [];
+  const groups = new Map<number, Range>();
   for (const address of emails) {
+    // A single encoded token can span several complete isolates. Link
+    // adjacent addresses only when the letters between them form a label.
+    // Index each possible group end so later hits need no rescan.
+    const previous = groups.get(letters[address.start]);
+    groups.set(
+      letters[address.end],
+      previous ? { start: previous.start, end: address.end } : address
+    );
+
     for (const mark of text.slice(address.start, address.end).matchAll(/@|%40/g)) {
       const start = address.start + mark.index;
       markers.push({ start, end: start + mark[0].length, address });
@@ -128,16 +145,12 @@ export function isolatedLabelMatcher(text: string, emails: Range[]) {
   markers.sort((a, b) => a.start - b.start);
   let next = markers.length;
 
-  // Only alphabetic text outside an isolate can be treated as a label.
-  // Record the start of each run once for all overlapping candidates.
-  const letters = new Uint32Array(text.length + 1);
-  for (let i = 0; i < text.length; i++) {
-    letters[i + 1] = /[A-Za-z]/.test(text[i]) ? letters[i] : i + 1;
-  }
-
   return (outer: Range, inner: Range | undefined, email: boolean): boolean => {
     if (inner && outer.start <= inner.start && outer.end >= inner.end) {
-      return letters[inner.start] <= outer.start && letters[outer.end] <= inner.end;
+      if (letters[inner.start] > outer.start) return false;
+      if (letters[outer.end] <= inner.end) return true;
+      const group = email && groups.get(letters[outer.end]);
+      return !!group && group.start <= inner.start && group.end <= outer.end;
     }
     if (!email) return false;
     while (next && markers[next - 1].start >= outer.start) next--;

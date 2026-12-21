@@ -355,6 +355,39 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     expect(client.applyPreflightModifications(text, [result])).toBe('<EMAIL_ADDRESS>');
   });
 
+  it.each([
+    ['%61%40%62.co', '%63%40%64.co'],
+    ['a%40b.co', 'c%40d.co'],
+  ])('keeps labels between isolated encoded addresses starting with %s', async (first, second) => {
+    const text = `To\u2066${first}\u2069or\u2066${second}\u2069`;
+    const expected = 'To\u2066<EMAIL_ADDRESS_ENCODED>\u2069or\u2066<EMAIL_ADDRESS_ENCODED>\u2069';
+    const clientMask = 'To\u2066<EMAIL_ADDRESS>\u2069or\u2066<EMAIL_ADDRESS>\u2069';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [first, second] });
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(clientMask);
+
+    // Replay a joined spelling found elsewhere without merging the isolates.
+    const mixed = `${text}next and To${first}or${second}next`;
+    const extra = await pii({}, mixed, config);
+    expect(extra.info.checked_text).toBe(`${expected}next and <EMAIL_ADDRESS_ENCODED>`);
+    expect(client.applyPreflightModifications(mixed, [extra])).toBe(
+      `${clientMask}next and <EMAIL_ADDRESS>`
+    );
+  });
+
+  it.each(['or3', 'or+'])(
+    'keeps the full mask when %s extends an isolated address',
+    async (between) => {
+      const text = `To\u2066a%40b.co\u2069${between}\u2066c%40d.co\u2069`;
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('<EMAIL_ADDRESS_ENCODED>');
+      expect(client.applyPreflightModifications(text, [result])).toBe('<EMAIL_ADDRESS>');
+    }
+  );
+
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';
