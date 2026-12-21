@@ -190,7 +190,9 @@ function hasAllowedExtension(value: string): boolean {
 
 // Word-separated paths can score highly from separators and a version
 // suffix. Permit title case but keep checking mixed-case credentials.
-function isWordPath(part: string): boolean {
+function isWordPath(component: string): boolean {
+  // Components are already split at fragments. Ignore emphasis within a word.
+  const part = unwrappedValue(component.replace(/\*/g, ''));
   const stem = hasAllowedExtension(part) ? part.slice(0, part.lastIndexOf('.')) : part;
   // A second word or a version suffix must follow the first word.
   return (
@@ -257,7 +259,7 @@ function collectCredentials(
       : token.matchAll(/[\w.%+~-]+=*/g);
     for (const [part] of parts) {
       if (part === token) continue;
-      if (exemptUrl && isWordPath(unwrappedValue(part))) continue;
+      if (exemptUrl && isWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;
@@ -281,19 +283,21 @@ function collectCredentials(
     for (const urlText of urlForms) {
       // Keep colons intact for the SHA: prefix.
       for (const { 0: part, index } of urlText.matchAll(/[^/?#@&=]+/g)) {
-        if (isWordPath(unwrappedValue(part))) continue;
+        if (isWordPath(part)) continue;
         let end = 0;
         for (const { 0: prefix, index: start } of part.matchAll(EMBEDDED_PREFIX)) {
           const afterPrefix = start + prefix.length;
           if (originalOffsets && urlText === candidate) {
             const rawStart = originalOffsets[index + start];
-            const rawEnd = originalOffsets[index + afterPrefix - 1] + 1;
+            // The next normalized offset skips markers both within the
+            // prefix and immediately before its value.
+            const rawEnd = originalOffsets[index + afterPrefix] ?? original.length;
             const split = rawEnd - rawStart > prefix.length;
             const crossesFragment = split && original.slice(rawStart, rawEnd).includes('#');
             if (split && (found || !joinedFragment || crossesFragment)) {
               // Joining a split prefix can also erase the next separator.
               // These original tails cannot overlap because each stops at
-              // the first marker, including one inside the next split prefix.
+              // the first marker, including one in or after the next prefix.
               KEY_TAIL.lastIndex = rawEnd;
               KEY_TAIL.test(original);
               if (KEY_TAIL.lastIndex > rawEnd) {
@@ -330,7 +334,11 @@ function collectCredentials(
             budget.remaining -= end - start;
             if (budget.remaining < 0) return undefined;
           }
-          rememberValue(credentials, part.slice(start, end));
+          // A marker before the value leaves only the bare prefix in this
+          // form. The normalized form records the complete credential.
+          if (end > afterPrefix || !/[*#]/.test(urlText[index + afterPrefix])) {
+            rememberValue(credentials, part.slice(start, end));
+          }
         }
         if (end) {
           rememberValue(credentials, part);

@@ -244,6 +244,9 @@ describe('secret key guardrail', () => {
         'https://example.org/Documentation-v1.2.3',
         '*https://example.org/Documentation-v1.2.3*',
         '**https://example.org/quick-start-guide-v2.html**',
+        'https://example.org/quick-**start**-guide-v2.html',
+        'https://example.org/documentation-**v2**.html',
+        'https://example.org/ta**sk**-list#section2',
         '**ht#tps://example.org/quick-start-guide-v2.html#usage**',
         'https://example.org/quick-start-guide-v2.html',
         'https://example.org/quick-start-guide-v2.0.html',
@@ -374,20 +377,26 @@ describe('secret key guardrail', () => {
         'https://example.org/reset-to*ken-34ac02#reset-token-68ad03',
         'https://example.org/reset-to#ken-34ac02#reset-token-68ad03',
         'https://example.org/reset-to*ken-34ac02*reset-token-68ad03',
+        'https://example.org/reset-to*ken-*34ac02*reset-token-68ad03',
+        'https://example.org/reset-to#ken-#34ac02*reset-token-68ad03',
+        'https://example.org/reset-token-**34ac02**reset-token-##68ad03',
+        'https://example.org/reset-token-#*34ac02#reset-to*ken-*#68ad03',
         'https://example.org/reset-to**#ken-34ac02##*reset-to#*ken-68ad03',
         'https://example.org/reset-token-34#ac02*reset-token-68#ad03',
         'https://reset-token-34ac02:reset-token-68ad03@example.org',
       ]) {
-        const input = `${url} my-token-34ac02.txt my-token-68ad03.txt`;
+        const input = `${url} my-token-34ac02.txt my-token-68ad03.txt my-token-other.txt`;
         const result = await secretKeysCheck({}, input, config);
-        expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
-        expect(JSON.stringify(result)).not.toContain('token-');
-        expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('token-');
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET> my-token-other.txt');
         const plainTextError = await checkPlainText(input, {
           guardrails: [{ name: 'Secret Keys', config }],
         }).catch((err: unknown) => err);
         expect(plainTextError).toBeInstanceOf(Error);
-        expect(JSON.stringify(plainTextError)).not.toContain('token-');
+        for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+          const serialized = JSON.stringify(data);
+          expect(serialized).not.toContain('34ac02');
+          expect(serialized).not.toContain('68ad03');
+        }
       }
     }
   );
