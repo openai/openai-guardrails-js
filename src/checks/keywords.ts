@@ -49,6 +49,10 @@ const isWordChar = (() => {
   };
 })();
 
+function normalizeForMatching(value: string): string {
+  return value.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFKC');
+}
+
 export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
   _ctx,
   text,
@@ -59,7 +63,8 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
   const { keywords } = actualConfig as KeywordsConfig;
 
   // Sanitize keywords by stripping trailing punctuation
-  const sanitizedKeywords = keywords.map((keyword: string) => {
+  const sanitizedKeywords = keywords.map((original) => {
+    const keyword = normalizeForMatching(original);
     let end = keyword.length;
     // Scan the suffix once instead of retrying a trailing-punctuation regex.
     while (end > 0 && '.,!?;:'.includes(keyword[end - 1])) {
@@ -104,15 +109,17 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
   const pattern = new RegExp(patternText, 'giu'); // case-insensitive, global, unicode aware
 
   const matches: string[] = [];
-  let match: RegExpExecArray | null;
   const seen = new Set<string>();
 
-  // Find all matches and collect unique ones (case-insensitive)
-  while ((match = pattern.exec(text)) !== null) {
-    const matchedText = match[0];
-    if (!seen.has(matchedText.toLowerCase())) {
-      matches.push(matchedText);
-      seen.add(matchedText.toLowerCase());
+  // Keep literal matches when removing invisible separators joins two words.
+  const normalized = normalizeForMatching(text);
+  for (const candidate of normalized === text ? [text] : [text, normalized]) {
+    for (const [matchedText] of candidate.matchAll(pattern)) {
+      const key = matchedText.toLowerCase();
+      if (!seen.has(key)) {
+        matches.push(matchedText);
+        seen.add(key);
+      }
     }
   }
 

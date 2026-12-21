@@ -9,6 +9,36 @@ import { UrlsConfig, urls } from '../../../checks/urls';
 import type { GuardrailResult } from '../../../types';
 
 describe('keywords guardrail', () => {
+  it.each(['se\u200bcret', 'se\u2063cret', 'ｓｅｃｒｅｔ', 'se\ufe0fcret'])(
+    'normalizes invisible and compatibility characters in %j for both checks',
+    async (text) => {
+      for (const check of [keywordsCheck, competitorsCheck]) {
+        const result = await check({}, text, { keywords: ['secret'] });
+        expect(result.tripwireTriggered).toBe(true);
+        expect(result.info.matchedKeywords).toEqual(['secret']);
+        expect(result.info.textLength).toBe(text.length);
+      }
+    }
+  );
+
+  it('normalizes configured terms before escaping regex metacharacters', async () => {
+    const keywords = ['Ｃ＋＋\u200b!', '\u200b'];
+    const result = await keywordsCheck({}, 'C++', { keywords });
+    expect(result.info.originalKeywords).toEqual(keywords);
+    expect(result.info.matchedKeywords).toEqual(['C++']);
+    expect((await keywordsCheck({}, 'CCC', { keywords })).tripwireTriggered).toBe(false);
+  });
+
+  it('keeps existing word boundaries and deduplicates normalized matches', async () => {
+    const result = await keywordsCheck({}, 'x\u200bsecret and pri\u200bvate private', {
+      keywords: ['secret', 'private'],
+    });
+    expect(result.info.matchedKeywords).toEqual(['secret', 'private']);
+    expect(
+      (await keywordsCheck({}, 'se\u200bcretly', { keywords: ['secret'] })).tripwireTriggered
+    ).toBe(false);
+  });
+
   it.each([
     ['secret.,!?;:', 'secret'],
     ['.,!?;:', ''],
@@ -294,6 +324,40 @@ describe('UrlsConfig', () => {
 });
 
 describe('urls guardrail', () => {
+  it.each(['mailto:user@example.com', 'MAILTO:local', 'mailto:?subject=hello'])(
+    'checks the scheme of %s even when the recipient domain is allowed',
+    async (candidate) => {
+      const result = await urls(
+        {},
+        candidate,
+        UrlsConfig.parse({ url_allow_list: ['example.com'] })
+      );
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.detected).toEqual([candidate]);
+      expect(result.info.blocked_reasons).toEqual([`${candidate}: Blocked scheme: mailto`]);
+    }
+  );
+
+  it('recognizes allowed mail links without absorbing adjacent standalone URLs', async () => {
+    const link = 'mailto:user@example.com?subject=hello';
+    const result = await urls(
+      {},
+      `${link} https://other.test`,
+      UrlsConfig.parse({ allowed_schemes: ['mailto'] })
+    );
+    expect(result.info.allowed).toEqual([link]);
+    expect(result.info.blocked).toEqual(['https://other.test']);
+  });
+
+  it('rejects mail links with control characters in the scheme', async () => {
+    const result = await urls(
+      {},
+      'ma\tilto:local',
+      UrlsConfig.parse({ allowed_schemes: ['mailto'] })
+    );
+    expect(result.tripwireTriggered).toBe(true);
+  });
+
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(
     'retains the explicit %s scheme for policy validation',
     async (scheme) => {

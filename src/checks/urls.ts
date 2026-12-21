@@ -21,7 +21,7 @@ const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // before whitespace tokenization can discard part of the scheme. Match only
 // the prefix: joining the following text could absorb ordinary prose or email.
 const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
-  `(?<![a-z0-9+.-])[0-9+.-]*(${['http', 'https', 'ftp', 'data', 'javascript', 'vbscript']
+  `(?<![a-z0-9+.-])[0-9+.-]*(${['http', 'https', 'ftp', ...HOSTLESS_SCHEMES]
     .map(
       (scheme) =>
         [...scheme, ':'].join('[\\t\\n\\r]*') +
@@ -123,7 +123,7 @@ function detectUrls(text: string): string[] {
   // Consume non-letter prefixes at token boundaries without retrying every
   // suffix of a long scheme-like token. The capture retains only the URL.
   const schemePattern =
-    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:)[^\s<>"{}|\\^`[\]]+)/gi;
+    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:|mailto:)[^\s<>"{}|\\^`[\]]+)/gi;
   const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
   for (const candidate of text.matchAll(schemePattern)) {
     // Exclude only the captured URL, leaving discarded prefixes available
