@@ -1002,6 +1002,44 @@ describe('urls guardrail', () => {
     expect(result.info.allowed).toEqual(expect.arrayContaining(links));
   });
 
+  it.each([
+    [
+      'https://example.test/docs/thumbnail,small.jpg',
+      'https://example.test/docs/thumbnail,large.jpg',
+    ],
+    ['https://images.test/fit/320,200.jpg', 'https://images.test/fit/640,400.jpg'],
+    ['//images.test/fit/320,200.jpg', '//images.test/fit/640,400.jpg'],
+    ['//images.test/fit/320,200.jpg?v=1', '//images.test/fit/640,400.jpg#image'],
+    ['images.test/fit/320,200.jpg', 'images.test/fit/640,400.jpg'],
+  ])('keeps the internal comma in srcset candidate %s', async (first, second) => {
+    const text = `<img srcset="${first} 1x, ${second} 2x">`;
+    const allowed = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first, second] }));
+    expect(allowed.info.detected).toEqual([first, second]);
+    expect(allowed.tripwireTriggered).toBe(false);
+    const blocked = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first] }));
+    expect(blocked.info.blocked).toEqual([second]);
+  });
+
+  it.each([
+    ['https://example.test/docs/thumb,evil.test', 'evil.test'],
+    ['<img srcset="https://example.test/docs/thumb, https://evil.test 2x">', 'https://evil.test'],
+    ['<img srcset="https://example.test/docs/thumb,https://evil.test 1x">', 'https://evil.test'],
+    ['<img srcset="https://example.test/docs/thumb,java\tscript:1 1x">', 'java\tscript:'],
+    ['<img srcset="https://example.test/docs/thumb,small.jpg?file=a,evil.test 1x">', 'evil.test'],
+    ['<img srcset="https://example.test/docs/thumb?file=a[evil.test] 1x">', 'evil.test'],
+    [
+      '<img srcset="https://example.test/docs/thumb,mailto:a@example.test?body=[evil.test] 1x">',
+      'evil.test',
+    ],
+  ])('keeps independent destinations visible in %s', async (text, target) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toContain(target);
+  });
+
   it('keeps a complete quoted path in a later image candidate', async () => {
     const first = 'https://example.test/docs/image';
     const second = 'https://example.test/docs/a>b/../../private';

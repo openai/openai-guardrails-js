@@ -315,6 +315,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         inLabel,
         checkFull,
         containedNames,
+        imageEnds,
       });
       const { split } = body;
       const imageEnd = imageEnds.get(start);
@@ -473,7 +474,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         (end > hostEnd && (end === resume || BARE_SEPARATOR_RE.test(text[end])))
       ) {
         if (!extendedPath || end >= extendedPath.end) {
-          const body = scanUrlBody(text, candidate.index, hostEnd, { kind, containedNames });
+          const body = scanUrlBody(text, candidate.index, hostEnd, {
+            kind,
+            containedNames,
+            imageEnds,
+          });
           extendedPath = {
             end: body.tokenEnd,
             outer: text.slice(candidate.index, body.tokenEnd),
@@ -571,6 +576,7 @@ function scanUrlBody(
     inLabel?: boolean;
     checkFull?: boolean;
     containedNames?: Set<number>;
+    imageEnds?: ReadonlyMap<number, number>;
   }
 ): {
   split: number | undefined;
@@ -579,6 +585,7 @@ function scanUrlBody(
   adjacentEnds: number[];
 } {
   const { kind, resume, inLabel = false, checkFull = true, containedNames } = options;
+  const imageEnd = options.imageEnds?.get(start);
   const boundary = new RegExp(
     kind === 'mailField' || resume !== undefined ? `&|${URL_BOUNDARY_SOURCE}` : URL_BOUNDARY_SOURCE,
     'gi'
@@ -668,29 +675,37 @@ function scanUrlBody(
       tokenEnd = match.index;
       break;
     }
-    const name = match.groups?.wrappedBare;
-    // As in bare paths, array[logo.png] is one segment. Only a closed
-    // dotted name attached to a segment can qualify. Keep numeric IPs
-    // and Markdown labels before a destination independently visible.
-    let bracketedName = false;
+    const name = match.groups?.wrappedBare ?? match.groups?.bare;
+    // Keep a dotted name attached to its path segment. Preserve numeric
+    // IPs, Markdown labels and destinations with a path or port of their own.
+    const imageComma = match[0] === ',' && imageEnd !== undefined;
+    let pathName = false;
     if (
-      match[0] === '[' &&
+      (match[0] === '[' || imageComma) &&
       name &&
       /[a-z]$/i.test(name) &&
-      text[match.index + name.length + 1] === ']' &&
-      text[match.index + name.length + 2] !== '(' &&
       /[\w-]/.test(text[match.index - 1]) &&
       kind === 'url' &&
-      text.startsWith('//', contentStart - 2) &&
+      !hostless &&
       adjacentEnds.length === 0
     ) {
+      const nameEnd = match.index + name.length + 1;
+      const bracketed =
+        match[0] === '[' &&
+        text.startsWith('//', contentStart - 2) &&
+        text[nameEnd] === ']' &&
+        text[nameEnd + 1] !== '(';
+      // In a quoted srcset, the candidate boundary distinguishes a comma
+      // in thumbnail,small.jpg from the separator before another image.
+      const imageSuffix =
+        imageComma && (nameEnd === imageEnd || (nameEnd < imageEnd && /[?#]/.test(text[nameEnd])));
       // Advance once through the path and stop at a query, fragment or backslash.
       while (pathCursor < match.index && !/[\\?#]/.test(text[pathCursor])) {
         if (text[pathCursor] === '/') inSlashPath = true;
         pathCursor++;
       }
-      bracketedName = inSlashPath && pathCursor === match.index;
-      if (bracketedName) containedNames?.add(match.index + 1);
+      pathName = (bracketed || imageSuffix) && inSlashPath && pathCursor === match.index;
+      if (pathName) containedNames?.add(match.index + 1);
     }
     // A word-internal apostrophe can precede a dotted filename suffix.
     // The authority can end at a path, query or fragment.
@@ -710,7 +725,7 @@ function scanUrlBody(
     // are content rather than separate links.
     const adjacent =
       match.groups?.adjacent &&
-      !bracketedName &&
+      !pathName &&
       match.index > contentStart &&
       !((match.groups.bare || match.groups.wrappedBare) && hostless);
     if (match.index === resume || URL_RESUME_RE.test(match[0]) || adjacent) {
