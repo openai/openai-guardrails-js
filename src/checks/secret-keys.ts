@@ -207,7 +207,7 @@ function collectCredentials(
   const exemptUrl =
     !cfg.strict_mode && /^https?:\/\/[a-zA-Z0-9.-][a-zA-Z0-9./_-]*$/i.test(candidate);
   let found = alreadyMatched;
-  let urlText: string | undefined;
+  let urlForms: Set<string> | undefined;
   for (const token of variants) {
     for (const [key] of token.matchAll(PREFIXED_KEY)) {
       // The caller already retains whole tokens. A complete key needs no
@@ -224,7 +224,10 @@ function collectCredentials(
     // Preserve fragment boundaries when normalizing emphasis inside URLs.
     const urlToken = token === variants[0] ? token : variants[0].replace(/\*/g, '');
     const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
-    if (url) urlText = urlToken;
+    if (url) {
+      urlForms ??= new Set<string>();
+      urlForms.add(urlToken);
+    }
     if (!url && !found) continue;
     // Keep complete URL components. For other matched tokens also capture
     // values inside wrappers such as JSON and assignments.
@@ -243,18 +246,21 @@ function collectCredentials(
 
   // A filename in the query must not exempt a key in the path. Check the
   // whole URL once and retain every embedded value for repeat masking.
-  if (urlText && KEY_VALUE.test(candidate) && (found || looksRandom(candidate, cfg))) {
-    // Keep colons intact for the SHA: prefix.
-    for (const [part] of urlText.matchAll(/[^/?#@&=]+/g)) {
-      if (isWordPath(unwrappedValue(part))) continue;
-      let matched = false;
-      for (const [embedded] of part.matchAll(EMBEDDED_KEY)) {
-        rememberValue(credentials, embedded);
-        matched = true;
-      }
-      if (matched) {
-        rememberValue(credentials, part);
-        found = true;
+  if (urlForms && KEY_VALUE.test(candidate) && (found || looksRandom(candidate, cfg))) {
+    // An asterisk can separate two keys or interrupt a single key.
+    for (const urlText of urlForms) {
+      // Keep colons intact for the SHA: prefix.
+      for (const [part] of urlText.matchAll(/[^/?#@&=]+/g)) {
+        if (isWordPath(unwrappedValue(part))) continue;
+        let matched = false;
+        for (const [embedded] of part.matchAll(EMBEDDED_KEY)) {
+          rememberValue(credentials, embedded);
+          matched = true;
+        }
+        if (matched) {
+          rememberValue(credentials, part);
+          found = true;
+        }
       }
     }
   }

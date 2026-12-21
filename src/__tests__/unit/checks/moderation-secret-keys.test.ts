@@ -297,12 +297,20 @@ describe('secret key guardrail', () => {
       const config = SecretKeysConfig.parse({ threshold });
       for (const url of [
         'https://example.org/reset-token-34ac02,reset-token-68ad03',
+        'https://example.org/reset-token-34ac02*reset-token-68ad03',
+        'https://example.org/reset-to*ken-34ac02,reset-to*ken-68ad03',
         'https://reset-token-34ac02:reset-token-68ad03@example.org',
       ]) {
         const input = `${url} my-token-34ac02.txt my-token-68ad03.txt`;
         const result = await secretKeysCheck({}, input, config);
         expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET>');
+        expect(JSON.stringify(result)).not.toContain('token-');
         expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('token-');
+        const plainTextError = await checkPlainText(input, {
+          guardrails: [{ name: 'Secret Keys', config }],
+        }).catch((err: unknown) => err);
+        expect(plainTextError).toBeInstanceOf(Error);
+        expect(JSON.stringify(plainTextError)).not.toContain('token-');
       }
     }
   );
