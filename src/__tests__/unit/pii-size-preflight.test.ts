@@ -222,6 +222,52 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     expect(result.info.checked_text).toBe(expected);
     expect(client.applyPreflightModifications(text, [result])).toBe(expected);
   });
+
+  it.each([
+    [PIIEntity.CREDIT_CARD, '4242-4242-4242-4242'],
+    [PIIEntity.PHONE_NUMBER, '212-555-1234'],
+    [PIIEntity.US_PASSPORT, 'A12345678'],
+    [PIIEntity.IP_ADDRESS, '192.0.2.1'],
+    [PIIEntity.US_BANK_NUMBER, '12345678'],
+    [PIIEntity.IBAN_CODE, 'GB82WEST12345698765432'],
+    [PIIEntity.BIC_SWIFT, 'DEUTDEFF'],
+  ] as const)('handles a repeated separator around and inside %s', async (entity, value) => {
+    const options = PIIConfig.parse({ block, entities: [entity], detect_encoded_pii: true });
+    const split = `${value.slice(0, 2)}\u2063${value.slice(2)}`;
+    for (const [before, after] of [
+      ['Label\u2063', ''],
+      ['', '\u2063next'],
+      ['Label\u2063', '\u2063next'],
+    ]) {
+      const text = before + split + after;
+      const expected = `${before}<${entity}>${after}`;
+      const result = await pii({}, text, options);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.detected_entities).toEqual({ [entity]: [value] });
+      expect(result.info.checked_text).toBe(expected);
+      expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      const encoded = Buffer.from(text).toString('base64');
+      const hidden = await pii({}, encoded, options);
+      expect(hidden.tripwireTriggered).toBe(block);
+      expect(hidden.info.detected_entities).toEqual({ [entity]: [encoded] });
+      expect(client.applyPreflightModifications(encoded, [hidden])).toBe(`<${entity}>`);
+    }
+  });
+
+  it('masks a dense run and its final overlapping digits without enumerating every window', async () => {
+    const options = PIIConfig.parse({ block, entities: [PIIEntity.CREDIT_CARD] });
+    const cards = Array.from({ length: 8 }, (_, i) => String(i).repeat(16));
+    const digits = `${cards.join('')}9`;
+    const text = `Label\u2063${Array.from(digits).join('\u2063')}\u2063next`;
+    const result = await pii({}, text, options);
+    const masked = client.applyPreflightModifications(text, [result]);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({
+      CREDIT_CARD: [...cards, digits.slice(-16)],
+    });
+    expect(result.info.checked_text).toBe(masked);
+    expect(masked).toBe(`Label\u2063${'<CREDIT_CARD>\u2063'.repeat(cards.length)}next`);
+  });
 });
 
 it('uses the current message and keeps masks from multiple preflight checks', async () => {

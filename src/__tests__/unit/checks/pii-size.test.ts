@@ -196,9 +196,10 @@ it.each([false, true])(
       const form = new URLSearchParams([[key, '1']]).toString();
       const value = (separator: string) =>
         `${'@'.repeat(5_000)}${separator}${'@'.repeat(bytes - 5_001)}`;
-      const segment = (separator: string) => {
+      const urlWith = (field: 'pathname' | 'search' | 'hash', separator: string) => {
         const url = new URL('https://example.invalid/');
-        url.pathname = ' '.repeat(5_000) + separator + ' '.repeat(bytes - 5_001);
+        const prefix = field === 'search' ? '?q=' : '';
+        url[field] = prefix + ' '.repeat(5_000) + separator + ' '.repeat(bytes - 5_001);
         return url.href;
       };
       return [
@@ -212,10 +213,11 @@ it.each([false, true])(
         `${path}/rest`,
         `${path}?key=ok`,
         `${path}#fragment`,
-        ...Array.from(':$,;&=', segment),
-        ...Array.from(
-          ':/=',
-          (separator) => `?q=${'%20'.repeat(5_000)}${separator}${'%20'.repeat(bytes - 5_001)}&ok=1`
+        ...Array.from(':$,;&=^%', (separator) => urlWith('pathname', separator)),
+        ...Array.from(':/=^%', (separator) => urlWith('search', separator)),
+        ...Array.from('?#&=/^%', (separator) => urlWith('hash', separator)),
+        ...Array.from("!~*'()", (separator) =>
+          encodeURIComponent('x'.repeat(5_000) + separator + '@'.repeat(bytes - 5_001))
         ),
         ...Array.from("!~*'()", (separator) => `?q=${encodeURIComponent(value(separator))}&ok=1`),
         `?${new URLSearchParams({ q: value('*') })}`,

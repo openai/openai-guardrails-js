@@ -196,6 +196,14 @@ export const PIIConfigRequired = z
 interface PatternDefinition {
   regex: RegExp;
   group?: number;
+  identifier?: RegExp;
+}
+
+// Only bounded identifiers can be checked again at individual invisible
+// boundaries. Keep the body shared with the ordinary whole-word rule.
+function _identifier(identifier: RegExp): PatternDefinition {
+  const regex = new RegExp(`\\b(?:${identifier.source})\\b`, 'g');
+  return { regex, identifier };
 }
 
 interface EncodedCandidate {
@@ -293,9 +301,8 @@ const KNOWN_BIC_PREFIXES = [
   'CITI',
 ];
 
-const KNOWN_BIC_REGEX = new RegExp(
-  `\\b(?:${KNOWN_BIC_PREFIXES.join('|')})[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?\\b`,
-  'g'
+const KNOWN_BIC_BODY = new RegExp(
+  `(?:${KNOWN_BIC_PREFIXES.join('|')})[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?`
 );
 
 const EMAIL_BODY = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
@@ -311,11 +318,9 @@ function _emailPattern(boundary: string): RegExp {
  * Default regex patterns for PII entity types.
  */
 const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
-  [PIIEntity.CREDIT_CARD]: [{ regex: /\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b/g }],
-  [PIIEntity.CRYPTO]: [{ regex: /\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b/g }],
-  [PIIEntity.DATE_TIME]: [
-    { regex: /\b(0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])[/-](19|20)\d{2}\b/g },
-  ],
+  [PIIEntity.CREDIT_CARD]: [_identifier(/\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}/)],
+  [PIIEntity.CRYPTO]: [_identifier(/[13][a-km-zA-HJ-NP-Z1-9]{25,34}/)],
+  [PIIEntity.DATE_TIME]: [_identifier(/(0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])[/-](19|20)\d{2}/)],
   [PIIEntity.EMAIL_ADDRESS]: [
     {
       regex: _emailPattern('\\b'),
@@ -325,8 +330,8 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
       regex: new RegExp(`(?<=[?&=/])${EMAIL_BODY.source}`, 'g'),
     },
   ],
-  [PIIEntity.IBAN_CODE]: [{ regex: /\b[A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7}([A-Z0-9]?){0,16}\b/g }],
-  [PIIEntity.IP_ADDRESS]: [{ regex: /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/g }],
+  [PIIEntity.IBAN_CODE]: [_identifier(/[A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7}[A-Z0-9]{0,16}/)],
+  [PIIEntity.IP_ADDRESS]: [_identifier(/(?:[0-9]{1,3}\.){3}[0-9]{1,3}/)],
   [PIIEntity.NRP]: [{ regex: /\b[A-Za-z]+ [A-Za-z]+\b/g }],
   [PIIEntity.LOCATION]: [
     {
@@ -338,10 +343,8 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
     },
   ],
   [PIIEntity.PERSON]: [{ regex: /\b[A-Z][a-z]+ [A-Z][a-z]+\b/g }],
-  [PIIEntity.PHONE_NUMBER]: [
-    { regex: /\b(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g },
-  ],
-  [PIIEntity.MEDICAL_LICENSE]: [{ regex: /\b[A-Z]{2}\d{6}\b/g }],
+  [PIIEntity.PHONE_NUMBER]: [_identifier(/(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/)],
+  [PIIEntity.MEDICAL_LICENSE]: [_identifier(/[A-Z]{2}\d{6}/)],
   [PIIEntity.URL]: [
     {
       regex:
@@ -354,56 +357,56 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
       group: 1,
     },
   ],
-  [PIIEntity.BIC_SWIFT]: [{ regex: BIC_WITH_CONTEXT_REGEX, group: 1 }, { regex: KNOWN_BIC_REGEX }],
+  [PIIEntity.BIC_SWIFT]: [{ regex: BIC_WITH_CONTEXT_REGEX, group: 1 }, _identifier(KNOWN_BIC_BODY)],
 
   // USA
-  [PIIEntity.US_BANK_NUMBER]: [{ regex: /\b\d{8,17}\b/g }],
-  [PIIEntity.US_DRIVER_LICENSE]: [{ regex: /\b[A-Z]\d{7}\b/g }],
-  [PIIEntity.US_ITIN]: [{ regex: /\b9\d{2}-\d{2}-\d{4}\b/g }],
-  [PIIEntity.US_PASSPORT]: [{ regex: /\b[A-Z]\d{8}\b/g }],
-  [PIIEntity.US_SSN]: [{ regex: new RegExp(`\\b(?:${SSN_BODY.source})\\b`, 'g') }],
+  [PIIEntity.US_BANK_NUMBER]: [_identifier(/\d{8,17}/)],
+  [PIIEntity.US_DRIVER_LICENSE]: [_identifier(/[A-Z]\d{7}/)],
+  [PIIEntity.US_ITIN]: [_identifier(/9\d{2}-\d{2}-\d{4}/)],
+  [PIIEntity.US_PASSPORT]: [_identifier(/[A-Z]\d{8}/)],
+  [PIIEntity.US_SSN]: [_identifier(SSN_BODY)],
 
   // UK
-  [PIIEntity.UK_NHS]: [{ regex: /\b\d{3} \d{3} \d{4}\b/g }],
-  [PIIEntity.UK_NINO]: [{ regex: /\b[A-Z]{2}\d{6}[A-Z]\b/g }],
+  [PIIEntity.UK_NHS]: [_identifier(/\d{3} \d{3} \d{4}/)],
+  [PIIEntity.UK_NINO]: [_identifier(/[A-Z]{2}\d{6}[A-Z]/)],
 
   // Spain
-  [PIIEntity.ES_NIF]: [{ regex: /\b[A-Z]\d{8}\b/g }],
-  [PIIEntity.ES_NIE]: [{ regex: /\b[A-Z]\d{8}\b/g }],
+  [PIIEntity.ES_NIF]: [_identifier(/[A-Z]\d{8}/)],
+  [PIIEntity.ES_NIE]: [_identifier(/[A-Z]\d{8}/)],
 
   // Italy
-  [PIIEntity.IT_FISCAL_CODE]: [{ regex: /\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b/g }],
-  [PIIEntity.IT_DRIVER_LICENSE]: [{ regex: /\b[A-Z]{2}\d{7}\b/g }],
-  [PIIEntity.IT_VAT_CODE]: [{ regex: /\bIT\d{11}\b/g }],
-  [PIIEntity.IT_PASSPORT]: [{ regex: /\b[A-Z]{2}\d{7}\b/g }],
-  [PIIEntity.IT_IDENTITY_CARD]: [{ regex: /\b[A-Z]{2}\d{7}\b/g }],
+  [PIIEntity.IT_FISCAL_CODE]: [_identifier(/[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]/)],
+  [PIIEntity.IT_DRIVER_LICENSE]: [_identifier(/[A-Z]{2}\d{7}/)],
+  [PIIEntity.IT_VAT_CODE]: [_identifier(/IT\d{11}/)],
+  [PIIEntity.IT_PASSPORT]: [_identifier(/[A-Z]{2}\d{7}/)],
+  [PIIEntity.IT_IDENTITY_CARD]: [_identifier(/[A-Z]{2}\d{7}/)],
 
   // Poland
-  [PIIEntity.PL_PESEL]: [{ regex: /\b\d{11}\b/g }],
+  [PIIEntity.PL_PESEL]: [_identifier(/\d{11}/)],
 
   // Singapore
-  [PIIEntity.SG_NRIC_FIN]: [{ regex: /\b[A-Z]\d{7}[A-Z]\b/g }],
-  [PIIEntity.SG_UEN]: [{ regex: /\b\d{8}[A-Z]\b|\b\d{9}[A-Z]\b/g }],
+  [PIIEntity.SG_NRIC_FIN]: [_identifier(/[A-Z]\d{7}[A-Z]/)],
+  [PIIEntity.SG_UEN]: [_identifier(/\d{8,9}[A-Z]/)],
 
   // Australia
-  [PIIEntity.AU_ABN]: [{ regex: /\b\d{2} \d{3} \d{3} \d{3}\b/g }],
-  [PIIEntity.AU_ACN]: [{ regex: /\b\d{3} \d{3} \d{3}\b/g }],
-  [PIIEntity.AU_TFN]: [{ regex: /\b\d{9}\b/g }],
-  [PIIEntity.AU_MEDICARE]: [{ regex: /\b\d{4} \d{5} \d{1}\b/g }],
+  [PIIEntity.AU_ABN]: [_identifier(/\d{2} \d{3} \d{3} \d{3}/)],
+  [PIIEntity.AU_ACN]: [_identifier(/\d{3} \d{3} \d{3}/)],
+  [PIIEntity.AU_TFN]: [_identifier(/\d{9}/)],
+  [PIIEntity.AU_MEDICARE]: [_identifier(/\d{4} \d{5} \d{1}/)],
 
   // India
-  [PIIEntity.IN_PAN]: [{ regex: /\b[A-Z]{5}\d{4}[A-Z]\b/g }],
-  [PIIEntity.IN_AADHAAR]: [{ regex: /\b\d{4} \d{4} \d{4}\b/g }],
-  [PIIEntity.IN_VEHICLE_REGISTRATION]: [{ regex: /\b[A-Z]{2}\d{2}[A-Z]{2}\d{4}\b/g }],
-  [PIIEntity.IN_VOTER]: [{ regex: /\b[A-Z]{3}\d{7}\b/g }],
-  [PIIEntity.IN_PASSPORT]: [{ regex: /\b[A-Z]\d{7}\b/g }],
+  [PIIEntity.IN_PAN]: [_identifier(/[A-Z]{5}\d{4}[A-Z]/)],
+  [PIIEntity.IN_AADHAAR]: [_identifier(/\d{4} \d{4} \d{4}/)],
+  [PIIEntity.IN_VEHICLE_REGISTRATION]: [_identifier(/[A-Z]{2}\d{2}[A-Z]{2}\d{4}/)],
+  [PIIEntity.IN_VOTER]: [_identifier(/[A-Z]{3}\d{7}/)],
+  [PIIEntity.IN_PASSPORT]: [_identifier(/[A-Z]\d{7}/)],
 
   // Finland
-  [PIIEntity.FI_PERSONAL_IDENTITY_CODE]: [{ regex: /\b\d{6}[+A-]\d{3}[A-Z0-9]\b/g }],
+  [PIIEntity.FI_PERSONAL_IDENTITY_CODE]: [_identifier(/\d{6}[+A-]\d{3}[A-Z0-9]/)],
 
   // Korea
   // Format: YYMMDD-GNNNNNN where YY=year, MM=month(01-12), DD=day(01-31), G=gender/century(1-4)
-  [PIIEntity.KR_RRN]: [{ regex: /\b\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-[1-4]\d{6}\b/g }],
+  [PIIEntity.KR_RRN]: [_identifier(/\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-[1-4]\d{6}/)],
 };
 
 /**
@@ -620,18 +623,54 @@ function* _boundaryMatches(
   entity: PIIEntity
 ): Generator<[number, number]> {
   if (!boundaries) return;
-  if (entity === PIIEntity.US_SSN) {
-    // These bodies are fixed-length. Look ahead so a run of digits can
-    // still have an eligible start after an ineligible one.
-    for (const match of text.matchAll(new RegExp(`(?=(${SSN_BODY.source}))`, 'g'))) {
-      const start = match.index;
-      const end = start + match[1].length;
-      if (!boundaries[start] && !boundaries[end]) continue;
-      if (start && !boundaries[start] && /\w/.test(text[start - 1])) continue;
-      if (end < text.length && !boundaries[end] && /\w/.test(text[end])) continue;
-      yield [start, end];
+  for (const { identifier } of DEFAULT_PII_PATTERNS[entity] ?? []) {
+    // Skip every boundary at once when this bounded shape occurs nowhere.
+    if (!identifier?.test(text)) continue;
+    const body = `(?:${identifier.source})`;
+    const forward = new RegExp(body, 'y');
+    const backward = new RegExp(`(?<=(\\b${body}))`, 'y');
+    const exact = new RegExp(`^${body}$`);
+    let previousEnd = 0;
+    let previousLength = 0;
+    let tailEnd = 0;
+    for (let i = boundaries.indexOf(1); i !== -1; i = boundaries.indexOf(1, i + 1)) {
+      if (!i || i === text.length || !/\w/.test(text[i - 1]) || !/\w/.test(text[i])) continue;
+
+      // An ordinary start with a missing end boundary.
+      backward.lastIndex = i;
+      const before = backward.exec(text);
+      if (before) yield [i - before[1].length, i];
+
+      // A missing start boundary, possibly also a missing end. A greedy
+      // variable-length body may extend into a following word. Only inspect
+      // shorter endpoints inside this bounded match.
+      forward.lastIndex = i;
+      if (!forward.test(text)) continue;
+      let end = forward.lastIndex;
+      if (end < text.length && !boundaries[end] && /\w/.test(text[end])) {
+        while (--end > i) {
+          if ((boundaries[end] || !/\w/.test(text[end])) && exact.test(text.slice(i, end))) break;
+        }
+      }
+      if (end <= i) continue;
+      // When every digit is separated, every offset can start a new
+      // identifier. Keep the first of equal-length overlapping matches
+      // and the furthest tail where later matches leave a gap.
+      if (i < previousEnd && end - i === previousLength) {
+        tailEnd = end;
+        continue;
+      }
+      if (tailEnd && (i > previousEnd || tailEnd > end)) {
+        yield [tailEnd - previousLength, tailEnd];
+      }
+      tailEnd = 0;
+      previousLength = end - i;
+      previousEnd = end;
+      yield [i, end];
     }
-  } else if (entity === PIIEntity.EMAIL_ADDRESS) {
+    if (tailEnd) yield [tailEnd - previousLength, tailEnd];
+  }
+  if (entity === PIIEntity.EMAIL_ADDRESS) {
     for (const match of text.matchAll(_emailPattern(''))) {
       if (!match[1]) continue;
       // A following word or number can hide the end of the TLD. Examine
@@ -1034,15 +1073,20 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
   if (/[\r\n]/.test(text)) yield* _base64Candidates(text, true);
 
   // A valid %HH escape and a literal ASCII character each represent one
-  // byte. Malformed escapes delimit candidates.
+  // byte. Malformed escapes delimit matches within a URL component.
   const percentEscape = /%[0-9A-Fa-f]{2}/y;
   const literal = /[A-Za-z0-9._@+-]+/y;
-  // A path segment can contain any RFC 3986 pchar, including & and =.
-  // In a query those delimit keys and values, while / can be literal.
-  const componentLiteral = /[A-Za-z0-9._@+!~*'():$,;-]+/y;
-  const pathLiteral = /[A-Za-z0-9._@+!~*'():$,;&=[\]|-]+/y;
-  const queryLiteral = /[A-Za-z0-9._@+!~*'():$,;?/[\]|-]+/y;
-  const valueLiteral = /[A-Za-z0-9._@+!~*'():$,;?/=[\]|-]+/y;
+  // Outside URLs count the characters encodeURIComponent can leave
+  // unescaped, along with literal @ and + in mixed addresses.
+  const componentLiteral = /[A-Za-z0-9._@+!~*'()-]+/y;
+  // Within a serialized URL, count printable ASCII until that component's
+  // delimiter. For example, / separates path segments but is query data.
+  const urlLiteral = (delimiters: string) =>
+    new RegExp(`[^\\x00-\\x20\\x7f-\\uffff"<>%${delimiters}]+`, 'y');
+  const pathLiteral = urlLiteral('/?#');
+  const queryLiteral = urlLiteral('&=#');
+  const valueLiteral = urlLiteral('&#');
+  const fragmentLiteral = urlLiteral('');
   function scan(start: number, characters: RegExp) {
     let i = start;
     let escapes = 0;
@@ -1050,7 +1094,15 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
       characters.lastIndex = i;
       if (characters.test(text)) i = characters.lastIndex;
       percentEscape.lastIndex = i;
-      if (!percentEscape.test(text)) break;
+      if (!percentEscape.test(text)) {
+        // URL setters can preserve a literal percent sign. Count it in
+        // the component before splitting it for matching.
+        if (text[i] === '%' && characters !== literal && characters !== componentLiteral) {
+          i++;
+          continue;
+        }
+        break;
+      }
       escapes++;
       i += 3;
     }
@@ -1061,6 +1113,15 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
     // Periods count in explicit URL components, including a final path.
     if (!/[=/?#&]/.test(text[start - 1]) && !/[=/?#&]/.test(text[end])) {
       while (text[end - 1] === '.') end--;
+      // Preserve balanced prose punctuation around a standalone value.
+      if ((start || end < text.length) && (text[start] === '(' || text[start] === "'")) {
+        const close = text[start] === '(' ? ')' : "'";
+        const last = text[end - 1] === '!' ? end - 2 : end - 1;
+        if (text[last] === close) {
+          start++;
+          end = last;
+        }
+      }
     }
     _checkDecodedSize('URL', end - start - 2 * escapes);
   }
@@ -1071,15 +1132,12 @@ function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
     if (previous === '/') characters = pathLiteral;
     if (/[?&]/.test(previous)) characters = queryLiteral;
     if (previous === '=') characters = valueLiteral;
+    if (previous === '#') characters = fragmentLiteral;
     const { end, escapes } = scan(start, characters);
     i = end + 1;
     if (!escapes) continue;
-    // encodeURIComponent and URLSearchParams can leave ! ~ * ' ( ) unescaped.
-    // Count the complete component before decoding any part. A following =
-    // identifies a form key even when the query has no leading question mark.
-    if (/[=/?#&]/.test(text[start - 1]) || text[end] === '=') {
-      checkSize(start, end, escapes);
-    }
+    // Check the complete component before splitting it into potential matches.
+    checkSize(start, end, escapes);
     // Keep independent matches separated by punctuation in both URL values
     // and ordinary prose. Check each token before copying it.
     for (let offset = start; offset < end; ) {
