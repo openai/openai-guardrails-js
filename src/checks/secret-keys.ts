@@ -196,12 +196,12 @@ function isSecretCandidate(
   if (url) {
     const userinfo = url[1].slice(0, url[1].lastIndexOf('@') + 1);
     for (const [part] of (userinfo + url[2]).matchAll(/[^/?#:@&=]+/g)) {
-      // Ordinary word-separated file paths can score highly from separators
-      // and a version suffix. Do not exempt arbitrary keys with an extension.
+      // Word-separated paths can score highly from separators and a version
+      // suffix. Permit title case but keep checking mixed-case credentials.
       if (
         exemptUrl &&
-        hasAllowedExtension(part) &&
-        /^[a-z]+(?:[-_][a-z]+)+(?:[-_]v?\d+)?\.[a-z]+$/.test(part)
+        (!part.includes('.') || hasAllowedExtension(part)) &&
+        /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+(?:[-_][vV]?\d+)?(?:\.[a-zA-Z]+)?$/.test(part)
       ) {
         continue;
       }
@@ -222,6 +222,12 @@ function rememberValue(credentials: Set<string>, value: string): void {
   while (start < end && /["'`(<{[]/.test(value[start])) start++;
   while (end > start && /["'`)>}\].,;:!?]/.test(value[end - 1])) end--;
   if (start < end && (start > 0 || end < value.length)) credentials.add(value.slice(start, end));
+}
+
+// Keep the original first and the normalized form last, avoiding duplicate work.
+function tokenVariants(token: string): string[] {
+  const normalized = token.replace(/[*#]/g, '');
+  return normalized === token ? [token] : [token, normalized];
 }
 
 /**
@@ -249,12 +255,17 @@ function markCustomMatches(
 
     // Preserve anchored patterns and marker normalization for individual tokens.
     for (const { 0: token, index } of text.matchAll(/\S+/g)) {
-      const candidate = token.replace(/[*#]/g, '');
       let matched = false;
-      for (const match of candidate.matchAll(regex)) {
-        matched = true;
-        if (match[0]) rememberValue(credentials, match[0]);
-        else if (candidate === token) zeroWidth.delete(index + match.index);
+      for (const candidate of tokenVariants(token)) {
+        for (const match of candidate.matchAll(regex)) {
+          matched = true;
+          if (match[0]) {
+            rememberValue(credentials, match[0]);
+          } else if (candidate === token) {
+            // Only original offsets can resolve a full-text assertion.
+            zeroWidth.delete(index + match.index);
+          }
+        }
       }
       if (matched) mask.fill(1, index, index + token.length);
     }
@@ -279,7 +290,8 @@ function maskRepeats(
   let bearer = false;
   for (const { 0: token, index } of text.matchAll(/\S+/g)) {
     if (!mask[index]) continue;
-    const candidate = token.replace(/[*#]/g, '');
+    const variants = tokenVariants(token);
+    const candidate = variants[variants.length - 1];
     credentials.add(token);
     if (candidate) credentials.add(candidate);
     // Also cover repeats without the original punctuation, header or URL.
@@ -288,8 +300,12 @@ function maskRepeats(
       const value = /[\w.+~/-]+=*/.exec(candidate)?.[0];
       if (value) rememberValue(credentials, value);
     } else {
-      for (const [part] of candidate.matchAll(/[\w.+~-]+=*/g)) {
-        if (KEY_PREFIX.test(part) || looksRandom(part, cfg)) rememberValue(credentials, part);
+      // A raw '#' can delimit URL fragments, even when the normalized token
+      // treats it as a formatting marker.
+      for (const value of variants) {
+        for (const [part] of value.matchAll(/[\w.+~-]+=*/g)) {
+          if (KEY_PREFIX.test(part) || looksRandom(part, cfg)) rememberValue(credentials, part);
+        }
       }
     }
     bearer = BEARER.test(candidate);

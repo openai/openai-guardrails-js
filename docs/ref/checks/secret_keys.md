@@ -36,8 +36,8 @@ The check recognizes known prefixes inside common punctuation, quotes, JSON
 and Markdown. It matches `Bearer` and the following token across whitespace.
 For HTTP and HTTPS URLs, the check inspects user information, path segments,
 query values and fragments for random-looking credentials. In balanced and
-permissive modes, common word-separated filenames such as
-`quick-start-guide-v2.html` are exempt when they appear in simple URL paths.
+permissive modes, simple word-separated URL paths such as
+`quick-start-guide-v2.html` and `example-configuration-v2` are exempt.
 
 In balanced and permissive modes, the filename exemption applies only after
 custom patterns and known key prefixes are checked. A token that starts with

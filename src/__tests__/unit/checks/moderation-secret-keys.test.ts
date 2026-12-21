@@ -228,6 +228,9 @@ describe('secret key guardrail', () => {
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/quick-start-guide-v2.html',
+        'https://example.org/quick-start-guide-v2.HTML',
+        'https://example.org/Quick-Start-Guide-v2.html',
+        'https://example.org/example-configuration-v2',
         'https://example.org/example-configuration-v2.json',
         'https://Example123_com',
         'http://a',
@@ -336,6 +339,7 @@ describe('secret key guardrail', () => {
       for (const url of [
         `${root}path/${value}/notes.txt`,
         `${root}${value}.json`,
+        `${root}AbCdEfGhIjKl-MnOpQrStUvWx-v2.HTML`,
         `${root}${value}/quick-start-guide-v2.html`,
         `${root}sk-example-file-v2.json`,
         `${root}sk-low.txt`,
@@ -390,15 +394,12 @@ describe('secret key guardrail', () => {
     expect(fullText.info.error).toBeDefined();
     expect(fullText.info.masked_text).toBe('<SECRET>');
 
-    const token = await secretKeysCheck(
-      {},
-      'abc123 safe abc456',
-      SecretKeysConfig.parse({
-        custom_regex: ['^(?=abc\\d+)'],
-      })
-    );
-    expect(token.info.masked_text).toBe('<SECRET> safe <SECRET>');
-    expect(token.info.error).toBeUndefined();
+    const config = SecretKeysConfig.parse({ custom_regex: ['^(?=abc\\d+)'] });
+    for (const text of ['abc123 safe abc456', 'abc123* safe abc456', 'abc123# safe a*bc456']) {
+      const token = await secretKeysCheck({}, text, config);
+      expect(token.info.masked_text).toBe('<SECRET> safe <SECRET>');
+      expect(token.info.error).toBeUndefined();
+    }
   });
 
   it.each([
@@ -406,6 +407,8 @@ describe('secret key guardrail', () => {
     ['label plain123, plain123', ['label\\s+\\w+'], 'plain123'],
     ['label "plain123," plain123', ['label\\s+\\S+'], 'plain123'],
     ['Bearer abc123. abc123', [], 'abc123'],
+    ['https://example.org/?q=sk-low#notes my-sk-low.txt', [], 'sk-low'],
+    ['https://example.org/x#sk-low embedsk-low', [], 'sk-low'],
   ] as const)(
     'redacts the matched value when repeated outside its context in %s',
     async (text, patterns, value) => {
