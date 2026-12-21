@@ -309,23 +309,50 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
   );
 
   it.each([
-    ['or\u200bg', 'org', 'or'],
-    ['co\u200b.uk', 'co.uk', 'co'],
-  ])('keeps an isolated email label when the domain contains %s', async (domain, full, short) => {
-    const options = PIIConfig.parse({ block, entities: [PIIEntity.EMAIL_ADDRESS] });
-    const text = `Email\u2066alice@example.${domain}\u2069`;
-    const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069';
+    ['alice@example.or\u200bg', '', 'Emailalice@example.or'],
+    ['alice@example.co\u200b.uk', '', 'Emailalice@example.co'],
+    ['al\u200bice@example.org', 'next', 'ice@example.orgnext'],
+    ['%6A%69%6D%40example.or\u200bg', '', 'Email%6A%69%6D%40example.or'],
+    ['%6A\u200b%69%6D%40example.org', 'next', '%69%6D%40example.orgnext'],
+  ])('keeps both sides of an isolated email split in %s', async (address, suffix, crossing) => {
+    const options = PIIConfig.parse({
+      block,
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+    });
+    const text = `Email\u2066${address}\u2069${suffix}`;
+    const token = address.includes('%40') ? '<EMAIL_ADDRESS_ENCODED>' : '<EMAIL_ADDRESS>';
+    const expected = `Email\u2066${token}\u2069${suffix}`;
+    const clientMask = `Email\u2066<EMAIL_ADDRESS>\u2069${suffix}`;
     const result = await pii({}, text, options);
     expect(result.tripwireTriggered).toBe(block);
-    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [`alice@example.${full}`] });
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: [address.replace('\u200b', '')],
+    });
     expect(result.info.checked_text).toBe(expected);
-    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(clientMask);
 
-    // The shorter spelling can still be a valid mapping elsewhere.
-    const mixed = `${text} or Emailalice@example.${short}`;
+    // The crossing spelling can still be a valid mapping elsewhere.
+    const mixed = `${text} or ${crossing}`;
     const extra = await pii({}, mixed, options);
-    expect(extra.info.checked_text).toBe(`${expected} or <EMAIL_ADDRESS>`);
-    expect(client.applyPreflightModifications(mixed, [extra])).toBe(extra.info.checked_text);
+    expect(extra.info.checked_text).toBe(`${expected} or ${token}`);
+    expect(client.applyPreflightModifications(mixed, [extra])).toBe(
+      `${clientMask} or <EMAIL_ADDRESS>`
+    );
+  });
+
+  it.each([
+    '123\u2066alice%40example.or\u200bg\u2069',
+    'alice+\u2066tag%40example.or\u200bg\u2069',
+    '\u2066al\u200bice%40example.org\u2069.uk',
+    '\u2066al\u200bice@example.org\u2069.uk',
+  ])('masks digits and punctuation extending an isolated email in %s', async (text) => {
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.checked_text).toBe(
+      text.includes('%40') ? '<EMAIL_ADDRESS_ENCODED>' : '<EMAIL_ADDRESS>'
+    );
+    expect(client.applyPreflightModifications(text, [result])).toBe('<EMAIL_ADDRESS>');
   });
 
   it('keeps a label even when its merged spelling matches a different address', async () => {

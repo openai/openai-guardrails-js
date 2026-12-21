@@ -112,22 +112,42 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
   return accepted;
 }
 
-// Only alphabetic text immediately outside an isolate can be treated as
-// a label. Digits or punctuation can belong to the identifier itself.
-export function hasIsolatedLabel(
-  text: string,
-  outer: { start: number; end: number },
-  inner: { start: number; end: number } | undefined,
-  email: boolean
-): boolean {
-  if (!inner || outer.start > inner.start || outer.end <= inner.start) return false;
-  if (/[^A-Za-z]/.test(text.slice(outer.start, inner.start))) return false;
-  // A break inside the domain can produce a shorter address joined to
-  // the label. Both matches must include the same @ inside the isolate.
-  if (outer.end < inner.end) {
-    return email && outer.start < inner.start && text.slice(inner.start, outer.end).includes('@');
+type Range = Pick<ReplacementSpan, 'start' | 'end'>;
+
+// A break inside the local part or domain may produce a crossing email
+// that starts or ends inside the isolate. Index complete addresses by the
+// shared @ so crossings on either side are recognized in any visit order.
+export function isolatedLabelMatcher(text: string, emails: Range[]) {
+  const addresses = new Map<number, Range>();
+  for (const address of emails) {
+    for (const mark of text.slice(address.start, address.end).matchAll(/@|%40/g)) {
+      addresses.set(address.start + mark.index, address);
+    }
   }
-  return !/[^A-Za-z]/.test(text.slice(inner.end, outer.end));
+
+  // Only alphabetic text outside an isolate can be treated as a label.
+  // Digits or punctuation can belong to the identifier itself.
+  function letters(start: number, end: number): boolean {
+    return !/[^A-Za-z]/.test(text.slice(start, end));
+  }
+
+  return (outer: Range, inner: Range | undefined, email: boolean): boolean => {
+    if (inner && outer.start <= inner.start && outer.end >= inner.end) {
+      return letters(outer.start, inner.start) && letters(inner.end, outer.end);
+    }
+    if (!email || !addresses.size) return false;
+    for (const mark of text.slice(outer.start, outer.end).matchAll(/@|%40/g)) {
+      const address = addresses.get(outer.start + mark.index);
+      if (!address) continue;
+      if (outer.start < address.start && outer.end < address.end) {
+        return letters(outer.start, address.start);
+      }
+      if (outer.start > address.start && outer.end > address.end) {
+        return letters(address.end, outer.end);
+      }
+    }
+    return false;
+  };
 }
 
 // A longer detected literal elsewhere in the message can coincide with
@@ -156,11 +176,15 @@ function isolateMappings(
   }
   if (!isolated.size) return spans;
   const inside = new Map<string, ReplacementSpan>();
+  const hasIsolatedLabel = isolatedLabelMatcher(
+    normalized,
+    [...isolated].filter((span) => span.replacement === '<EMAIL_ADDRESS>')
+  );
   return [...isolated, ...spans]
     .sort((a, b) => b.start - a.start || a.end - b.end)
     .filter((span) => {
       const email = span.replacement === '<EMAIL_ADDRESS>';
-      if (hasIsolatedLabel(normalized, span, inside.get(span.replacement), email)) return false;
+      if (hasIsolatedLabel(span, inside.get(span.replacement), email)) return false;
       if (isolated.has(span)) inside.set(span.replacement, span);
       return true;
     });

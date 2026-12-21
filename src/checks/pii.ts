@@ -61,7 +61,7 @@
 import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
-import { hasIsolatedLabel, maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
+import { isolatedLabelMatcher, maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
 
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
 const MAX_DECODED_BYTES = 10_000;
@@ -627,6 +627,10 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     // only encloses part of a value, the stripped match still applies.
     if (hits.some((hit) => hit.isolated)) {
       const inside = new Map<string, { start: number; end: number }>();
+      const hasIsolatedLabel = isolatedLabelMatcher(
+        readings[0].text,
+        hits.filter((hit) => hit.isolated && hit.entities.includes(PIIEntity.EMAIL_ADDRESS))
+      );
       for (let i = hits.length - 1; i >= 0; i--) {
         const hit = hits[i];
         if (hit.isolated) {
@@ -634,12 +638,7 @@ function _detections(readings: PiiReading[], encoded: boolean) {
         } else {
           hit.entities = hit.entities.filter(
             (entity) =>
-              !hasIsolatedLabel(
-                readings[0].text,
-                hit,
-                inside.get(entity),
-                !encoded && entity === PIIEntity.EMAIL_ADDRESS
-              )
+              !hasIsolatedLabel(hit, inside.get(entity), entity === PIIEntity.EMAIL_ADDRESS)
           );
         }
       }
