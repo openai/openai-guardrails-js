@@ -63,7 +63,11 @@ export class BenchmarkReporter {
     const guardrailLabel = filenameLabel(guardrailName);
     const outputDir = path.normalize(this.outputDir);
     const target = childPath(outputDir, `benchmark_${guardrailLabel}_${timestamp}`);
-    await fs.mkdir(outputDir, { recursive: true });
+    // Node rejects mkdir on Windows drive roots, even with recursive creation.
+    const resolvedOutput = path.resolve(outputDir);
+    if (resolvedOutput !== path.parse(resolvedOutput).root) {
+      await fs.mkdir(outputDir, { recursive: true });
+    }
 
     // Never follow an existing run directory or symlink, even for same-second runs.
     let benchmarkDir = target;
