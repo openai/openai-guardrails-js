@@ -67,6 +67,9 @@ const BARE_HOST_RE = new RegExp(`^${BARE_HOST_SOURCE}`, 'i');
 const URL_RESUME_RE = /[\\[\]{}|^`]/;
 const BARE_SEPARATOR_RE = /[,;，、；。！？—'()[\]{}|^`]/;
 const PATH_PART_END_RE = /[,\s<>"\\/:?#]/;
+const BRACKETED_NAME_BOUNDARY_RE = new RegExp(
+  `${PATH_PART_END_RE.source}|${BARE_SEPARATOR_RE.source}`
+);
 // This runs only on a scanned host, including its internationalized labels.
 // A separator with more host text after it can also end a standalone IP.
 const IP_BEFORE_HOST_RE = new RegExp(
@@ -193,21 +196,24 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 
 // A Markdown destination can cross text delimiters such as '>' or '"'.
 // Pair parentheses once, even for many nested or unclosed ]( prefixes.
-// Whitespace after the URL starts a title or ends the destination.
+// ASCII whitespace separates the URL from its title. Unicode spaces
+// inside a URL are encoded by Markdown renderers and remain part of it.
 function markdownDestinationEnds(text: string): Map<number, number> {
   const ends = new Map<number, number>();
   if (!text.includes('](')) return ends;
   // In ](<...>) the angle brackets delimit the URL. Spaces and unmatched
   // parentheses inside them are content. Stop at the next unescaped angle
   // bracket so even failed matches cannot scan across another opener.
-  for (const match of text.matchAll(/\]\(\s*<((?:[^<>\\\r\n]|\\[^\r\n])*)>(?=[\s)])/g)) {
+  for (const match of text.matchAll(
+    /\]\([ \t\r\n]*<((?:[^<>\\\r\n]|\\[^\r\n])*)>(?=[ \t\r\n)])/g
+  )) {
     const end = match.index + match[0].length - 1;
     ends.set(end - match[1].length, end);
   }
   // Store a URL start for ]( and a placeholder for ordinary parentheses.
   const stack: (number | undefined)[] = [];
   let delimiter = -1;
-  for (const match of text.matchAll(/\]\(\s*|\\[()\\]|[()\s<>"]/g)) {
+  for (const match of text.matchAll(/\]\([ \t\r\n]*|\\[()\\]|[()\s<>"]/g)) {
     const token = match[0];
     if (token.startsWith('](')) {
       // Leading whitespace is allowed only at the start of a destination.
@@ -216,7 +222,7 @@ function markdownDestinationEnds(text: string): Map<number, number> {
     } else if (stack.length && token[0] !== '\\') {
       if (token === '(') {
         stack.push(undefined);
-      } else if (/[<>"]/.test(token)) {
+      } else if (/[<>"]/.test(token) || token.charCodeAt(0) > 0x7f) {
         delimiter = match.index;
       } else {
         const start = stack.pop();
@@ -880,17 +886,12 @@ function scanUrlBody(
       let bracketed = false;
       if (
         match[0] === '[' &&
-        /[\w-]/.test(text[match.index - 1]) &&
+        text[match.index - 1] !== '!' &&
+        !BRACKETED_NAME_BOUNDARY_RE.test(text[match.index - 1]) &&
         text.startsWith('//', contentStart - 2)
       ) {
         let end = match.index + name.length + 1;
-        while (
-          end < text.length &&
-          !PATH_PART_END_RE.test(text[end]) &&
-          !BARE_SEPARATOR_RE.test(text[end])
-        ) {
-          end++;
-        }
+        while (end < text.length && !BRACKETED_NAME_BOUNDARY_RE.test(text[end])) end++;
         bracketed = text[end] === ']' && text[end + 1] !== '(';
       }
       // Read each comma-delimited part up to a URL boundary. Filenames

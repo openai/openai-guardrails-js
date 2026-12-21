@@ -573,14 +573,18 @@ describe('urls guardrail', () => {
     'keeps a bracketed filename inside a slash path on %s',
     async (host) => {
       const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
-      for (const name of [
-        'logo.png',
-        'clip.mp4',
-        'clip.jpg@2x',
-        'banner.fr-été.jpg',
-        'clip.jpg🎬',
+      for (const segment of [
+        'array[logo.png]',
+        'array[clip.mp4]',
+        'array[clip.jpg@2x]',
+        'array[banner.fr-été.jpg]',
+        'array[clip.jpg🎬]',
+        'café[logo.png]',
+        'cafe\u0301[clip.mp4]',
+        '图[clip.mp4]',
+        '📷[logo.png]',
       ]) {
-        const link = `${host}/docs/array[${name}]`;
+        const link = `${host}/docs/${segment}`;
         for (const text of [link, `<a href="${link}">image</a>`]) {
           const result = await urls({}, text, config);
           expect(result.info.detected).toEqual([link]);
@@ -596,6 +600,9 @@ describe('urls guardrail', () => {
   it.each([
     'https://example.test/docs/array[logo.png][evil.test]',
     'https://example.test/docs/array[clip.mp4][evil.test]',
+    'https://example.test/docs/图—[evil.test]',
+    'https://example.test/docs/图![evil.test][reference]',
+    '//example.test/docs/café[evil.test](/relative)',
     'https://example.test/docs/array/[evil.test]',
     'https://example.test/docs/array[evil.test](/relative)',
     'https://example.test/docs/array[evil.test:443]',
@@ -928,6 +935,34 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'keeps Unicode spaces inside Markdown destinations on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: [
+          'example.test/docs/a%3Eb',
+          'example.test/docs/a',
+          '192.0.2.1/docs/a%3Eb',
+          '192.0.2.1/docs/a',
+        ],
+      });
+      for (const space of ['\u00a0', '\u2002', '\u2028', '\u3000']) {
+        for (const prefix of ['a>b', 'a']) {
+          const target = `${host}/docs/${prefix}${space}c/../../private`;
+          const result = await urls({}, `[x](${target})`, config);
+          expect(result.info.blocked).toEqual([target]);
+        }
+      }
+      const allowed = `${host}/docs/a\u00a0c`;
+      const exact = UrlsConfig.parse({ url_allow_list: [allowed] });
+      for (const link of [allowed, `<${allowed}>`]) {
+        const result = await urls({}, `[x](\t${link}\r\n "title")`, exact);
+        expect(result.info.allowed).toEqual([allowed]);
+        expect(result.tripwireTriggered).toBe(false);
+      }
+    }
+  );
+
   it.each(['https://example.test', 'example.test', '192.0.2.1'])(
     'keeps the Markdown title and adjacent link outside the allowed path on %s',
     async (host) => {
@@ -952,7 +987,7 @@ describe('urls guardrail', () => {
     'checks the path inside an angle-delimited Markdown destination on %s',
     async (host) => {
       const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
-      for (const segment of ['a"b', 'a b', 'a(b c']) {
+      for (const segment of ['a"b', 'a b', 'a(b c', 'a\u00a0b']) {
         const link = `${host}/docs/${segment}/../../private`;
         const result = await urls({}, `[x](<${link}>)`, config);
         expect(result.info.blocked).toEqual([link]);
