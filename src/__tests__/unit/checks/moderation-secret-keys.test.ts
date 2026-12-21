@@ -751,6 +751,31 @@ describe('secret key guardrail', () => {
     expect(result.info.masked_text).toBe('<SECRET>');
   });
 
+  it.each([
+    ['label pl**ain**123,contact plain123 plain123', 'label\\s+[^,]+'],
+    ['label plain123,contact pl**ain**123 pl#ain123', 'label\\s+[^,]+'],
+    ['label\tpl#ain123,contact plain123 pl**ain**123', 'label\\s+[^,]+'],
+    ['pl**ain**123,contact plain123 pl#ain123', '^pl\\*\\*ain\\*\\*\\d+(?=,)'],
+  ])('masks repeats of partial custom matches across formatting in %s', async (text, pattern) => {
+    const input = `before ${text} after`;
+    const config = SecretKeysConfig.parse({ custom_regex: [pattern] });
+    const result = await secretKeysCheck({}, input, config);
+    expect(result.info.masked_text).toBe('before <SECRET> <SECRET> <SECRET> after');
+    const plainTextError = await checkPlainText(input, {
+      guardrails: [{ name: 'Secret Keys', config }],
+    }).catch((err: unknown) => err);
+    expect(plainTextError).toBeInstanceOf(Error);
+    for (const data of [result, new GuardrailTripwireTriggered(result), plainTextError]) {
+      expect(JSON.stringify(data)).not.toMatch(/pl[*#]*ain[*#]*123/);
+    }
+  });
+
+  it('ignores empty normalized variants of marker-only custom matches', async () => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['label\\s+[^,]+'] });
+    const result = await secretKeysCheck({}, 'label **#,contact safe **# after', config);
+    expect(result.info.masked_text).toBe('<SECRET> safe <SECRET> after');
+  });
+
   it('blocks unmaskable full-text assertions and preserves token assertions', async () => {
     const fullText = await secretKeysCheck(
       {},

@@ -481,6 +481,14 @@ function markCustomMatches(
   mask: Uint8Array,
   credentials: Set<string>
 ): boolean {
+  // A repeat may omit markers inside a partial match. Keep both spellings
+  // before the mask is expanded to include the rest of the token.
+  function rememberMatchPart(value: string) {
+    for (const variant of tokenVariants(value)) {
+      if (variant) rememberValue(credentials, variant);
+    }
+  }
+
   for (const source of patterns) {
     const regex = new RegExp(source, 'g');
     const zeroWidth = new Set<number>();
@@ -489,8 +497,7 @@ function markCustomMatches(
         zeroWidth.add(match.index);
         continue;
       }
-      // Record the actual match before expanding it to whole tokens.
-      for (const [value] of match[0].matchAll(/\S+/g)) rememberValue(credentials, value);
+      for (const [value] of match[0].matchAll(/\S+/g)) rememberMatchPart(value);
       mask.fill(1, match.index, match.index + match[0].length);
     }
 
@@ -501,7 +508,7 @@ function markCustomMatches(
         for (const match of candidate.matchAll(regex)) {
           matched = true;
           if (match[0]) {
-            rememberValue(credentials, match[0]);
+            rememberMatchPart(match[0]);
           } else if (candidate === token) {
             // Only original offsets can resolve a full-text assertion.
             zeroWidth.delete(index + match.index);
