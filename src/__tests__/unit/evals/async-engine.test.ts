@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AsyncRunEngine } from '../../../evals/core/async-engine';
+import { BenchmarkMetricsCalculator } from '../../../evals/core/benchmark-calculator';
 import type { Context, Sample } from '../../../evals/core/types';
 import type { ConfiguredGuardrail } from '../../../runtime';
 
@@ -37,6 +38,31 @@ beforeEach(() => {
       flagged: false,
       confidence: 0,
     },
+  });
+});
+
+describe('evaluation diagnostics', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('escapes sample IDs in errors and benchmark warnings without changing result IDs', async () => {
+    const id = 'case\r\nforged\u001b[2J\u009b31m\u2028next\u2029\u202e%s';
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    guardrailRun.mockRejectedValueOnce(new Error('check failed'));
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
+    const results = await engine.run(context, [{ id, data: 'test', expectedTriggers: {} }], 1);
+
+    expect(results[0].id).toBe(id);
+    expect(() =>
+      new BenchmarkMetricsCalculator().calculateAdvancedMetrics(results, 'Jailbreak', {
+        confidence_threshold: 0.5,
+      })
+    ).toThrow('No valid data');
+    for (const log of [error, warn]) {
+      expect(log).toHaveBeenCalledOnce();
+      expect(log.mock.calls[0][0]).toContain('case\\u000d\\u000aforged');
+      expect(log.mock.calls[0][0]).not.toMatch(/[%\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u);
+    }
   });
 });
 

@@ -8,18 +8,18 @@ Flags mentions of competitors from a configurable list. Scans text for mentions 
 {
     "name": "Competitors",
     "config": {
-        "competitors": ["competitor1", "rival-company.com", "alternative-provider"]
+        "keywords": ["competitor1", "rival-company.com", "alternative-provider"]
     }
 }
 ```
 
 ### Parameters
 
-- **`competitors`** (required): List of competitor names, domains, or identifiers to detect
+Set `keywords` to the list of competitor names, domains, or identifiers to detect.
 
 ## Implementation Notes
 
-- **Exact Matching**: Matches the exact competitor names you configure
+- The check uses the [Keyword Filter](/ref/checks/keywords/) to match names after removing Unicode default-ignorable characters and applying NFKC normalization.
 - **Case Insensitive**: Detects variations in capitalization
 
 ## What It Returns
@@ -28,11 +28,14 @@ Returns a `GuardrailResult` with the following `info` dictionary:
 
 ```json
 {
-    "guardrail_name": "Competitor Detection",
-    "competitors_found": ["competitor1"],
-    "checked_competitors": ["competitor1", "rival-company.com"]
+    "guardrail_name": "Competitors",
+    "matchedKeywords": ["competitor1"],
+    "originalKeywords": ["competitor1", "rival-company.com", "alternative-provider"],
+    "sanitizedKeywords": ["competitor1", "rival-company.com", "alternative-provider"],
+    "totalKeywords": 3,
+    "textLength": 11
 }
 ```
 
-- **`competitors_found`**: List of competitors detected in the text
-- **`checked_competitors`**: List of competitors that were configured for detection
+`matchedKeywords` lists the detected names. Compare `originalKeywords` with
+`sanitizedKeywords` to see which trailing punctuation the check removed.

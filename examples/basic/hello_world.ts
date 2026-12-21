@@ -112,8 +112,13 @@ async function main(): Promise<void> {
   console.log('• Input guardrails validate user messages');
   console.log('\nType your messages below. Press Ctrl+C to exit.\n');
 
-  // Initialize GuardrailsOpenAI with our pipeline configuration
-  const guardrailsClient = await GuardrailsOpenAI.create(PIPELINE_CONFIG);
+  // Stop the turn if a check fails, including when a model returns an invalid decision.
+  const raiseGuardrailErrors = true;
+  const guardrailsClient = await GuardrailsOpenAI.create(
+    PIPELINE_CONFIG,
+    undefined,
+    raiseGuardrailErrors
+  );
 
   const rl = createReadlineInterface();
   let responseId: string | undefined;

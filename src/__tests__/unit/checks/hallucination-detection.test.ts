@@ -3,7 +3,7 @@
  */
 
 import type { OpenAI } from 'openai';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type HallucinationDetectionConfig,
   hallucination_detection,
@@ -172,8 +172,11 @@ describe('Hallucination Detection', () => {
   });
 
   describe('error handling', () => {
+    afterEach(() => vi.restoreAllMocks());
+
     it('should handle JSON parsing errors gracefully', async () => {
-      const context = createMockContext('NOT VALID JSON');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const context = createMockContext('PRIVATE_OUTPUT malformed text');
       const config: HallucinationDetectionConfig = {
         model: 'gpt-4.1-mini',
         confidence_threshold: 0.7,
@@ -187,6 +190,9 @@ describe('Hallucination Detection', () => {
       expect(result.info.flagged).toBe(false);
       expect(result.info.confidence).toBe(0.0);
       expect(result.info.error_message).toContain('JSON parsing failed');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('PRIVATE');
+      expect(result.info.error_message).not.toContain('PRIVATE');
+      expect(result.originalException?.message).not.toContain('PRIVATE');
     });
 
     it('should handle API errors gracefully', async () => {

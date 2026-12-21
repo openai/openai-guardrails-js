@@ -249,14 +249,15 @@ export const hallucination_detection: CheckFn<
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(jsonText);
-    } catch (error) {
-      console.warn('Failed to parse LLM response as JSON:', jsonText);
+    } catch {
+      // JSON.parse errors can include excerpts from the model response.
+      console.warn('Failed to parse hallucination check response as JSON.');
       // Return a safe default if JSON parsing fails using shared error helper
       const errorOutput: LLMErrorOutput = {
         flagged: false,
         confidence: 0.0,
         info: {
-          error_message: `JSON parsing failed: ${error instanceof Error ? error.message : String(error)}`,
+          error_message: 'JSON parsing failed for hallucination check response.',
         },
       };
 

@@ -2,6 +2,12 @@
 
 Detects and blocks text containing specified banned keywords or phrases. Uses case-insensitive matching with word boundaries to identify forbidden terms and triggers if any configured keyword is found.
 
+The filter removes Unicode default-ignorable characters and applies NFKC
+normalization to both the configured keywords and the input. For example,
+full-width letters or an embedded zero-width space no longer hide a keyword.
+The filter also checks the original keywords and input to preserve literal matches
+and word boundaries. It reports equivalent matches once.
+
 ## Configuration
 
 ```json

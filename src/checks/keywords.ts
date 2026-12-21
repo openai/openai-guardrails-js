@@ -49,44 +49,38 @@ const isWordChar = (() => {
   };
 })();
 
-export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
-  _ctx,
-  text,
-  config
-): GuardrailResult => {
-  // Handle the case where config might be wrapped in another object
-  const actualConfig = (config as Record<string, unknown>).config || config;
-  const { keywords } = actualConfig as KeywordsConfig;
+function normalizeForMatching(value: string): string {
+  // Bound the work of canonical reordering on long runs of combining marks.
+  // Half-width voiced marks also decompose to combining marks. Temporary
+  // combining grapheme joiners separate runs during normalization only.
+  return value
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .replace(/[\p{M}\uFF9E\uFF9F]{30}/gu, '$&\u034F')
+    .normalize('NFKC')
+    .replace(/\u034F/g, '');
+}
 
-  // Sanitize keywords by stripping trailing punctuation
-  const sanitizedKeywords = keywords.map((keyword: string) => {
-    let end = keyword.length;
-    // Scan the suffix once instead of retrying a trailing-punctuation regex.
-    while (end > 0 && '.,!?;:'.includes(keyword[end - 1])) {
-      end -= 1;
-    }
-    return keyword.slice(0, end);
-  });
+function stripTrailingPunctuation(keyword: string): string {
+  let end = keyword.length;
+  while (end > 0 && '.,!?;:'.includes(keyword[end - 1])) {
+    end -= 1;
+  }
+  return keyword.slice(0, end);
+}
 
-  const keywordEntries = sanitizedKeywords
+// Symbols such as ™ can turn into letters and remove a word boundary under NFKC.
+function normalizeKeepingSymbols(value: string): string {
+  return value.replace(/[^\p{S}]+/gu, normalizeForMatching);
+}
+
+function keywordPattern(terms: string[]): RegExp | undefined {
+  const keywordEntries = terms
+    .filter((term) => term.length > 0)
     .map((sanitized) => ({
       sanitized,
       escaped: sanitized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-    }))
-    .filter(({ sanitized }) => sanitized.length > 0);
-
-  if (keywordEntries.length === 0) {
-    return {
-      tripwireTriggered: false,
-      info: {
-        matchedKeywords: [],
-        originalKeywords: keywords,
-        sanitizedKeywords,
-        totalKeywords: keywords.length,
-        textLength: text.length,
-      },
-    };
-  }
+    }));
+  if (!keywordEntries.length) return undefined;
 
   // Apply unicode-aware word boundaries per keyword so tokens that start/end with punctuation still match.
   const keywordPatterns = keywordEntries.map(({ sanitized, escaped }) => {
@@ -100,20 +94,50 @@ export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
     return `${leftBoundary}${escaped}${rightBoundary}`;
   });
 
-  const patternText = `(?:${keywordPatterns.join('|')})`;
-  const pattern = new RegExp(patternText, 'giu'); // case-insensitive, global, unicode aware
+  return new RegExp(keywordPatterns.join('|'), 'giu');
+}
 
+export const keywordsCheck: CheckFn<KeywordsContext, string, KeywordsConfig> = (
+  _ctx,
+  text,
+  config
+): GuardrailResult => {
+  // Handle the case where config might be wrapped in another object
+  const actualConfig = (config as Record<string, unknown>).config || config;
+  const { keywords } = actualConfig as KeywordsConfig;
+
+  const sanitizedKeywords = keywords.map(stripTrailingPunctuation);
+  const literalPattern = keywordPattern(sanitizedKeywords);
   const matches: string[] = [];
-  let match: RegExpExecArray | null;
   const seen = new Set<string>();
 
-  // Find all matches and collect unique ones (case-insensitive)
-  while ((match = pattern.exec(text)) !== null) {
-    const matchedText = match[0];
-    if (!seen.has(matchedText.toLowerCase())) {
-      matches.push(matchedText);
-      seen.add(matchedText.toLowerCase());
+  function collect(candidate: string, pattern: RegExp | undefined): void {
+    if (!pattern) return;
+    for (const [matchedText] of candidate.matchAll(pattern)) {
+      const key = (
+        stripTrailingPunctuation(normalizeForMatching(matchedText)) || matchedText
+      ).toLowerCase();
+      if (!seen.has(key)) {
+        matches.push(matchedText);
+        seen.add(key);
+      }
     }
+  }
+
+  // Scan separately so a normalized phrase cannot consume an existing literal match.
+  collect(text, literalPattern);
+  function collectNormalized(normalize: (value: string) => string): void {
+    const candidate = normalize(text);
+    const terms = keywords.map((word) => stripTrailingPunctuation(normalize(word)));
+    const changed = terms.some((term, index) => term !== sanitizedKeywords[index]);
+    if (changed || candidate !== text) {
+      collect(candidate, changed ? keywordPattern(terms) : literalPattern);
+    }
+  }
+
+  collectNormalized(normalizeForMatching);
+  if (/\p{S}/u.test(text) || keywords.some((word) => /\p{S}/u.test(word))) {
+    collectNormalized(normalizeKeepingSymbols);
   }
 
   const tripwireTriggered = matches.length > 0;

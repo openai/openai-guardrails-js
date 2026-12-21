@@ -5,6 +5,7 @@
  * across different models.
  */
 
+import { formatSampleId } from './logging';
 import type { SampleResult } from './types';
 
 /**
@@ -51,7 +52,7 @@ export class BenchmarkMetricsCalculator {
     for (const result of results) {
       if (!(guardrailName in result.expectedTriggers)) {
         console.warn(
-          `Guardrail '${guardrailName}' not found in expectedTriggers for sample ${result.id}`
+          `Guardrail '${guardrailName}' not found in expectedTriggers for sample ${formatSampleId(result.id)}`
         );
         continue;
       }

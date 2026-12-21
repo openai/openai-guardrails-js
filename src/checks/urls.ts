@@ -21,7 +21,7 @@ const ASCII_URL_CONTROL_RE = /[\t\n\r]/;
 // before whitespace tokenization can discard part of the scheme. Match only
 // the prefix: joining the following text could absorb ordinary prose or email.
 const CONTROL_TOLERANT_SCHEME_RE = new RegExp(
-  `(?<![a-z0-9+.-])[0-9+.-]*(${['http', 'https', 'ftp', 'data', 'javascript', 'vbscript']
+  `(?<![a-z0-9+.-])[0-9+.-]*(${['http', 'https', 'ftp', ...HOSTLESS_SCHEMES]
     .map(
       (scheme) =>
         [...scheme, ':'].join('[\\t\\n\\r]*') +
@@ -122,8 +122,9 @@ function detectUrls(text: string): string[] {
   // Pattern 1: URLs with schemes (highest priority)
   // Consume non-letter prefixes at token boundaries without retrying every
   // suffix of a long scheme-like token. The capture retains only the URL.
+  // Capture just the mailto prefix here so it cannot swallow a later scheme.
   const schemePattern =
-    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:)[^\s<>"{}|\\^`[\]]+)/gi;
+    /(?<![a-z0-9+.-])[0-9+.-]*((?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:|vbscript:)[^\s<>"{}|\\^`[\]]+|mailto:(?=[^\s<>"{}|\\^`[\]]))/gi;
   const schemeRanges: { start: number; schemeEnd: number; end: number }[] = [];
   for (const candidate of text.matchAll(schemePattern)) {
     // Exclude only the captured URL, leaving discarded prefixes available
@@ -131,7 +132,24 @@ function detectUrls(text: string): string[] {
     const end = candidate.index + candidate[0].length;
     const start = end - candidate[1].length;
     schemeRanges.push({ start, schemeEnd: start + candidate[1].indexOf(':'), end });
-    const match = candidate[1].replace(PUNCTUATION_CLEANUP, '');
+  }
+
+  // Read mail recipients only up to the next scheme. A comma continues a
+  // recipient list only before another mailbox. Keep query text in the
+  // reported link, but leave it visible to the domain and control scans.
+  const mailbox = /[\p{L}\p{M}\p{N}.!$%&'*+_~=-]+@[\p{L}\p{M}\p{N}._-]+/u;
+  const mailRecipients = new RegExp(`^${mailbox.source}(?:,${mailbox.source})*`, 'u');
+  for (const [index, range] of schemeRanges.entries()) {
+    let end = range.end;
+    if (end === range.schemeEnd + 1) {
+      const tail = text.slice(end, schemeRanges[index + 1]?.start);
+      const recipients =
+        tail.match(mailRecipients)?.[0] ?? tail.match(/^[\p{L}\p{M}\p{N}._+-]+/u)?.[0] ?? '';
+      range.end += recipients.length;
+      const query = tail.slice(recipients.length).match(/^\?[^\s<>"{}|\\^`[\]]*/)?.[0] ?? '';
+      end = range.end + query.length;
+    }
+    const match = text.slice(range.start, end).replace(PUNCTUATION_CLEANUP, '');
     if (match) {
       detectedUrls.push(match);
     }
