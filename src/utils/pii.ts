@@ -113,6 +113,7 @@ function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] 
 }
 
 type Range = Pick<ReplacementSpan, 'start' | 'end'>;
+type EmitMatch = (start: number, end: number, replacement: string, nested?: boolean) => void;
 
 // A break inside the local part or domain may produce a crossing email.
 // Both callers visit candidates from right to left. Keep the first isolated
@@ -174,7 +175,8 @@ function isolateMappings(
   normalized: string,
   spans: ReplacementSpan[],
   mappings: Record<string, string>,
-  findMatches: (text: string) => ReplacementSpan[]
+  findMatches: (text: string) => ReplacementSpan[],
+  alternatives?: (text: string, emit: EmitMatch) => void
 ) {
   if (!/[\u2066-\u2068]/.test(text)) return spans;
   const raw = text.normalize('NFKC');
@@ -192,50 +194,80 @@ function isolateMappings(
     }
   }
   if (!isolated.size) return spans;
-  const inside = new Map<string, ReplacementSpan>();
-  const hasIsolatedLabel = isolatedLabelMatcher(
-    normalized,
-    [...isolated].filter((span) => span.replacement === '<EMAIL_ADDRESS>')
-  );
+  function filter(candidates: ReplacementSpan[], dropped?: ReplacementSpan[]) {
+    const inside = new Map<string, ReplacementSpan>();
+    const hasIsolatedLabel = isolatedLabelMatcher(
+      normalized,
+      [...isolated].filter((span) => span.replacement === '<EMAIL_ADDRESS>')
+    );
+    return [...isolated, ...candidates]
+      .sort((a, b) => b.start - a.start || a.end - b.end)
+      .filter((span) => {
+        const email = span.replacement === '<EMAIL_ADDRESS>';
+        const inner = inside.get(span.replacement);
+        if (hasIsolatedLabel(span, inner, email)) {
+          if (span.start !== inner?.start || span.end !== inner.end) dropped?.push(span);
+          return false;
+        }
+        if (isolated.has(span)) inside.set(span.replacement, span);
+        return true;
+      });
+  }
   const dropped: ReplacementSpan[] = [];
-  const kept = [...isolated, ...spans]
-    .sort((a, b) => b.start - a.start || a.end - b.end)
-    .filter((span) => {
-      const email = span.replacement === '<EMAIL_ADDRESS>';
-      const inner = inside.get(span.replacement);
-      if (hasIsolatedLabel(span, inner, email)) {
-        if (span.start !== inner?.start || span.end !== inner.end) dropped.push(span);
-        return false;
-      }
-      if (isolated.has(span)) inside.set(span.replacement, span);
-      return true;
-    });
+  const kept = filter(spans, dropped);
   if (!dropped.length) return kept;
 
-  // A discarded joined value can have hidden a shorter match, such as
-  // a bank code beside an isolated email. Mark the union in start order,
-  // then search each exposed gap once with the original matcher.
-  const exposed = new Uint8Array(normalized.length);
-  let covered = 0;
-  for (let i = dropped.length - 1; i >= 0; i--) {
-    const span = dropped[i];
-    if (span.end <= covered) continue;
-    exposed.fill(1, Math.max(covered, span.start), span.end);
-    covered = span.end;
+  // Index each gap and each isolate by its end. A negative end marks
+  // an isolate. A match crossing an edge cannot be recovered from a gap.
+  const edges = new Int32Array(normalized.length);
+  let previous = 0;
+  for (const span of isolated) {
+    edges.fill(span.start, previous, span.start);
+    edges.fill(-span.end, span.start, span.end);
+    previous = span.end;
   }
-  for (const span of isolated) exposed.fill(0, span.start, span.end);
-  let start = exposed.indexOf(1);
-  while (start !== -1) {
-    const next = exposed.indexOf(0, start);
-    const end = next === -1 ? normalized.length : next;
-    for (const match of findMatches(normalized.slice(start, end))) {
-      match.start += start;
-      match.end += start;
-      kept.push(match);
+  edges.fill(normalized.length, previous);
+  const omit = dropped.every((span) => span.replacement === dropped[0].replacement)
+    ? dropped[0].replacement
+    : undefined;
+
+  function replay(start: number, end: number) {
+    // Keep competing entities that run into or through an isolate. Avoid
+    // materializing repeated matches wholly inside a protected value.
+    alternatives?.(normalized.slice(start, end), (left, right, replacement) => {
+      if (replacement === omit || start + right <= Math.abs(edges[start + left])) return;
+      kept.push({ start: start + left, end: start + right, replacement, priority: 1 });
+    });
+    for (let i = start; i < end; ) {
+      const edge = edges[i];
+      const next = Math.min(end, Math.abs(edge));
+      if (edge > 0) {
+        for (const match of findMatches(normalized.slice(i, next))) {
+          match.start += i;
+          match.end += i;
+          kept.push(match);
+        }
+      }
+      i = next;
     }
-    start = exposed.indexOf(1, end);
   }
-  return kept;
+
+  // The dropped spans are ordered right to left. Search the union once
+  // so overlapping joins never repeat the same work.
+  let { start, end: last } = dropped[dropped.length - 1];
+  for (let i = dropped.length - 2; i >= 0; i--) {
+    const span = dropped[i];
+    if (span.start > last) {
+      replay(start, last);
+      start = span.start;
+    }
+    last = Math.max(last, span.end);
+  }
+  replay(start, last);
+  // Other entity types may have isolated values of their own.
+  return alternatives && [...isolated].some((span) => span.replacement !== omit)
+    ? filter(kept)
+    : kept;
 }
 
 export function maskPii(text: string, normalized: string, spans: ReplacementSpan[]): string {
@@ -297,6 +329,7 @@ export function piiMatcher(
     const key = normalizePii(value);
     if (key && !terms.has(key)) terms.set(key, replacement);
   }
+  const mixed = new Set(terms.values()).size > 1;
   // Reserve direct searches for long outliers. Each must represent at
   // least an eighth of all keys by length, bounding the number of scans
   // even when many long keys start with a common character.
@@ -326,7 +359,7 @@ export function piiMatcher(
   const branches = new Map<number, number>();
   const fallback = new Uint32Array(capacity);
   const suffix = new Uint32Array(capacity);
-  const matches = new Map<number, { length: number; replacement: string }>();
+  const matches = new Map<number, { length: number; replacement: string; other: number }>();
   function transition(state: number, code: number): number {
     return labels[state] === code ? children[state] : (branches.get(state * 65536 + code) ?? 0);
   }
@@ -361,7 +394,10 @@ export function piiMatcher(
       }
       term.state = child;
       if (depth + 1 === term.key.length) {
-        matches.set(child, { length: term.key.length, replacement: term.replacement });
+        // Jump past all shorter suffixes of the same entity in one step.
+        const shorter = matches.get(suffix[child]);
+        const other = shorter?.replacement === term.replacement ? shorter.other : suffix[child];
+        matches.set(child, { length: term.key.length, replacement: term.replacement, other });
       } else {
         active[remaining++] = term;
       }
@@ -369,10 +405,7 @@ export function piiMatcher(
     active.length = remaining;
   }
 
-  function scan(
-    text: string,
-    emit: (start: number, end: number, replacement: string, nested?: boolean) => void
-  ) {
+  function scan(text: string, emit: EmitMatch, includeOther = false) {
     for (const [key, replacement] of direct) {
       const alone = !terms.size && direct.length === 1;
       let end = 0;
@@ -401,8 +434,16 @@ export function piiMatcher(
       if (!hit) continue;
       const match = matches.get(hit);
       if (match) emit(i + 1 - match.length, i + 1, match.replacement, !!suffix[hit]);
+      if (includeOther && match?.other) {
+        const other = matches.get(match.other);
+        if (other) emit(i + 1 - other.length, i + 1, other.replacement);
+      }
     }
   }
+
+  const alternatives = mixed
+    ? (text: string, emit: EmitMatch) => scan(text, emit, true)
+    : undefined;
 
   // Keep a single longest match at either boundary. Shorter prefixes
   // and suffixes can win only when another match crosses the longer one.
@@ -529,7 +570,7 @@ export function piiMatcher(
   return (normalized, original) => {
     const spans = findMatches(normalized);
     return original && spans.length
-      ? isolateMappings(original, normalized, spans, mappings, findMatches)
+      ? isolateMappings(original, normalized, spans, mappings, findMatches, alternatives)
       : spans;
   };
 }

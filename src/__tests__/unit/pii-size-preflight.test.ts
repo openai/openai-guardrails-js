@@ -482,6 +482,38 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     }
   );
 
+  it.each([false, true])(
+    'masks BICs crossing isolated emails with encoded detection=%s',
+    async (encoded) => {
+      const options = PIIConfig.parse({ block, detect_encoded_pii: encoded });
+      const code = 'DEUTDEFF';
+      for (let i = 1; i < code.length; i++) {
+        const left = code.slice(0, i);
+        const right = code.slice(i);
+        const text = [
+          `${left}\u2066${right}.alice@example.org\u2069`,
+          `\u2067bob@example.org.${left}\u2069${right}`,
+          `${code}.alice@example.org`,
+          `bob@example.org.${code}`,
+          `ob@example.org.${code}`,
+        ].join(' / ');
+        const result = await pii({}, text, options);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.detected_entities).toMatchObject({ BIC_SWIFT: [code] });
+        const expected = Array(5).fill('<EMAIL_ADDRESS>').join(' / ');
+        expect(result.info.checked_text).toBe(expected);
+        expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      }
+    }
+  );
+
+  it('preserves a different mapped value spanning an entire isolate', () => {
+    const data = 'XDE\u2066UTDE\u2069FFY / XDEUTDEFFY';
+    const detected = { LABEL: ['UTDE', 'XDEUTDEFFY'], BIC_SWIFT: ['DEUTDEFF'] };
+    const result = { tripwireTriggered: block, info: { detected_entities: detected } };
+    expect(client.applyPreflightModifications(data, [result])).toBe('X<BIC_SWIFT>Y / <LABEL>');
+  });
+
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';
     const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069, ok <EMAIL_ADDRESS>';
@@ -830,6 +862,18 @@ it('retains a shorter prefix when a crossing match displaces its longer match', 
   const detected = { FIRST: ['o1xyz'], LONG: ['foo1'], HEAD: ['fo'] };
   const results = [{ tripwireTriggered: false, info: { detected_entities: detected } }];
   expect(client.applyPreflightModifications('foo1xyz', results)).toBe('<HEAD><FIRST>');
+});
+
+it('skips repeated interior values when recovering a crossing at an isolate edge', () => {
+  const address = `F.${'1'.repeat(100_000)}@example.org`;
+  const normalized = `DEUTDEF${address}`;
+  const match = piiMatcher({
+    [address]: '<EMAIL_ADDRESS>',
+    [normalized]: '<EMAIL_ADDRESS>',
+    DEUTDEFF: '<BIC_SWIFT>',
+    111: '<CVV>',
+  });
+  expect(match(normalized, `DEUTDEF\u2066${address}\u2069`)).toHaveLength(2);
 });
 
 it.each([true, false])(
