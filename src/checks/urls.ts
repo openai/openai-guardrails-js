@@ -297,7 +297,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       | { end: number; outer: string; count: number; adjacentEnds: number[] }
       | undefined;
     for (let candidate = pattern.exec(text); candidate; candidate = pattern.exec(text)) {
-      if (candidate.groups?.miss !== undefined || queryFields.has(candidate.index)) {
+      if (candidate.groups?.miss !== undefined) {
         continue;
       }
       while (rangeIndex < schemeRanges.length && schemeRanges[rangeIndex].end <= candidate.index) {
@@ -311,11 +311,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // Scheme and control scans resume inside a URL, but a filename such
       // as images/logo.png is still part of its path. Keep bare targets
       // after a link separator visible, including inside overlapping paths.
+      // A query field belongs only to its own URL. A later mail query must
+      // remain visible even when the full enclosing token includes it.
       const preceding = text[candidate.index - 1];
       if (
         (candidate.index < continuationEnd ||
           (candidate.index < bareContinuationEnd && preceding !== '\\')) &&
-        !BARE_SEPARATOR_RE.test(preceding)
+        (!BARE_SEPARATOR_RE.test(preceding) || queryFields.has(candidate.index))
       ) {
         continue;
       }

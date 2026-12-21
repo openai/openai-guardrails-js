@@ -642,18 +642,28 @@ describe('urls guardrail', () => {
     }
   });
 
-  it.each(['example.test', 'https://example.test'])(
-    'checks a separate mail query after a path on %s',
-    async (host) => {
-      const config = UrlsConfig.parse({
-        url_allow_list: ['example.test'],
-        allowed_schemes: ['https', 'mailto'],
-      });
-      const text = `${host}/docs/{user}|mailto:user@example.test?body=evil.test`;
-      const result = await urls({}, text, config);
-      expect(result.info.blocked).toContain('evil.test');
+  it.each([
+    ['evil.test', 'evil.test'],
+    ['[evil.test]', 'evil.test'],
+    ['[192.0.2.2]', '192.0.2.2'],
+  ])('checks the mail query %s on its own and after a separate link', async (body, target) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test'],
+      allowed_schemes: ['https', 'mailto'],
+    });
+    const mail = `mailto:user@example.test?body=${body}`;
+    for (const prefix of [
+      '',
+      'https://example.test/docs|',
+      'https://example.test/docs/{user}|',
+      '//example.test/docs?file=[logo.png]|',
+      'example.test/docs|',
+      'example.test/docs/{user}|',
+    ]) {
+      const result = await urls({}, prefix + mail, config);
+      expect(result.info.blocked).toEqual([target]);
     }
-  );
+  });
 
   it('closes matching wrappers and scans past long runs of braces', async () => {
     const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
