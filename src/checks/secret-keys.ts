@@ -58,7 +58,7 @@ export type SecretKeysContext = z.infer<typeof SecretKeysContext>;
  * Recognize prefixes at token boundaries, including inside quotes, JSON, and URLs.
  */
 const PREFIXED_KEY =
-  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[^"'`<>()[\]{},;!#*|@&?/\\:=]*=*/g;
+  /(?<![a-zA-Z0-9])(?<![a-zA-Z0-9][_-])(?:key-|[sp]k[-_]|ghp_|AKIA|xox|SG\.|hf_|api-|apikey-|token-|secret-|SHA:)[^\p{Quotation_Mark}\p{Ps}\p{Pe}`<>,;!#*|@&?/\\:=]*=*/gu;
 const BEARER = /(?:^|[^a-z0-9])Bearer$/i;
 
 /**
@@ -180,6 +180,13 @@ function hasAllowedExtension(value: string): boolean {
   return ALLOWED_EXTENSIONS.includes(value.slice(value.lastIndexOf('.')).toLowerCase());
 }
 
+// Word-separated paths can score highly from separators and a version
+// suffix. Permit title case but keep checking mixed-case credentials.
+function isWordPath(part: string): boolean {
+  const stem = hasAllowedExtension(part) ? part.slice(0, part.lastIndexOf('.')) : part;
+  return /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+(?:[-_][vV]?\d+(?:\.\d+)*)?$/.test(stem);
+}
+
 /**
  * Capture the same values that identify the token, including every matching
  * URL component. A single token can contain more than one credential.
@@ -207,9 +214,9 @@ function collectCredentials(
       found = looksRandom(candidate, cfg);
     }
 
-    // Inspect userinfo, path segments, query values and fragments independently.
-    // A raw '#' can delimit a fragment even when normalization removes it.
-    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(token);
+    // Preserve fragment boundaries when normalizing emphasis inside URLs.
+    const urlToken = token === variants[0] ? token : variants[0].replace(/\*/g, '');
+    const url = /https?:\/\/([^/?#]*)(.*)/i.exec(urlToken);
     if (!url && !found) continue;
     // Keep complete URL components. For other matched tokens also capture
     // values inside wrappers such as JSON and assignments.
@@ -218,15 +225,7 @@ function collectCredentials(
       : token.matchAll(/[\w.%+~-]+=*/g);
     for (const [part] of parts) {
       if (part === token) continue;
-      // Word-separated paths can score highly from separators and a version
-      // suffix. Permit title case but keep checking mixed-case credentials.
-      if (
-        exemptUrl &&
-        (!part.includes('.') || hasAllowedExtension(part)) &&
-        /^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+(?:[-_][vV]?\d+)?(?:\.[a-zA-Z]+)?$/.test(part)
-      ) {
-        continue;
-      }
+      if (exemptUrl && isWordPath(part)) continue;
       if (looksRandom(part, cfg)) {
         rememberValue(credentials, part);
         found = true;
@@ -238,11 +237,15 @@ function collectCredentials(
 
 function rememberValue(credentials: Set<string>, value: string): void {
   credentials.add(value);
-  // A repeated value can appear without quotes or sentence punctuation.
+  // Keep the original and also match repeats without Markdown or punctuation.
   let start = 0;
   let end = value.length;
-  while (start < end && /["'`(<{[]/.test(value[start])) start++;
-  while (end > start && /["'`)>}\].,;:!?]/.test(value[end - 1])) end--;
+  while (start < end && /[\p{Quotation_Mark}\p{Ps}\p{Pi}<`*_~]/u.test(value[start])) start++;
+  while (
+    end > start &&
+    /[\p{Quotation_Mark}\p{Pe}\p{Pf}\p{Terminal_Punctuation}>`*_~…]/u.test(value[end - 1])
+  )
+    end--;
   if (start < end && (start > 0 || end < value.length)) credentials.add(value.slice(start, end));
 }
 

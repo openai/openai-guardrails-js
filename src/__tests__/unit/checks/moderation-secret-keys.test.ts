@@ -228,6 +228,10 @@ describe('secret key guardrail', () => {
         'HTTPS://Example123.com/',
         'https://Example123.com/Abc_456-def/ghi.jkl',
         'https://example.org/quick-start-guide-v2.html',
+        'https://example.org/quick-start-guide-v2.0.html',
+        'https://example.org/openai-guardrails-js-v1.2.3.js',
+        'https://example.org/quick-start-guide-v2.html#usage',
+        'https://example.org/quick-start-guide-v2.html#a',
         'https://example.org/quick-start-guide-v2.HTML',
         'https://example.org/Quick-Start-Guide-v2.html',
         'https://example.org/example-configuration-v2',
@@ -340,6 +344,8 @@ describe('secret key guardrail', () => {
         `${root}path/${value}/notes.txt`,
         `${root}${value}.json`,
         `${root}AbCdEfGhIjKl-MnOpQrStUvWx-v2.HTML`,
+        `${root}quick-start-guide-v2.html#${value}`,
+        `${root}quick-start-guide-v2.html#sk-low`,
         `${root}${value}/quick-start-guide-v2.html`,
         `${root}sk-example-file-v2.json`,
         `${root}sk-low.txt`,
@@ -470,6 +476,25 @@ describe('secret key guardrail', () => {
         expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
         expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain(value);
       }
+    }
+  });
+
+  it('masks repeats without the original Unicode punctuation or Markdown formatting', async () => {
+    const config = SecretKeysConfig.parse({});
+    for (const wrapped of [
+      '“sk-low”',
+      '‘sk-low’',
+      '«sk-low»',
+      '「sk-low」。',
+      '__sk-low__',
+      '~~sk-low~~',
+      '_sk-low_',
+      '~~__“sk-low”__~~…',
+      '“**_sk-low_**”！',
+    ]) {
+      const result = await secretKeysCheck({}, `${wrapped} my-sk-low.txt`, config);
+      expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+      expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('sk-low');
     }
   });
 
