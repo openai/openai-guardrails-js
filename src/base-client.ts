@@ -25,7 +25,7 @@ import {
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 
-const ZERO_WIDTH_CHARACTERS = /(?:\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
+import { maskPii, normalizePii, type ReplacementSpan } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -224,9 +224,6 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const normalizeForMasking = (text: string): string =>
-      text.normalize('NFKC').replace(ZERO_WIDTH_CHARACTERS, '');
-
     const originalStringData = typeof data === 'string' ? data : undefined;
 
     const maskText = (text: string): string => {
@@ -234,25 +231,19 @@ export abstract class GuardrailsBaseClient {
         return text as unknown as string;
       }
 
-      const hasMappings = Object.keys(piiMappings).length > 0;
-      const normalizedOriginal = normalizeForMasking(text);
-      let maskedText = normalizedOriginal;
-      const sortedPii = Object.entries(piiMappings).sort((a, b) => b[0].length - a[0].length);
-
-      if (hasMappings) {
-        for (const [originalPii, maskedToken] of sortedPii) {
-          const normalizedKey = normalizeForMasking(originalPii);
-          if (normalizedKey && maskedText.includes(normalizedKey)) {
-            maskedText = maskedText.split(normalizedKey).join(maskedToken);
-          }
+      const normalized = normalizePii(text);
+      const spans: ReplacementSpan[] = [];
+      for (const [originalPii, replacement] of Object.entries(piiMappings)) {
+        const key = normalizePii(originalPii);
+        if (!key) continue;
+        let start = normalized.indexOf(key);
+        while (start !== -1) {
+          spans.push({ start, end: start + key.length, replacement, priority: 1 });
+          start = normalized.indexOf(key, start + key.length);
         }
       }
 
-      const replacementsApplied = hasMappings && maskedText !== normalizedOriginal;
-
-      if (replacementsApplied) {
-        return maskedText;
-      }
+      if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
         return maskedTextOverride;

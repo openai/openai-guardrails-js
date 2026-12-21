@@ -2,34 +2,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PIIConfig, PIIEntity, pii } from '../../../checks/pii';
 
 const fixtures = [
-  { encoding: 'base64', text: 'aGVsbG8gd29ybGQh' },
-  { encoding: 'hex', text: '68656c6c6f20776f726c642121' },
-  { encoding: 'url', text: '%68%65%6c%6c%6f' },
+  { encoding: 'Base64', encode: (size: number) => Buffer.alloc(size, 'x').toString('base64') },
+  { encoding: 'Hex', encode: (size: number) => '78'.repeat(size) },
+  { encoding: 'URL', encode: (size: number) => '%78'.repeat(size) },
+  { encoding: 'URL', encode: (size: number) => `prefix%C3%A9${'x'.repeat(size - 8)}` },
 ];
-
-// Exercise size handling with small inert candidates, without oversized inputs.
-function mockDecodedSize(encoding: string, size: number): void {
-  if (encoding === 'url') {
-    vi.spyOn(TextEncoder.prototype, 'encode').mockReturnValueOnce(new Uint8Array(size));
-  } else {
-    vi.spyOn(Buffer, 'from').mockReturnValueOnce(Buffer.alloc(size, 'x'));
-  }
-}
 
 afterEach(() => vi.restoreAllMocks());
 
-describe.each(fixtures)('$encoding analysis size limit', ({ encoding, text }) => {
-  it.each([false, true])('retains plaintext findings and blocks with block=%s', async (block) => {
-    mockDecodedSize(encoding, 10_001);
-    const result = await pii(
-      {},
-      `john@example.com ${text}`,
-      PIIConfig.parse({
-        entities: [PIIEntity.EMAIL_ADDRESS],
-        block,
-        detect_encoded_pii: true,
-      })
-    );
+describe.each(fixtures)('$encoding analysis size limit', ({ encoding, encode }) => {
+  it.each([false, true])('checks size before decoding and blocks with block=%s', async (block) => {
+    const text = encode(10_001);
+    const config = PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      block,
+      detect_encoded_pii: true,
+    });
+    const decode =
+      encoding === 'URL' ? vi.spyOn(globalThis, 'decodeURIComponent') : vi.spyOn(Buffer, 'from');
+    const result = await pii({}, `john@example.com ${text}`, config);
+
+    expect(decode).not.toHaveBeenCalled();
     expect(result.tripwireTriggered).toBe(true);
     expect(result.executionFailed).not.toBe(true);
     expect(result.info).toMatchObject({
@@ -38,15 +31,14 @@ describe.each(fixtures)('$encoding analysis size limit', ({ encoding, text }) =>
       pii_detected: true,
       block_mode: block,
       encoded_analysis_incomplete: true,
-      error: expect.stringContaining('Maximum allowed'),
+      error: `${encoding} decoded content too large (10001 bytes). Maximum allowed is 10KB.`,
     });
   });
 
   it('blocks incomplete analysis even without plaintext PII', async () => {
-    mockDecodedSize(encoding, 10_001);
     const result = await pii(
       {},
-      text,
+      encode(10_001),
       PIIConfig.parse({
         entities: [PIIEntity.EMAIL_ADDRESS],
         detect_encoded_pii: true,
@@ -60,8 +52,8 @@ describe.each(fixtures)('$encoding analysis size limit', ({ encoding, text }) =>
     });
   });
 
-  it('accepts analysis at the size limit', async () => {
-    mockDecodedSize(encoding, 10_000);
+  it.each([9_999, 10_000])('accepts %s decoded bytes', async (size) => {
+    const text = encode(size);
     const result = await pii(
       {},
       `john@example.com ${text}`,
@@ -76,6 +68,7 @@ describe.each(fixtures)('$encoding analysis size limit', ({ encoding, text }) =>
   });
 
   it('preserves default disabled encoded detection and plaintext masking', async () => {
+    const text = encode(10_001);
     const result = await pii(
       {},
       `john@example.com ${text}`,
@@ -86,3 +79,29 @@ describe.each(fixtures)('$encoding analysis size limit', ({ encoding, text }) =>
     expect(result.info).not.toHaveProperty('encoded_analysis_incomplete');
   });
 });
+
+it.each([9_999, 10_000, 10_001])(
+  'counts folded Base64 without whitespace at %s bytes',
+  async (size) => {
+    const encoded = Buffer.alloc(size, 'x').toString('base64');
+    const folded = `${encoded.slice(0, 5)}${' \t\r\n'.repeat(5_000)}${encoded.slice(5)}`;
+    const decode = vi.spyOn(Buffer, 'from');
+    const result = await pii(
+      {},
+      folded,
+      PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+      })
+    );
+
+    if (size > 10_000) {
+      expect(decode).not.toHaveBeenCalled();
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+    } else {
+      expect(decode).toHaveBeenCalledWith(encoded, 'base64');
+      expect(result.info).not.toHaveProperty('encoded_analysis_incomplete');
+    }
+    expect(result.tripwireTriggered).toBe(size > 10_000);
+  }
+);

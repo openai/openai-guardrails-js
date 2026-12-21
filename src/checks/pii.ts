@@ -62,10 +62,9 @@ import { z } from 'zod';
 import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
 
-const ZERO_WIDTH_CHARACTERS = /(?:\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
-const BASE64_PATTERN = /(?:data:[^,]+,)?(?:base64,)?([A-Za-z0-9+/]{16,}={0,2})/g;
+import { maskPii, normalizePii, type ReplacementSpan } from '../utils/pii';
+
 const HEX_PATTERN = /\b[0-9a-fA-F]{24,}\b/g;
-const URL_ENCODED_PATTERN = /(?:%[0-9A-Fa-f]{2}){3,}/g;
 const MAX_DECODED_BYTES = 10_000;
 
 /**
@@ -200,20 +199,11 @@ interface PatternDefinition {
   group?: number;
 }
 
-interface ReplacementSpan {
-  start: number;
-  end: number;
-  entityType: string;
-  replacement: string;
-  priority: number;
-}
-
 interface EncodedCandidate {
   start: number;
   end: number;
   encodedText: string;
   decodedText: string;
-  type: 'base64' | 'hex' | 'url';
 }
 
 class EncodedPiiSizeError extends Error {}
@@ -318,7 +308,12 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
     { regex: /\b(0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])[/-](19|20)\d{2}\b/g },
   ],
   [PIIEntity.EMAIL_ADDRESS]: [
-    { regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+    // On failure consume the whole local-part run without emitting a capture.
+    // Every later word boundary in this run would retry the same @ and domain.
+    {
+      regex: /\b(?:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)|[A-Za-z0-9._%+-]+)/g,
+      group: 1,
+    },
     {
       regex: /(?<=[?&=/])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     },
@@ -457,7 +452,7 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
     throw new Error('Text cannot be empty or null');
   }
 
-  const normalizedText = _normalizeUnicode(text);
+  const normalizedText = normalizePii(text);
   const plainDetection = _collectPlainDetections(normalizedText, config.entities);
 
   let encodedMapping: Record<string, Set<string>> = {};
@@ -485,17 +480,6 @@ function _detectPii(text: string, config: PIIConfig): PiiDetectionResult {
     encodedMapping,
     spans: [...plainDetection.spans, ...encodedSpans],
   };
-}
-
-function _normalizeUnicode(text: string): string {
-  if (!text) {
-    return text;
-  }
-  try {
-    return text.normalize('NFKC').replace(ZERO_WIDTH_CHARACTERS, '');
-  } catch {
-    return text.replace(ZERO_WIDTH_CHARACTERS, '');
-  }
 }
 
 function _collectPlainDetections(
@@ -548,7 +532,6 @@ function _collectPlainDetections(
         spans.push({
           start,
           end,
-          entityType: entity,
           replacement: `<${entity}>`,
           priority: 2,
         });
@@ -564,9 +547,6 @@ function _detectEncodedPii(
   config: PIIConfig
 ): { mapping: Record<string, Set<string>>; spans: ReplacementSpan[] } {
   const candidates = _findEncodedCandidates(text);
-  if (!candidates.length) {
-    return { mapping: {}, spans: [] };
-  }
 
   const mapping: Record<string, Set<string>> = {};
   const spans: ReplacementSpan[] = [];
@@ -577,7 +557,7 @@ function _detectEncodedPii(
       continue;
     }
 
-    const normalized = _normalizeUnicode(decoded);
+    const normalized = normalizePii(decoded);
     const detection = _collectPlainDetections(normalized, config.entities);
 
     const matchedEntities = Object.entries(detection.mapping)
@@ -599,7 +579,6 @@ function _detectEncodedPii(
     spans.push({
       start: candidate.start,
       end: candidate.end,
-      entityType: preferredEntity,
       replacement: `<${preferredEntity}_ENCODED>`,
       priority: 1,
     });
@@ -608,81 +587,137 @@ function _detectEncodedPii(
   return { mapping, spans };
 }
 
-function _findEncodedCandidates(text: string): EncodedCandidate[] {
-  const candidates: EncodedCandidate[] = [];
-  const seen = new Set<string>();
+function _checkDecodedSize(type: string, bytes: number): void {
+  if (bytes > MAX_DECODED_BYTES) {
+    throw new EncodedPiiSizeError(
+      `${type} decoded content too large (${bytes} bytes). Maximum allowed is 10KB.`
+    );
+  }
+}
 
-  const addCandidate = (
-    start: number,
-    end: number,
-    encodedText: string,
-    decodedText: string,
-    type: EncodedCandidate['type']
-  ) => {
-    const key = `${start}:${end}`;
-    if (seen.has(key)) {
-      return;
-    }
-    seen.add(key);
-    candidates.push({ start, end, encodedText, decodedText, type });
-  };
+function _decodeBytes(encoded: string, encoding: 'hex' | 'base64'): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encoded, encoding));
+  } catch {
+    return null;
+  }
+}
 
-  const hexRegex = new RegExp(HEX_PATTERN.source, HEX_PATTERN.flags);
-  let match: RegExpExecArray | null;
-  while ((match = hexRegex.exec(text)) !== null) {
-    const raw = match[0];
-    if (raw.length % 2 !== 0) {
-      continue;
+function _base64Candidate(
+  text: string,
+  start: number,
+  end: number,
+  length: number
+): EncodedCandidate | undefined {
+  if (length % 4 !== 0 || length < 8) return;
+  const encodedText = text.slice(start, end);
+  const padding = text[end - 1] === '=' ? (/=\s*=$/.test(encodedText) ? 2 : 1) : 0;
+  if (!padding && /^[\da-fA-F\s]+$/.test(encodedText)) return; // Likely hex.
+
+  // Count only the payload before compacting folded lines or decoding anything.
+  _checkDecodedSize('Base64', (length / 4) * 3 - padding);
+  const decodedText = _decodeBytes(encodedText.replace(/\s+/g, ''), 'base64');
+  return decodedText ? { start, end, encodedText, decodedText } : undefined;
+}
+
+// Check standalone tokens and each adjacent pair independently of surrounding
+// prose. For longer folds, use ordinary words as boundaries. Count payload
+// characters without copying whitespace or retaining a list of fragments.
+function* _base64Candidates(text: string): Generator<EncodedCandidate> {
+  let start = 0;
+  let end = 0;
+  let previousLength = 0;
+  let previousWord = false;
+  let length = 0;
+  let parts = 0;
+  for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
+    const token = match[0];
+    const folded =
+      previousLength &&
+      (text[end - 1] !== '=' || token === '=') &&
+      /^\s+$/.test(text.slice(end, match.index));
+    // Don't join a paragraph of words into an oversized candidate. A split
+    // inside a quartet still needs both pieces, even when one looks like prose.
+    const word = token.length >= 4 && token.length <= 32 && /^[A-Z]?[a-z]+$/.test(token);
+
+    if (folded && ((!word && !previousWord) || token.length % 4 !== 0)) {
+      const pair = _base64Candidate(
+        text,
+        end - previousLength,
+        match.index + token.length,
+        previousLength + token.length
+      );
+      if (pair) yield pair;
     }
-    const decoded = _tryDecodeHex(raw);
-    if (decoded === null) {
-      continue;
+    if (!folded || word) {
+      if (parts > 2) {
+        const candidate = _base64Candidate(text, start, end, length);
+        if (candidate) yield candidate;
+      }
+      length = 0;
+      parts = 0;
     }
-    const start = match.index;
-    const end = start + raw.length;
-    addCandidate(start, end, raw, decoded, 'hex');
+
+    end = match.index + token.length;
+    previousLength = token.length;
+    previousWord = word;
+    const single = _base64Candidate(text, match.index, end, token.length);
+    if (single) yield single;
+    if (!word) {
+      if (!length) start = match.index;
+      length += token.length;
+      parts++;
+    }
+  }
+  if (parts > 2) {
+    const candidate = _base64Candidate(text, start, end, length);
+    if (candidate) yield candidate;
+  }
+}
+
+function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
+  for (const match of text.matchAll(HEX_PATTERN)) {
+    const encodedText = match[0];
+    if (encodedText.length % 2 !== 0) continue;
+    _checkDecodedSize('Hex', encodedText.length / 2);
+    const decodedText = _decodeBytes(encodedText, 'hex');
+    if (decodedText) {
+      yield { start: match.index, end: match.index + encodedText.length, encodedText, decodedText };
+    }
   }
 
-  const base64Regex = new RegExp(BASE64_PATTERN.source, BASE64_PATTERN.flags);
-  while ((match = base64Regex.exec(text)) !== null) {
-    const captured = match[1] ?? match[0];
-    if (captured.length % 4 !== 0) {
-      continue;
-    }
-    if (/^[0-9a-fA-F]+$/.test(captured) && !captured.includes('=')) {
-      // Likely hex - already handled.
-      continue;
-    }
-    const relativeIndex = match[1] ? match[0].indexOf(match[1]) : 0;
-    const start = match.index + relativeIndex;
-    const end = start + captured.length;
-    const decoded = _tryDecodeBase64(captured);
-    if (decoded === null) {
-      continue;
-    }
-    addCandidate(start, end, captured, decoded, 'base64');
-  }
+  yield* _base64Candidates(text);
 
-  const urlRegex = new RegExp(URL_ENCODED_PATTERN.source, URL_ENCODED_PATTERN.flags);
-  while ((match = urlRegex.exec(text)) !== null) {
-    const raw = match[0];
-    if (raw.length < 9) {
-      continue;
+  // Scan each mixed token once. A valid %HH escape and a literal ASCII
+  // character each represent one byte. Malformed escapes delimit candidates.
+  const percentEscape = /%[0-9A-Fa-f]{2}/y;
+  const literal = /[A-Za-z0-9._@+-]+/y;
+  for (let i = 0; i < text.length; ) {
+    const start = i;
+    let escapes = 0;
+    while (i < text.length) {
+      literal.lastIndex = i;
+      if (literal.test(text)) i = literal.lastIndex;
+      percentEscape.lastIndex = i;
+      if (!percentEscape.test(text)) break;
+      escapes++;
+      i += 3;
     }
-    const start = match.index;
-    let end = start + raw.length;
-    while (end < text.length && /[A-Za-z0-9._@-]/.test(text[end])) {
-      end += 1;
+    if (escapes > 0) {
+      _checkDecodedSize('URL', i - start - 2 * escapes);
+      // Leave unescaped sentence punctuation outside the mask.
+      let end = i;
+      while (text[end - 1] === '.') end--;
+      const encodedText = text.slice(start, end);
+      try {
+        const decodedText = decodeURIComponent(encodedText.replace(/\+/g, '%20'));
+        yield { start, end, encodedText, decodedText };
+      } catch {
+        // Invalid UTF-8.
+      }
     }
-    const candidateText = text.slice(start, end);
-    const decoded = _tryDecodeUrl(candidateText);
-    if (decoded === null) {
-      continue;
-    }
-    addCandidate(start, end, candidateText, decoded, 'url');
+    i++;
   }
-
-  return candidates;
 }
 
 function _selectPreferredEntity(matchedEntities: string[], priorityOrder: PIIEntity[]): string {
@@ -733,150 +768,6 @@ function _convertSetsToArrays(mapping: Record<string, Set<string>>): Record<stri
   return result;
 }
 
-function _dedupeReplacements(replacements: ReplacementSpan[]): ReplacementSpan[] {
-  if (!replacements.length) {
-    return [];
-  }
-
-  const sorted = [...replacements].sort((a, b) => {
-    if (b.priority !== a.priority) {
-      return b.priority - a.priority;
-    }
-    const aLength = a.end - a.start;
-    const bLength = b.end - b.start;
-    if (bLength !== aLength) {
-      return bLength - aLength;
-    }
-    return a.start - b.start;
-  });
-
-  const accepted: ReplacementSpan[] = [];
-
-  for (const span of sorted) {
-    const overlaps = accepted.some(
-      (existing) => span.start < existing.end && span.end > existing.start
-    );
-    if (!overlaps) {
-      accepted.push(span);
-    }
-  }
-
-  return accepted.sort((a, b) => a.start - b.start);
-}
-
-function _applyReplacements(text: string, replacements: ReplacementSpan[]): string {
-  let offset = 0;
-  let result = text;
-
-  for (const span of replacements) {
-    const start = span.start + offset;
-    const end = span.end + offset;
-    result = `${result.slice(0, start)}${span.replacement}${result.slice(end)}`;
-    offset += span.replacement.length - (span.end - span.start);
-  }
-
-  return result;
-}
-
-function _tryDecodeBase64(text: string): string | null {
-  const sanitized = text.replace(/\s+/g, '');
-  if (!sanitized || sanitized.length % 4 !== 0) {
-    return null;
-  }
-  if (/[^A-Za-z0-9+/=]/.test(sanitized)) {
-    return null;
-  }
-
-  try {
-    const buffer = Buffer.from(sanitized, 'base64');
-    if (buffer.length > MAX_DECODED_BYTES) {
-      throw new EncodedPiiSizeError(
-        `Base64 decoded content too large (${buffer.length} bytes). Maximum allowed is 10KB.`
-      );
-    }
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    return decoder.decode(buffer);
-  } catch (error) {
-    if (error instanceof EncodedPiiSizeError) {
-      throw error;
-    }
-    return null;
-  }
-}
-
-function _tryDecodeHex(text: string): string | null {
-  if (!text || text.length % 2 !== 0) {
-    return null;
-  }
-  try {
-    const buffer = Buffer.from(text, 'hex');
-    if (buffer.length > MAX_DECODED_BYTES) {
-      throw new EncodedPiiSizeError(
-        `Hex decoded content too large (${buffer.length} bytes). Maximum allowed is 10KB.`
-      );
-    }
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    return decoder.decode(buffer);
-  } catch (error) {
-    if (error instanceof EncodedPiiSizeError) {
-      throw error;
-    }
-    return null;
-  }
-}
-
-function _tryDecodeUrl(text: string): string | null {
-  if (!text.includes('%')) {
-    return null;
-  }
-
-  try {
-    const normalized = text.replace(/\+/g, '%20');
-    const decoded = decodeURIComponent(normalized);
-    const encoder = new TextEncoder();
-    const length = encoder.encode(decoded).length;
-    if (length > MAX_DECODED_BYTES) {
-      throw new EncodedPiiSizeError(
-        `URL decoded content too large (${length} bytes). Maximum allowed is 10KB.`
-      );
-    }
-    return decoded;
-  } catch (error) {
-    if (error instanceof EncodedPiiSizeError) {
-      throw error;
-    }
-    return null;
-  }
-}
-
-/**
- * Scrub detected PII from text by replacing with entity type markers.
- *
- * Handles overlapping entities using these rules:
- * 1. Full overlap: Use entity with higher score
- * 2. One contained in another: Use larger text span
- * 3. Partial intersection: Replace each individually
- * 4. No overlap: Replace normally
- *
- * @param text The text to scrub
- * @param detection Results from PII detection
- * @param config PII detection configuration
- * @returns Text with PII replaced by entity type markers
- * @throws Error if text is empty or null
- */
-function _scrubPii(originalText: string, detection: PiiDetectionResult): string {
-  if (!originalText) {
-    throw new Error('Text cannot be empty or null');
-  }
-
-  if (!detection.spans.length) {
-    return originalText;
-  }
-
-  const replacements = _dedupeReplacements(detection.spans);
-  return _applyReplacements(detection.normalizedText, replacements);
-}
-
 /**
  * Convert detection results to a GuardrailResult for reporting.
  *
@@ -896,7 +787,7 @@ function _asResult(
   const detectedEntities = _convertSetsToArrays(mergedMapping);
   const hasPii = Object.keys(detectedEntities).length > 0;
 
-  const checkedText = hasPii ? _scrubPii(text, detection) : text;
+  const checkedText = maskPii(text, detection.normalizedText, detection.spans);
 
   return {
     // Incomplete encoded analysis must block even in masking mode.

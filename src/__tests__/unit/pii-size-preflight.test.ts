@@ -57,9 +57,7 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
         const client = new PreflightClient(resource, block);
         for (const raiseGuardrailErrors of [false, true]) {
           client.raiseGuardrailErrors = raiseGuardrailErrors;
-          // The small candidate is inert; only its measured decoded size is mocked.
-          vi.spyOn(TextEncoder.prototype, 'encode').mockReturnValueOnce(new Uint8Array(10_001));
-          const text = 'john@example.com %68%65%6c%6c%6f';
+          const text = '%78'.repeat(10_001);
           const pending =
             api === 'chat'
               ? new Chat(client).completions.create({
@@ -72,5 +70,31 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
         }
       }
     );
+  });
+});
+
+describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
+  it('sends only masked text for plain, invisible and encoded addresses', async () => {
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+      Response.json(api === 'chat' ? { choices: [] } : { output: [] })
+    );
+    const resource = new OpenAI({ apiKey: 'test-key', fetch });
+    const client = new PreflightClient(resource, false);
+    const text =
+      '👩‍💻 Ａ jane@example.org, alice\u2063@example.org, test%40example.org, YWxpY\r\n2VAZXhhbXBsZS5vcmc= ✈️';
+    const expected = '👩‍💻 Ａ <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS>, <EMAIL_ADDRESS> ✈️';
+
+    if (api === 'chat') {
+      await new Chat(client).completions.create({
+        model: 'test-model',
+        messages: [{ role: 'user', content: text }],
+      });
+    } else {
+      await new Responses(client).create({ model: 'test-model', input: text });
+    }
+
+    expect(fetch).toHaveBeenCalledOnce();
+    const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+    expect(api === 'chat' ? body.messages[0].content : body.input).toBe(expected);
   });
 });

@@ -266,6 +266,125 @@ describe('pii guardrail', () => {
     expect(result.info?.checked_text).toBe(text);
   });
 
+  describe.each([false, true])('email detection with block=%s', (block) => {
+    const config = PIIConfig.parse({
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      detect_encoded_pii: true,
+      block,
+    });
+
+    it.each([
+      'alice%40example.org',
+      'alice@example%2Eorg',
+      'al%69ce%40ex%61mple.org',
+      'a+tag%40example.org',
+    ])(
+      'masks a mixed token in a query without changing the surrounding text: %s',
+      async (encoded) => {
+        const result = await pii({}, `?to=${encoded}&copy=none`, config);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe('?to=<EMAIL_ADDRESS_ENCODED>&copy=none');
+        expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: [encoded] });
+      }
+    );
+
+    it('preserves punctuation outside a partial escape', async () => {
+      const result = await pii({}, 'Write to alice%40example.org.', config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('Write to <EMAIL_ADDRESS_ENCODED>.');
+    });
+
+    it('keeps plain email priority while hiding the rest of an overlapping encoding', async () => {
+      const result = await pii({}, 'To: alice@example.org%2Euk', config);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('To: <EMAIL_ADDRESS>');
+      expect(result.info.detected_entities).toEqual({
+        EMAIL_ADDRESS: ['alice@example.org', 'alice@example.org%2Euk'],
+      });
+    });
+
+    it.each(['\u00ad', '\u2063', '\u202e', '\ufe0f', '\u{e0100}'])(
+      'ignores %j for matching and preserves unrelated Unicode',
+      async (hidden) => {
+        const prefix = '👩‍💻 ✈️ Ａ ﬀ e\u0301 ';
+        const encoded = Buffer.from(`test${hidden}@example.org`).toString('base64');
+        const result = await pii({}, `${prefix}ﬀoo${hidden}＠example.org; ${encoded} ✈️`, config);
+        expect(result.tripwireTriggered).toBe(block);
+        expect(result.info.checked_text).toBe(
+          `${prefix}<EMAIL_ADDRESS>; <EMAIL_ADDRESS_ENCODED> ✈️`
+        );
+        expect(result.info.detected_entities).toEqual({
+          EMAIL_ADDRESS: ['ffoo@example.org', encoded],
+        });
+      }
+    );
+
+    it.each([' ', '\t', '\r\n'])('masks Base64 folded with %j at any position', async (gap) => {
+      for (const email of ['a@b.co', 'john@example.com']) {
+        const raw = Buffer.from(email).toString('base64');
+        for (let i = 1; i < raw.length; i++) {
+          const encoded = raw.slice(0, i) + gap + raw.slice(i);
+          const result = await pii({}, `before\n${encoded}\nafter`, config);
+          expect(result.tripwireTriggered).toBe(block);
+          expect(result.info.checked_text).toBe('before\n<EMAIL_ADDRESS_ENCODED>\nafter');
+        }
+      }
+    });
+
+    it('masks a multiline data URL without its prefix or following text', async () => {
+      const result = await pii(
+        {},
+        'Word: data:text/plain;base64,YWxpY2VA\r\nZXhhbXBs\r\nZS5vcmc= end',
+        config
+      );
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(
+        'Word: data:text/plain;base64,<EMAIL_ADDRESS_ENCODED> end'
+      );
+    });
+
+    it('preserves email boundaries, query syntax and long near misses', async () => {
+      const prefix = 'a.'.repeat(30_000);
+      const invalid = `${prefix} ${prefix}@${prefix}9 `;
+      const result = await pii({}, `${invalid}?to=+a@b.co&copy=x@y.net`, {
+        ...config,
+        detect_encoded_pii: false,
+      });
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(`${invalid}?to=<EMAIL_ADDRESS>&copy=<EMAIL_ADDRESS>`);
+    });
+
+    it('keeps repeated and overlapping masking deterministic', async () => {
+      const result = await pii({}, 'a@b.co 111223333 '.repeat(5_000), {
+        ...config,
+        detect_encoded_pii: false,
+        entities: [
+          PIIEntity.EMAIL_ADDRESS,
+          PIIEntity.US_SSN,
+          PIIEntity.US_BANK_NUMBER,
+          PIIEntity.AU_TFN,
+        ],
+      });
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe('<EMAIL_ADDRESS> <US_SSN> '.repeat(5_000));
+    });
+  });
+
+  it.each([
+    '%FF%FF%FF %4G%',
+    'YWxpY2VA:ZXhhbXBsZS5vcmc=',
+    'It is a long story to go '.repeat(1_000),
+  ])('leaves malformed encodings and ordinary prose alone', async (text) => {
+    const result = await pii(
+      {},
+      text,
+      PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], detect_encoded_pii: true })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.checked_text).toBe(text);
+    expect(result.info.detected_entities).toEqual({});
+  });
+
   it('detects CVV codes in free text', async () => {
     const config = PIIConfig.parse({
       entities: [PIIEntity.CVV],
