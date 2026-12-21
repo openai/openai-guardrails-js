@@ -163,6 +163,7 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
     ['SSN\u2063123-4\u20635-6789\u2063ok', 'SSN\u2063<US_SSN>\u2063ok', 'US_SSN'],
     ['alice@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
     ['alice\u2063@example.org\u2063123', '<EMAIL_ADDRESS>\u2063123', 'EMAIL_ADDRESS'],
+    ['alice\u2063@example.org\u20631.mp3', '<EMAIL_ADDRESS>\u20631.mp3', 'EMAIL_ADDRESS'],
     ['ali\u2063ce@example.org\u2063abc123', '<EMAIL_ADDRESS>\u2063abc123', 'EMAIL_ADDRESS'],
     [
       'Email\u2066alice@example.org\u2069, ok',
@@ -213,6 +214,42 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
       'tag\u2066<EMAIL_ADDRESS>\u2069123 ; <EMAIL_ADDRESS>'
     );
   });
+
+  it('keeps the last eligible email ending before a filename', async () => {
+    const text = 'alice\u2063@example.or\u2063g\u20631.mp3';
+    const result = await pii({}, text, config);
+    expect(result.tripwireTriggered).toBe(block);
+    expect(result.info.detected_entities).toEqual({ EMAIL_ADDRESS: ['alice@example.org'] });
+    expect(result.info.checked_text).toBe('<EMAIL_ADDRESS>\u20631.mp3');
+    expect(client.applyPreflightModifications(text, [result])).toBe(result.info.checked_text);
+  });
+
+  it.each([
+    [PIIEntity.CVV, 'Card', 'CVV: 1\u206323', 'CVV: <CVV>'],
+    [PIIEntity.CVV, 'Card', 'CVC: 12\u206334\u2063EXP', 'CVC: <CVV>\u2063EXP'],
+    [PIIEntity.URL, 'Visit', 'ht\u2063tps://example.org', '<URL>'],
+    [PIIEntity.LOCATION, 'Address', '12 Ma\u2063in St', '<LOCATION>'],
+    [PIIEntity.LOCATION, 'Address', '12 Ma\u2063in St, Springfield, IL', '<LOCATION>'],
+  ] as const)(
+    'restores the original start boundary for %s',
+    async (entity, prefix, split, masked) => {
+      const options = PIIConfig.parse({ block, entities: [entity], detect_encoded_pii: true });
+      const text = `${prefix}\u2063${split}`;
+      const expected = `${prefix}\u2063${masked}`;
+      const result = await pii({}, text, options);
+      expect(result.tripwireTriggered).toBe(block);
+      expect(result.info.checked_text).toBe(expected);
+      expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+      const encoded = Buffer.from(text).toString('base64');
+      const hidden = await pii({}, encoded, options);
+      expect(hidden.tripwireTriggered).toBe(block);
+      expect(hidden.info.detected_entities).toEqual({ [entity]: [encoded] });
+      expect(client.applyPreflightModifications(encoded, [hidden])).toBe(`<${entity}>`);
+      const joined = await pii({}, prefix + split, options);
+      expect(joined.info.detected_entities).toEqual({});
+      expect(joined.info.checked_text).toBe(prefix + split);
+    }
+  );
 
   it('keeps a label even when its merged spelling matches a different address', async () => {
     const text = 'Email\u2066alice@example.org\u2069, ok Emailalice@example.org';

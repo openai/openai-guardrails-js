@@ -197,7 +197,7 @@ interface PatternDefinition {
   regex: RegExp;
   group?: number;
   identifier?: RegExp;
-  contextual?: { capture: RegExp; shortLength: number };
+  contextual?: { capture: RegExp; shortLength: number; wordStart: boolean };
 }
 
 // Only bounded identifiers can be checked again at individual invisible
@@ -209,11 +209,11 @@ function _identifier(identifier: RegExp): PatternDefinition {
 
 // CVV and bank codes require a contextual prefix. Capture only the code
 // and leave the trailing word boundary available for a separate check.
-function _contextual(capture: RegExp, shortLength: number): PatternDefinition {
+function _contextual(capture: RegExp, shortLength: number, wordStart = false): PatternDefinition {
   return {
-    regex: new RegExp(`${capture.source}\\b`, capture.flags),
+    regex: new RegExp(`${wordStart ? '\\b' : ''}${capture.source}\\b`, capture.flags),
     group: 1,
-    contextual: { capture, shortLength },
+    contextual: { capture, shortLength, wordStart },
   };
 }
 
@@ -318,6 +318,8 @@ const KNOWN_BIC_BODY = new RegExp(
 
 const EMAIL_BODY = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 const SSN_BODY = /\d{3}-\d{2}-\d{4}|\d{9}/;
+const URL_BODY =
+  /https?:\/\/(?:[-\w.])+(?::[0-9]+)?(?:\/(?:[\w/_.])*(?:\?(?:[\w&=%.])*)?(?:#(?:[\w.])*)?)?/g;
 
 // Consume a failed local part as one unit even when checking the original
 // word boundary separately after removing invisible characters.
@@ -344,26 +346,22 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
   [PIIEntity.IBAN_CODE]: [_identifier(/[A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7}[A-Z0-9]{0,16}/)],
   [PIIEntity.IP_ADDRESS]: [_identifier(/(?:[0-9]{1,3}\.){3}[0-9]{1,3}/)],
   [PIIEntity.NRP]: [{ regex: /\b[A-Za-z]+ [A-Za-z]+\b/g }],
+  // _locationMatches verifies the boundary before the house number.
   [PIIEntity.LOCATION]: [
     {
       regex:
-        /\b\d{1,6}\s[A-Za-z0-9\s]+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Place|Pl|Court|Ct|Way|Highway|Hwy|Parkway|Pkwy|Circle|Cir|Trail|Trl|Terrace|Ter)\b/gi,
+        /\d{1,6}\s[A-Za-z0-9\s]+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Place|Pl|Court|Ct|Way|Highway|Hwy|Parkway|Pkwy|Circle|Cir|Trail|Trl|Terrace|Ter)\b/gi,
     },
     {
-      regex: /\b\d{1,6}\s[A-Za-z0-9\s]+,[A-Za-z\s]+,\s*[A-Z]{2}\b/g,
+      regex: /\d{1,6}\s[A-Za-z0-9\s]+,[A-Za-z\s]+,\s*[A-Z]{2}\b/g,
     },
   ],
   [PIIEntity.PERSON]: [{ regex: /\b[A-Z][a-z]+ [A-Z][a-z]+\b/g }],
   [PIIEntity.PHONE_NUMBER]: [_identifier(/(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/)],
   [PIIEntity.MEDICAL_LICENSE]: [_identifier(/[A-Z]{2}\d{6}/)],
-  [PIIEntity.URL]: [
-    {
-      regex:
-        /\bhttps?:\/\/(?:[-\w.])+(?::[0-9]+)?(?:\/(?:[\w/_.])*(?:\?(?:[\w&=%.])*)?(?:#(?:[\w.])*)?)?/g,
-    },
-  ],
+  [PIIEntity.URL]: [{ regex: new RegExp(`\\b${URL_BODY.source}`, 'g') }],
   [PIIEntity.CVV]: [
-    _contextual(/\b(?:cvv|cvc|security\s*code|card\s*code)[\s:=]*([0-9]{3,4})/gi, 3),
+    _contextual(/(?:cvv|cvc|security\s*code|card\s*code)[\s:=]*([0-9]{3,4})/gi, 3, true),
   ],
   [PIIEntity.BIC_SWIFT]: [_contextual(BIC_WITH_CONTEXT_REGEX, 8), _identifier(KNOWN_BIC_BODY)],
 
@@ -428,7 +426,10 @@ const DEFAULT_PII_PATTERNS: Record<PIIEntity, PatternDefinition[]> = {
  * state runs. Keep the city pattern's whitespace alternatives non-overlapping
  * so each individual attempt is linear as well. No input is truncated.
  */
-function* _locationMatches(text: string, pattern: RegExp): Generator<RegExpExecArray> {
+function* _locationMatches(
+  { text, boundaries }: PiiReading,
+  pattern: RegExp
+): Generator<RegExpExecArray> {
   const regex = new RegExp(pattern.source, pattern.flags.replace('g', 'y'));
   let previousEnd = 0;
 
@@ -440,10 +441,13 @@ function* _locationMatches(text: string, pattern: RegExp): Generator<RegExpExecA
     }
 
     const body = text.slice(offset, runEnd);
-    for (const prefix of body.matchAll(/\b\d{1,6}\s/g)) {
+    // A removed separator can fall in a run of digits. Check candidate
+    // starts without consuming a later eligible house number.
+    const prefixes = boundaries ? /(?=\d{1,6}\s)/g : /\b\d{1,6}\s/g;
+    for (const prefix of body.matchAll(prefixes)) {
       const start = offset + prefix.index;
       // A slice boundary must not create a word boundary in the original text.
-      if (start > 0 && /\w/.test(text[start - 1])) {
+      if (start > 0 && !boundaries?.[start] && /\w/.test(text[start - 1])) {
         continue;
       }
       regex.lastIndex = start;
@@ -636,11 +640,15 @@ function* _boundaryMatches(
       // Scan the required prefix once, then check the two valid lengths
       // against the original boundaries. Never try the prefix at each break.
       for (const match of text.matchAll(contextual.capture)) {
+        const needsStart =
+          contextual.wordStart && match.index > 0 && /\w/.test(text[match.index - 1]);
+        if (needsStart && !boundaries[match.index]) continue;
         const end = match.index + match[0].length;
         const start = end - match[1].length;
         const shortEnd = start + contextual.shortLength;
-        if (boundaries[end]) yield [start, end];
-        else if (boundaries[shortEnd]) yield [start, shortEnd];
+        if (boundaries[end] || (needsStart && (end === text.length || !/\w/.test(text[end])))) {
+          yield [start, end];
+        } else if (boundaries[shortEnd]) yield [start, shortEnd];
       }
     }
     // Skip every boundary at once when this bounded shape occurs nowhere.
@@ -689,15 +697,25 @@ function* _boundaryMatches(
     }
     if (tailEnd) yield [tailEnd - previousLength, tailEnd];
   }
-  if (entity === PIIEntity.EMAIL_ADDRESS) {
+  if (entity === PIIEntity.URL) {
+    for (const match of text.matchAll(URL_BODY)) {
+      if (boundaries[match.index]) yield [match.index, match.index + match[0].length];
+    }
+  } else if (entity === PIIEntity.EMAIL_ADDRESS) {
     for (const match of text.matchAll(_emailPattern(''))) {
       if (!match[1]) continue;
-      // A following word or number can hide the end of the TLD. Examine
-      // this suffix once, keeping at least two letters after the dot.
-      const minimum = match.index + match[1].lastIndexOf('.') + 3;
-      let end = match.index + match[1].length;
-      while (end >= minimum && !boundaries[end]) end--;
-      if (end >= minimum) yield [match.index, end];
+      // An adjacent filename can itself contain dots. Keep the last
+      // original boundary after a dot and at least two TLD letters.
+      const address = match[1];
+      let letters = -1;
+      let end = 0;
+      for (let i = address.indexOf('@') + 2; i < address.length; i++) {
+        if (address[i] === '.') letters = 0;
+        else if (letters >= 0 && /[A-Za-z]/.test(address[i])) letters++;
+        else letters = -1;
+        if (letters >= 2 && boundaries[match.index + i + 1]) end = match.index + i + 1;
+      }
+      if (end) yield [match.index, end];
     }
   }
 }
@@ -711,7 +729,7 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
       for (const definition of DEFAULT_PII_PATTERNS[entity] ?? []) {
         const regex = new RegExp(definition.regex.source, definition.regex.flags);
         const matches =
-          entity === PIIEntity.LOCATION ? _locationMatches(text, regex) : text.matchAll(regex);
+          entity === PIIEntity.LOCATION ? _locationMatches(reading, regex) : text.matchAll(regex);
         for (const match of matches) {
           const value = match[definition.group ?? 0];
           if (!value) continue;
