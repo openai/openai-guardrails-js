@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PIIConfig, PIIEntity, pii } from '../../../checks/pii';
 
@@ -256,6 +257,21 @@ describe('explicit Base64 size checks', () => {
     expect(result.info.error).toContain('10002 bytes');
   });
 
+  it.each([false, true])('counts a mixed-case final quartet with block=%s', async (block) => {
+    const bytes = Buffer.alloc(10_002, 'x');
+    bytes.set([95, 21, 241], 9_999);
+    const text =
+      prefix +
+      bytes
+        .toString('base64')
+        .match(/.{1,12}/g)
+        ?.join(' ');
+    const result = await pii({}, text, { ...config, block });
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.encoded_analysis_incomplete).toBe(true);
+    expect(result.info.error).toContain('10002 bytes');
+  });
+
   it('keeps trailing prose outside a labeled text payload', async () => {
     const text = `data:text/plain;base64,${Buffer.alloc(9999, 'x').toString('base64')} next`;
     const result = await pii({}, text, config);
@@ -265,6 +281,26 @@ describe('explicit Base64 size checks', () => {
 });
 
 describe.each([false, true])('unlabeled Base64 with block=%s', (block) => {
+  it.each([' ', '\t'])(
+    'counts interior words between binary quartets folded with %j',
+    async (gap) => {
+      const bytes = Buffer.alloc(10_001, 255);
+      bytes.write(' alice@example.org ', 100);
+      bytes.write('xxxx', 4_998, 'base64');
+      const text = bytes.toString('base64').match(/.{4}/g)?.join(gap);
+      assert(text);
+      const config = PIIConfig.parse({
+        entities: [PIIEntity.EMAIL_ADDRESS],
+        detect_encoded_pii: true,
+        block,
+      });
+      const result = await pii({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.encoded_analysis_incomplete).toBe(true);
+      expect(result.info.error).toContain('10001 bytes');
+    }
+  );
+
   it.each([10_001, 10_002])(
     'blocks %i binary bytes before probing UTF-8 at incomplete quartets',
     async (size) => {

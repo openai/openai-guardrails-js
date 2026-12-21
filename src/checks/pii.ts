@@ -654,6 +654,7 @@ function _base64Candidate(
     const trailing = /[ \t]([A-Za-z]{4,32})$/.exec(encodedText);
     if (
       trailing &&
+      _base64Word(trailing[1]) &&
       trailing[1].length % 4 === 0 &&
       bytes - (trailing[1].length / 4) * 3 <= MAX_DECODED_BYTES &&
       !_possibleBase64Text(trailing[1], true, true)
@@ -749,6 +750,21 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
   let parts = 0;
   let labeled = false;
   let allWords = true;
+
+  // Word boundaries help find text next to prose. Binary data can contain
+  // those same words, so retain the full run for a separate size check.
+  let runStart = 0;
+  let runLength = 0;
+  let runAllWords = true;
+  function* finishRun() {
+    if (parts > 2) {
+      yield* _foldedBase64Candidates(text, start, end, length, allWords);
+    }
+    if (runLength !== length && runLength * 3 > MAX_DECODED_BYTES * 4) {
+      yield* _foldedBase64Candidates(text, runStart, end, runLength, runAllWords);
+    }
+  }
+
   for (const match of text.matchAll(/[A-Za-z0-9+/]+={0,2}|={1,2}/g)) {
     const token = match[0];
     const folded =
@@ -781,10 +797,17 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       (folded || /\s/.test(text[match.index + token.length])) &&
       complete > skip &&
       !_possibleBase64Text(token.slice(skip, complete), !preceding, false);
+    if (!folded) {
+      yield* finishRun();
+      runStart = match.index;
+      runLength = 0;
+      runAllWords = true;
+    } else if (boundary && parts > 2) {
+      yield* _foldedBase64Candidates(text, start, end, length, allWords);
+    }
+    runLength += token.length;
+    runAllWords &&= word;
     if (!folded || boundary) {
-      if (parts > 2) {
-        yield* _foldedBase64Candidates(text, start, end, length, allWords);
-      }
       length = 0;
       parts = 0;
       allWords = true;
@@ -803,9 +826,7 @@ function* _base64Candidates(text: string, linesOnly = false): Generator<EncodedC
       parts++;
     }
   }
-  if (parts > 2) {
-    yield* _foldedBase64Candidates(text, start, end, length, allWords);
-  }
+  yield* finishRun();
 }
 
 function* _findEncodedCandidates(text: string): Generator<EncodedCandidate> {
