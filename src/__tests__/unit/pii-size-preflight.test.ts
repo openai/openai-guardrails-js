@@ -186,6 +186,18 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: '<EMAIL_ADDRESS> / file <EMAIL_ADDRESS>_2024',
     },
     {
+      description: 'an email inside a longer isolate and repeated in a filename',
+      entities: PIIConfig.parse({}).entities,
+      text: '\u2066To\u200ealice@example.org\u2069 / file alice@example.org_2025',
+      expected: '\u2066<EMAIL_ADDRESS>\u2069 / file <EMAIL_ADDRESS>_2025',
+    },
+    {
+      description: 'a repeated email before a split between adjacent addresses',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      text: 'file alice@example.com_2025 / alice@example.co\u200bm\u200ebob@example.org',
+      expected: 'file <EMAIL_ADDRESS>_2025 / <EMAIL_ADDRESS>',
+    },
+    {
       description: 'a repeated URL-encoded SSN after a longer form value',
       entities: [PIIEntity.US_SSN],
       text: '?q=%31%32%33-45-6789+note&file=%31%32%33-45-6789_2024',
@@ -398,6 +410,18 @@ describe.each([false, true])('invisible PII boundaries with block=%s', (block) =
       EMAIL_ADDRESS: ['alice@example.org', 'bob@private.example', 'eve@other.org'],
     });
     const expected = '<EMAIL_ADDRESS>\u2063<EMAIL_ADDRESS>\u2063<EMAIL_ADDRESS>\u2063123';
+    expect(result.info.checked_text).toBe(expected);
+    expect(client.applyPreflightModifications(text, [result])).toBe(expected);
+  });
+
+  it('does not count a filtered address at its own position as a repeat', async () => {
+    const text =
+      'Email\u2066To\u200ealice@example.org\u2069 / alice@example.co\u200bm\u200ebob@example.org';
+    const result = await pii({}, text, config);
+    expect(result.info.detected_entities).toEqual({
+      EMAIL_ADDRESS: ['Toalice@example.org', 'alice@example.co', 'mbob@example.org'],
+    });
+    const expected = 'Email\u2066<EMAIL_ADDRESS>\u2069 / <EMAIL_ADDRESS>\u200b<EMAIL_ADDRESS>';
     expect(result.info.checked_text).toBe(expected);
     expect(client.applyPreflightModifications(text, [result])).toBe(expected);
   });
@@ -940,9 +964,10 @@ it('checks coverage when direct and shared searches emit matches out of start or
     { start: 4, end: 6 },
     { start: 11, end: text.length },
   ].map(({ start, end }) => ({ start, end, firstSpace: end, lastSpace: start }));
-  expect(repeatedPiiLiterals(text, [long, 'de', 'abcdef', 'efghi'], spans)).toEqual(
-    new Set(['abcdef'])
+  const literals = new Map(
+    [long, 'de', 'abcdef', 'efghi'].map((value) => [value, { starts: new Set<number>() }])
   );
+  expect(repeatedPiiLiterals(text, literals, spans)).toEqual(new Set(['abcdef']));
 });
 
 it('retains overlapping opportunities for long values searched directly', () => {

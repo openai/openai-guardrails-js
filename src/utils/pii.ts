@@ -344,10 +344,10 @@ export function canSplitMask(outer: PiiCoverage, start: number, end: number) {
 // Scan once per matcher pass without storing a span for every occurrence.
 export function repeatedPiiLiterals(
   text: string,
-  literals: Iterable<string>,
+  literals: ReadonlyMap<string, { starts: ReadonlySet<number> }>,
   spans: PiiCoverage[]
 ) {
-  const mappings = Object.fromEntries(Array.from(literals, (value) => [value, value]));
+  const mappings = Object.fromEntries(Array.from(literals.keys(), (value) => [value, value]));
   const repeated = new Set<string>();
   let index = 0;
   let previousEnd = 0;
@@ -358,7 +358,9 @@ export function repeatedPiiLiterals(
     previousEnd = end;
     while (index < spans.length && spans[index].end < end) index++;
     const outer = spans[index];
-    if (!outer || outer.start > start || canSplitMask(outer, start, end)) repeated.add(value);
+    if (!outer || outer.start > start || canSplitMask(outer, start, end)) {
+      if (!literals.get(value)?.starts.has(start)) repeated.add(value);
+    }
   });
   return repeated;
 }

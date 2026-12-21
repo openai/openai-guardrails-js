@@ -594,35 +594,26 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     start: number;
     end: number;
     entities: string[];
-    origin: Origin;
+    boundary: boolean;
     isolated: boolean;
   }[] = [];
+  const originals: { start: number; end: number; entities: string[] }[] = [];
   const isolatedEmails: { start: number; end: number }[] = [];
   const masks: PiiCoverage[] = [];
   const covered = new Map<string, PiiCoverage>();
-  const suppressed = new Map<string, Set<string>>();
 
-  function record(start: number, end: number, entities: string[], origin: Origin) {
+  function record(start: number, end: number, entities: string[], boundary: boolean) {
     const value = readings[0].text.slice(start, end);
     const literal = encoded ? value : value.trim();
     let coverage: PiiCoverage | undefined;
     let preferred: string | undefined;
     for (const entity of entities) {
       const outer = covered.get(entity);
-      if (origin !== 'primary' && outer && outer.end >= end) {
+      if (boundary && outer && outer.end >= end) {
         // Retain independent literals without adding a second mask span.
-        if (canSplitMask(outer, start, end)) {
-          mapping[entity].add(literal);
-        } else if (origin !== 'boundary' && !mapping[entity].has(literal)) {
-          const types = suppressed.get(literal) ?? new Set<string>();
-          types.add(entity);
-          suppressed.set(literal, types);
-        }
+        if (canSplitMask(outer, start, end)) mapping[entity].add(literal);
         continue;
       }
-      // A legacy URL run is only a possible alias for a containing
-      // detection. Never extend the selected mask over adjacent literals.
-      if (origin === 'replay') continue;
       if (trackCoverage && (!outer || end > outer.end)) {
         // Inspect only this match, once for all its types and contained hits.
         if (!coverage) {
@@ -657,17 +648,22 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     entities: string[],
     origin: Origin = reading.legacy ? 'legacy' : reading.offsets ? 'boundary' : 'primary'
   ) {
-    if (!trackCoverage) return record(start, end, entities, 'primary');
+    if (!trackCoverage) return record(start, end, entities, false);
     const { offsets } = reading;
+    const left = offsets?.[start] ?? start;
+    const right = offsets?.[end] ?? end;
+    // Save original detections before isolate filtering or overlap selection.
+    // Candidates for client replay never change the selected detector spans.
+    if (origin === 'legacy' || origin === 'replay') {
+      originals.push({ start: left, end: right, entities });
+      if (origin === 'replay') return;
+    }
     const hit = {
-      start: offsets?.[start] ?? start,
-      end: offsets?.[end] ?? end,
+      start: left,
+      end: right,
       entities,
-      origin,
-      isolated:
-        origin !== 'replay' &&
-        /[\u2066-\u2068]/.test(reading.text[start - 1]) &&
-        reading.text[end] === '\u2069',
+      boundary: origin !== 'primary',
+      isolated: /[\u2066-\u2068]/.test(reading.text[start - 1]) && reading.text[end] === '\u2069',
     };
     hits.push(hit);
     if (hit.isolated && entities.includes(PIIEntity.EMAIL_ADDRESS)) isolatedEmails.push(hit);
@@ -695,14 +691,30 @@ function _detections(readings: PiiReading[], encoded: boolean) {
     }
     // Visit containing spans first so only the furthest-reaching match
     // per entity is needed to check coverage of a boundary reading.
-    for (const { start, end, entities, origin } of hits) {
-      record(start, end, entities, origin);
+    for (const { start, end, entities, boundary } of hits) {
+      record(start, end, entities, boundary);
     }
     // Clients also replace independently detected literals in larger tokens.
-    // Keep a covered legacy value only if it recurs outside an existing mask.
+    // Exclude the original positions themselves when checking for repeats.
+    const suppressed = new Map<string, { starts: Set<number>; types: Set<string> }>();
+    for (const { start, end, entities } of originals) {
+      const value = readings[0].text.slice(start, end);
+      const literal = encoded ? value : value.trim();
+      const left = encoded ? start : end - value.trimStart().length;
+      for (const entity of entities) {
+        if (!mapping[entity] || mapping[entity].has(literal)) continue;
+        const prior = suppressed.get(literal) ?? {
+          starts: new Set<number>(),
+          types: new Set<string>(),
+        };
+        prior.starts.add(left);
+        prior.types.add(entity);
+        suppressed.set(literal, prior);
+      }
+    }
     if (suppressed.size) {
-      for (const value of repeatedPiiLiterals(readings[0].text, suppressed.keys(), masks)) {
-        for (const entity of suppressed.get(value) ?? []) mapping[entity].add(value);
+      for (const value of repeatedPiiLiterals(readings[0].text, suppressed, masks)) {
+        for (const entity of suppressed.get(value)?.types ?? []) mapping[entity].add(value);
       }
     }
     return { mapping, spans };
@@ -846,11 +858,14 @@ function _emailBreaks({ text, boundaries }: PiiReading): number[] {
 function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) {
   const findings = _detections(readings, false);
   const breaks = entities.includes(PIIEntity.EMAIL_ADDRESS) ? _emailBreaks(readings[0]) : [];
+  const legacy = readings.find((reading) => reading.legacy) ?? readings[0];
   for (const reading of readings) {
     const seen = new Set<string>();
-    function collect(entity: PIIEntity, from: number, to: number) {
+    function collect(entity: PIIEntity, from: number, to: number, replayOnly = false) {
       const text = reading.text.slice(from, to);
       const segment: PiiReading = { text };
+      const split = from > 0 || to < reading.text.length;
+      const origin = replayOnly ? 'replay' : split && reading.offsets ? 'boundary' : undefined;
       if (reading.boundaries) segment.boundaries = reading.boundaries.subarray(from, to + 1);
       for (const definition of DEFAULT_PII_PATTERNS[entity] ?? []) {
         const matches =
@@ -863,12 +878,15 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
           const relativeIndex = definition.group != null ? match[0].indexOf(value) : 0;
           const start = from + match.index + relativeIndex;
           const end = start + value.length;
-          const key = `${entity}:${start}:${end}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          findings.add(reading, start, end, [entity]);
+          if (!replayOnly) {
+            const key = `${entity}:${start}:${end}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
+          findings.add(reading, start, end, [entity], origin);
         }
       }
+      if (replayOnly) return;
       for (const [start, end] of _boundaryMatches(segment, entity)) {
         findings.add(reading, from + start, from + end, [entity], 'boundary');
       }
@@ -876,6 +894,9 @@ function _collectPlainDetections(readings: PiiReading[], entities: PIIEntity[]) 
     for (const entity of entities) {
       let from = 0;
       if (entity === PIIEntity.EMAIL_ADDRESS && breaks.length) {
+        // Inferred breaks may move an original domain boundary. Inspect the
+        // unsplit reading once for repeats without changing those breaks.
+        if (reading === legacy) collect(entity, 0, reading.text.length, true);
         // A break inferred from stripped text can be inside an isolated
         // address. Preserve the pair only when it wraps one complete email.
         const pairs = new RegExp(`[\\u2066-\\u2068]${EMAIL_BODY.source}\\u2069`, 'g');
