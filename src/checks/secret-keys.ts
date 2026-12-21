@@ -359,14 +359,14 @@ function collectCredentials(
       const fragmentStart = urlText.indexOf('#', pathStart);
       // Keep colons intact for the SHA: prefix.
       for (const { 0: part, index } of urlText.matchAll(URL_COMPONENT)) {
-        if (index >= pathStart && normalizedWordPath(part)) {
-          // A numeric query value can look like a versioned path. Retain its
-          // embedded keys while leaving unrelated filename parameters alone.
+        // A detected component can resemble a versioned path. Always keep
+        // its embedded keys, including those in fragment values.
+        if (index >= pathStart && !credentials.has(part) && normalizedWordPath(part)) {
           const inQuery =
             queryStart !== -1 &&
             index > queryStart &&
             (fragmentStart === -1 || index < fragmentStart);
-          if (!found || !inQuery || (hasAllowedExtension(part) && !credentials.has(part))) continue;
+          if (!found || !inQuery || hasAllowedExtension(part)) continue;
         }
         let end = 0;
         let markedEnd = 0;

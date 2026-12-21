@@ -366,15 +366,24 @@ describe('secret key guardrail', () => {
   );
 
   it.each(['balanced', 'permissive'] as const)(
-    'retains numeric keys from query values without masking filename parameters in %s mode',
+    'retains numeric keys from detected URL components without masking filenames in %s mode',
     async (threshold) => {
       const config = SecretKeysConfig.parse({ threshold });
       const key = 'token-1234567890';
-      for (const suffix of ['', '&file=my-api-reference.md', '#usage']) {
-        const input = `https://example.org/download?id=reset-${key}${suffix} my-${key}.txt my-api-reference.md`;
+      const component = `reset-${key}`;
+      for (const url of [
+        `https://example.org/download?id=${component}`,
+        `https://example.org/download?id=${component}&file=my-api-reference.md`,
+        `https://example.org/download?id=${component}#usage`,
+        `https://example.org/download#id=${component}`,
+        `https://example.org/download#access_token=${component}`,
+        `https://example.org/download?file=my-api-reference.md#id=${component}`,
+        `https://user:${component}@example.org/download`,
+      ]) {
+        const input = `${url} my-${component}.txt my-${key}.txt my-api-reference.md`;
         const result = await secretKeysCheck({}, input, config);
         expect(result.tripwireTriggered).toBe(true);
-        expect(result.info.masked_text).toBe('<SECRET> <SECRET> my-api-reference.md');
+        expect(result.info.masked_text).toBe('<SECRET> <SECRET> <SECRET> my-api-reference.md');
         const plainTextError = await checkPlainText(input, {
           guardrails: [{ name: 'Secret Keys', config }],
         }).catch((err: unknown) => err);
