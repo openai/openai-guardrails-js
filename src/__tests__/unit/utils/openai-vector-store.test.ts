@@ -17,6 +17,8 @@ const openAiState = {
 };
 
 const openAiInstances: MockOpenAI[] = [];
+const retrieve =
+  vi.fn<(id: string, options: { signal: AbortSignal }) => Promise<{ status: string }>>();
 
 class MockOpenAI {
   public files = {
@@ -26,7 +28,7 @@ class MockOpenAI {
       }
       return { id: 'file_1' };
     }),
-    retrieve: vi.fn(async () => ({ status: 'processed' })),
+    retrieve,
   };
 
   public vectorStores = {
@@ -55,6 +57,7 @@ describe('createOpenAIVectorStoreFromPath', () => {
 
   beforeEach(async () => {
     openAiState.failUploads = false;
+    retrieve.mockReset().mockResolvedValue({ status: 'processed' });
     openAiInstances.length = 0;
     fsMock.access.mockReset();
     fsMock.stat.mockReset();
@@ -75,7 +78,61 @@ describe('createOpenAIVectorStoreFromPath', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.resetModules();
+  });
+
+  describe('file processing', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      fsMock.stat.mockResolvedValue({ isFile: () => true });
+      fsMock.readFile.mockResolvedValue(new Uint8Array([1]));
+    });
+
+    const upload = () => createOpenAIVectorStoreFromPath('/tmp/doc.txt', { apiKey: 'test' });
+
+    it('polls pending files until processed without an extra delay', async () => {
+      retrieve.mockResolvedValueOnce({ status: 'uploaded' });
+      const result = upload();
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toBe('vs_123');
+      expect(retrieve).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['error', 'failed', 'cancelled'])('stops polling on %s', async (status) => {
+      retrieve.mockResolvedValue({ status });
+      await expect(upload()).rejects.toThrow('File processing failed');
+      expect(retrieve).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('propagates retrieval errors after the SDK retries', async () => {
+      retrieve.mockRejectedValue(new Error('retrieval failed'));
+      await expect(upload()).rejects.toThrow('retrieval failed');
+      expect(retrieve).toHaveBeenCalledOnce();
+    });
+
+    it('bounds the wait for files stuck in processing', async () => {
+      retrieve.mockResolvedValue({ status: 'uploaded' });
+      const assertion = expect(upload()).rejects.toThrow('Timed out');
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('cancels a retrieval in progress at the deadline', async () => {
+      retrieve.mockImplementationOnce(
+        (_id, { signal }) =>
+          new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          })
+      );
+      const assertion = expect(upload()).rejects.toThrow('Timed out');
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      await assertion;
+      expect(retrieve).toHaveBeenCalledOnce();
+    });
   });
 
   it.each(['/tmp/docs', '/tmp/documents.v1', '/tmp/archive.zip'])(

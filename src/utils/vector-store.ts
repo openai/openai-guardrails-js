@@ -64,7 +64,7 @@ export interface SearchResult {
 export async function createVectorStore(config: VectorStoreConfig): Promise<VectorStore> {
   switch (config.type) {
     case 'memory':
-      return new MemoryVectorStore(config.config);
+      return new MemoryVectorStore(config.readOnly);
     case 'pinecone':
       return new PineconeVectorStore(config.config);
     case 'weaviate':
@@ -83,9 +83,16 @@ class MemoryVectorStore implements VectorStore {
   private documents: Map<string, Document> = new Map();
   private embeddings: Map<string, number[]> = new Map();
 
-  constructor(_config: Record<string, unknown>) {}
+  constructor(private readonly readOnly = false) {}
+
+  private assertWritable(): void {
+    if (this.readOnly) {
+      throw new Error('Cannot modify a read-only vector store');
+    }
+  }
 
   async addDocuments(documents: Document[]): Promise<void> {
+    this.assertWritable();
     for (const doc of documents) {
       this.documents.set(doc.id, doc);
       if (doc.embedding) {
@@ -111,6 +118,7 @@ class MemoryVectorStore implements VectorStore {
   }
 
   async deleteDocuments(documentIds: string[]): Promise<void> {
+    this.assertWritable();
     for (const id of documentIds) {
       this.documents.delete(id);
       this.embeddings.delete(id);

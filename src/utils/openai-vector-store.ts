@@ -177,24 +177,34 @@ async function uploadFiles(client: OpenAI, filePaths: string[]): Promise<string[
  * Wait for files to be processed by OpenAI.
  */
 async function waitForFileProcessing(client: OpenAI, fileIds: string[]): Promise<void> {
-  let completed = false;
-  while (!completed) {
-    const allCompleted = await Promise.all(
-      fileIds.map(async (fileId) => {
-        try {
-          const file = await client.files.retrieve(fileId);
-          return file.status === 'processed';
-        } catch {
-          return false;
-        }
-      })
-    );
-
-    if (allCompleted.every((status) => status)) {
-      completed = true;
+  // Share the SDK's 30-minute processing budget across the entire upload.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30 * 60 * 1000);
+  const pending = new Set(fileIds);
+  try {
+    while (pending.size > 0) {
+      controller.signal.throwIfAborted();
+      await Promise.all(
+        Array.from(pending, async (fileId) => {
+          const file = await client.files.retrieve(fileId, { signal: controller.signal });
+          if (file.status === 'processed') {
+            pending.delete(fileId);
+          } else if (file.status !== 'uploaded') {
+            throw new Error(`File processing failed for ${fileId}`);
+          }
+        })
+      );
+      if (pending.size > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     }
-
-    // Wait 1 second before checking again
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error('Timed out waiting for file processing');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
   }
 }

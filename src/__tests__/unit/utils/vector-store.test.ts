@@ -15,6 +15,17 @@ const sampleDocs: Document[] = [
 ];
 
 describe('createVectorStore memory implementation', () => {
+  it('rejects both mutations on a read-only store while allowing reads', async () => {
+    const config = { type: 'memory' as const, config: {}, readOnly: true };
+    const store = await createVectorStore(config);
+    config.readOnly = false;
+
+    await expect(store.addDocuments(sampleDocs)).rejects.toThrow('read-only');
+    await expect(store.deleteDocuments(['doc1'])).rejects.toThrow('read-only');
+    expect(await store.getDocument('doc1')).toBeNull();
+    expect(await store.search('query')).toEqual([]);
+  });
+
   it('creates a memory store and supports CRUD operations', async () => {
     const store = await createVectorStore({
       type: 'memory',
