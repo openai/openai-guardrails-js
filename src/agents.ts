@@ -204,10 +204,28 @@ function createConversationContext(
   return guardrailContext;
 }
 
+// Both OpenAI adapters forward an UnknownItem's providerData directly. Project
+// supported Chat and Responses user text into the SDK shape for checks only.
+function providerUserMessage(item: AgentInputItem) {
+  if (item?.type !== 'unknown' || item.providerData?.role !== 'user') return undefined;
+  const { content } = item.providerData;
+  if (typeof content === 'string') return { role: 'user' as const, content };
+  const parts = Array.isArray(content) ? content : [];
+  return {
+    role: 'user' as const,
+    content: parts.flatMap((part) =>
+      (part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string'
+        ? [{ type: 'input_text' as const, text: part.text }]
+        : []
+    ),
+  };
+}
+
 function normalizeAgentInput(input: unknown): NormalizedConversationEntry[] {
   if (!Array.isArray(input)) return normalizeConversation(input);
   return normalizeConversation(
-    input.map((item) => {
+    input.map((raw) => {
+      const item = providerUserMessage(raw) ?? raw;
       // A serialized image or file descriptor is not a textual user goal.
       if (item?.role === 'user' && Array.isArray(item.content)) {
         return { ...item, content: extractTextFromContentParts(item.content) };
@@ -402,7 +420,7 @@ function extractTextFromAgentInput(input: unknown): string {
 
   if (Array.isArray(input)) {
     for (let idx = input.length - 1; idx >= 0; idx -= 1) {
-      const candidate = input[idx];
+      const candidate = providerUserMessage(input[idx]) ?? input[idx];
       if (candidate && typeof candidate === 'object') {
         const record = candidate as Record<string, unknown>;
         if (record.role === 'user') {
@@ -644,7 +662,14 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
   const checked = new WeakMap<object, string[]>();
   const execute = preflight.execute;
   preflight.execute = async (args) => {
-    const texts = preflightUserTexts(args.input);
+    // The SDK trims the prefix through the last compaction boundary after
+    // preflight. Only adjust the expected turn, never the input being checked.
+    let expected = args.input;
+    if (Array.isArray(expected)) {
+      const boundary = expected.map((item) => item.type).lastIndexOf('compaction');
+      if (boundary >= 0) expected = expected.slice(boundary + 1);
+    }
+    const texts = preflightUserTexts(expected);
     const result = await execute(args);
     if (!result.tripwireTriggered) checked.set(getConversationContext() ?? args.context, texts);
     return result;
@@ -670,10 +695,11 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
 }
 
 function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
-  // The model receives every supplied user turn, including session history.
+  // Check every supplied user turn, including session history.
   return typeof input === 'string'
     ? [input]
-    : input.flatMap((item) => {
+    : input.flatMap((raw) => {
+        const item = providerUserMessage(raw) ?? raw;
         if (!('role' in item) || item.role !== 'user') return [];
         if (typeof item.content === 'string') return [item.content];
         const parts = item.content
@@ -711,6 +737,28 @@ async function checkPreflightPii(guardrail: ConfiguredGuardrail, texts: string[]
   }
   if (failure) throw failure.error;
   return { tripwireTriggered: false, outputInfo };
+}
+
+function toolOutputText(output: unknown): string | null {
+  if (typeof output === 'string') return output;
+  // SDK ToolOutputText can expose text via a prototype getter. The model
+  // adapter reads it directly, but JSON.stringify skips inherited fields.
+  function includeText(item: unknown) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      'type' in item &&
+      item.type === 'text' &&
+      'text' in item
+    ) {
+      const text = item.text;
+      if (typeof text === 'string') return { ...item, type: 'text', text };
+    }
+    return item;
+  }
+  return (
+    JSON.stringify(Array.isArray(output) ? output.map(includeText) : includeText(output)) ?? null
+  );
 }
 
 function guardFunctionTools(
@@ -780,7 +828,7 @@ function guardFunctionTools(
       history.push({
         ...item,
         type: 'function_call_output',
-        output: typeof data.output === 'string' ? data.output : JSON.stringify(data.output),
+        output: toolOutputText(data.output),
       });
     }
     const guardContext = createConversationContext(
@@ -873,6 +921,9 @@ function guardFunctionTools(
       // need the original receiver to access private fields.
       const prototype = Object.getPrototypeOf(tool);
       const overrides = {
+        // Schema fallbacks for malformed JSON and denied approvals bypass
+        // both hooks. Keep invoke's own guarded execution fallback intact.
+        ...(tool.outputSchema ? { errorFunction: null } : {}),
         ...(prototype && prototype !== Object.prototype
           ? { needsApproval: tool.needsApproval.bind(tool), invoke: tool.invoke.bind(tool) }
           : {}),

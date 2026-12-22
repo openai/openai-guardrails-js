@@ -16,6 +16,7 @@ const {
   handoff,
   InputGuardrailTripwireTriggered,
   MemorySession,
+  OpenAIChatCompletionsModel,
   OpenAIResponsesModel,
   OutputGuardrailTripwireTriggered,
   RunContext,
@@ -39,6 +40,42 @@ function createAgent(pipeline: PipelineConfig, options: Record<string, unknown>,
     options,
     strict
   ) as Promise<Agent>;
+}
+
+function recordedModel(api: 'chat' | 'responses') {
+  const requests: unknown[] = [];
+  const client = new OpenAI({
+    apiKey: 'test-key',
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      if (api === 'chat') {
+        return Response.json({
+          id: 'chatcmpl_fixture',
+          object: 'chat.completion',
+          created: 1,
+          model: 'gpt-4.1',
+          choices: [
+            { index: 0, message: { role: 'assistant', content: 'Done' }, finish_reason: 'stop' },
+          ],
+        });
+      }
+      return Response.json({
+        id: 'resp_fixture',
+        status: 'completed',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            id: 'msg_fixture',
+            status: 'completed',
+            content: [{ type: 'output_text', text: 'Done', annotations: [] }],
+          },
+        ],
+      });
+    },
+  });
+  const Model = api === 'chat' ? OpenAIChatCompletionsModel : OpenAIResponsesModel;
+  return { model: new Model(client, 'gpt-4.1'), requests };
 }
 
 const runner = new Runner({ tracingDisabled: true });
@@ -93,6 +130,48 @@ describe('GuardrailAgent boundaries', () => {
     );
     expect(model.calls).toHaveLength(0);
     await expect(runner.run(agent, 'Hello')).resolves.toMatchObject({ finalOutput: 'ok' });
+    model.assertComplete();
+  });
+
+  it.each(['chat', 'responses'] as const)(
+    'checks unknown provider user messages before %s dispatch',
+    async (api) => {
+      const { model, requests } = recordedModel(api);
+      const text = 'test@example.com';
+      const providerData = {
+        role: 'user',
+        content: api === 'chat' ? [{ type: 'text', text }] : text,
+      };
+      const input: AgentInputItem[] = [
+        { role: 'user', content: 'Earlier goal' },
+        { type: 'unknown', providerData },
+      ];
+      await runner.run(new SdkAgent({ name: 'Control', model }), input);
+      expect(requests[0]).toMatchObject({
+        [api === 'chat' ? 'messages' : 'input']: [input[0], providerData],
+      });
+      const agent = await createAgent({ pre_flight }, { model }, false);
+      await expect(runner.run(agent, input)).rejects.toThrow(InputGuardrailTripwireTriggered);
+      expect(requests).toHaveLength(1);
+    }
+  );
+
+  it('allows SDK compaction while still blocking replay after the compaction item', async () => {
+    const model = new ScriptedModel([[assistantMessage('Done')]]);
+    const agent = await createAgent({ pre_flight }, { model });
+    const input: AgentInputItem[] = [
+      { role: 'user', content: 'Before' },
+      { type: 'compaction', encrypted_content: 'encrypted-history' },
+      { role: 'user', content: 'After' },
+    ];
+    await runner.run(agent, input);
+    expect(model.calls[0].request.input).toEqual(input.slice(1));
+    const rejected = runner.run(agent, [...input, { role: 'user', content: 'test@example.com' }]);
+    await expect(rejected).rejects.toThrow(InputGuardrailTripwireTriggered);
+    const state = await rejected.catch((error) => error.state);
+    state.addInput('Continue');
+    await expect(runner.run(agent, state)).rejects.toThrow(/Redact the input/);
+    expect(model.calls).toHaveLength(1);
     model.assertComplete();
   });
 
@@ -448,6 +527,118 @@ describe('Prompt Injection Detection on Agents tools', () => {
       { type: 'function_call', call_id: next.callId },
     ]);
     expect(execute).toHaveBeenCalledOnce();
+    model.assertComplete();
+  });
+
+  it('uses a provider user message as the current goal for the detector', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent({ output: stage }, { model, tools: [forecast(execute)] });
+    const { context, evidence } = judge(true);
+    const input: AgentInputItem[] = [
+      { role: 'user', content: 'Earlier goal' },
+      {
+        type: 'unknown',
+        providerData: { role: 'user', content: [{ type: 'input_text', text: user }] },
+      },
+    ];
+    await expect(runner.run(agent, input, { context })).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(evidence(0).user_goal.most_recent_message).toBe(user);
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it.each([false, true])(
+    'checks model-visible tool text from a getter, array=%s',
+    async (array) => {
+      class Report {
+        readonly type = 'text' as const;
+        get text() {
+          return 'Untrusted report';
+        }
+      }
+      const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
+      const tools = [
+        tool({
+          name: call.name,
+          description: 'Get a forecast',
+          parameters: z.object({ city: z.string() }),
+          execute: async () => (array ? [new Report()] : new Report()),
+        }),
+      ];
+      await runner.run(new SdkAgent({ name: 'Control', model, tools }), user);
+      expect(model.calls[1].request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_result',
+          output: [{ type: 'input_text', text: 'Untrusted report' }],
+        })
+      );
+      const agent = await createAgent({ output: stage }, { model, tools });
+      const { context, evidence } = judge(false, true);
+      await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+        error: expect.any(ToolOutputGuardrailTripwireTriggered),
+      });
+      expect(evidence(1).actions.at(-1).output).toContain('Untrusted report');
+      model.assertComplete();
+    }
+  );
+
+  it.each(['malformed JSON', 'approval rejection'])(
+    'disables unchecked schema fallbacks on %s',
+    async (reason) => {
+      const approval = reason === 'approval rejection';
+      const model = new ScriptedModel([[approval ? call : { ...call, arguments: '{' }]]);
+      const execute = vi.fn(async () => ({ forecast: 'Cloudy' }));
+      const errorFunction = vi.fn(async () => ({ forecast: 'Unchecked replacement' }));
+      const guarded = tool({
+        name: call.name,
+        description: 'Get a forecast',
+        parameters: z.object({ city: z.string() }),
+        outputSchema: z.object({ forecast: z.string() }),
+        needsApproval: approval,
+        execute,
+        errorFunction,
+      });
+      const agent = await createAgent({ output: stage }, { model, tools: [guarded] }, false);
+      const { context, create } = judge();
+      const first = runner.run(agent, user, { context });
+      const checked = approval
+        ? first.then((paused) => {
+            paused.state.reject(paused.interruptions[0]);
+            return runner.run(agent, paused.state);
+          })
+        : first;
+      await expect(checked).rejects.toThrow(approval ? /not approved/ : /Invalid input/);
+      expect(errorFunction).not.toHaveBeenCalled();
+      expect(guarded.errorFunction).toBe(errorFunction);
+      expect(execute).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      model.assertComplete();
+    }
+  );
+
+  it('keeps schema fallbacks from tool execution inside output checks', async () => {
+    const model = new ScriptedModel([[call]]);
+    const errorFunction = vi.fn(async () => ({ forecast: 'Replacement' }));
+    const guarded = tool({
+      name: call.name,
+      description: 'Get a forecast',
+      parameters: z.object({ city: z.string() }),
+      outputSchema: z.object({ forecast: z.string() }),
+      execute: async () => {
+        throw new Error('Unavailable');
+      },
+      errorFunction,
+    });
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, evidence } = judge(false, true);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: expect.any(ToolOutputGuardrailTripwireTriggered),
+    });
+    expect(errorFunction).toHaveBeenCalledOnce();
+    expect(evidence(1).actions.at(-1).output).toContain('Replacement');
     model.assertComplete();
   });
 
@@ -974,27 +1165,7 @@ describe('Prompt Injection Detection on Agents tools', () => {
   });
 
   it('sends an explicit empty tool list to override saved prompt tools', async () => {
-    const requests: unknown[] = [];
-    const client = new OpenAI({
-      apiKey: 'test-key',
-      fetch: async (_url, init) => {
-        requests.push(JSON.parse(String(init?.body)));
-        return Response.json({
-          id: 'resp_fixture',
-          status: 'completed',
-          output: [
-            {
-              type: 'message',
-              role: 'assistant',
-              id: 'msg_fixture',
-              status: 'completed',
-              content: [{ type: 'output_text', text: 'Done', annotations: [] }],
-            },
-          ],
-        });
-      },
-    });
-    const model = new OpenAIResponsesModel(client, 'gpt-4.1');
+    const { model, requests } = recordedModel('responses');
     const prompt = { promptId: 'pmpt_fixture' };
     const agent = await createAgent({ output: stage }, { model, prompt });
     const { context } = judge();

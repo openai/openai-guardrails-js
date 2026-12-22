@@ -119,9 +119,14 @@ in any supplied user turn, including session history, `GuardrailAgent` raises
 check that returns a different `checked_text` also stops dispatch. To continue,
 redact the affected messages and start a new run with clean history.
 `RunState.addInput()` leaves the rejected message in place. A run with
-preflight checks stops if the first turn's user text differs from the text
-submitted for preflight. For automatic preflight masking, use the
+preflight checks stops if the first turn's user text differs from the
+expected text after SDK compaction. PII preflight still checks supplied
+user text before the compaction boundary. For automatic preflight masking, use the
 [Chat Completions or Responses wrappers](/ref/checks/pii/).
+
+The Chat Completions and Responses adapters can forward an SDK `UnknownItem`
+as a user message. When `providerData.role` is `user`, checks read string
+content and `text` or `input_text` parts for PII and the user's current goal.
 
 If no user text is available, the PII check raises an execution error by
 default. Setting `raiseGuardrailErrors` to `false` reports the error and
@@ -156,10 +161,13 @@ replacement keeps the original rejection and skips later hooks. A flagged
 replacement stops the run. Supplied and restored SDK transcripts preserve
 function call IDs, namespaces and results in the detector's recent context.
 
-For tools with `outputSchema`, the SDK can replace an input rejection message
-via `errorFunction` after all guardrails have finished. The detector stops
-these input rejections before the callback runs. Return `throwException` from
-the input guardrail to stop the run directly.
+For tools with `outputSchema`, the SDK can call `errorFunction` before
+execution and send its result directly to the model. The detector disables
+that fallback for malformed JSON arguments, denied approvals and input
+guardrail rejections. Handle the resulting `ToolCallError` in your
+application. Fallbacks returned during tool execution still go through
+output checks. For SDK text outputs, checks read the `text` property of
+each item, including values exposed by getters.
 
 The SDK invokes plain object methods through a guarded view that forwards
 property reads and writes to the configured tool. If a custom method relies
