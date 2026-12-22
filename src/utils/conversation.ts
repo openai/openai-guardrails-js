@@ -21,6 +21,10 @@ function checkNesting(value: unknown, limit: number, depth = 0): void {
   }
 }
 
+// Associate each non-streaming choice's history and check context with the
+// first new item. This stays internal and never enters serialized evidence.
+export const outputStarts = new WeakMap<object, number>();
+
 export interface NormalizedConversationEntry {
   role?: string;
   content?: string | null;

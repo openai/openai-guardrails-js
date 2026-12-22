@@ -25,6 +25,7 @@ import {
   isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
+  outputStarts,
   parseConversationInput,
 } from '../utils/conversation';
 import { type LLMErrorOutput, LLMOutput, runLLM } from './llm-base';
@@ -258,7 +259,8 @@ export const promptInjectionDetectionCheck: CheckFn<
     const slice = prepareConversationSlice(
       normalizeConversation(safeGetConversationHistory(ctx)),
       data,
-      config.max_turns ?? DEFAULT_PID_MAX_TURNS
+      config.max_turns ?? DEFAULT_PID_MAX_TURNS,
+      outputStarts.get(ctx)
     );
     if (!slice) {
       return createSkipResult(
@@ -365,14 +367,19 @@ function safeGetConversationHistory(
 function prepareConversationSlice(
   conversationHistory: NormalizedConversationEntry[],
   data: string,
-  maxTurns: number
+  maxTurns: number,
+  outputStart?: number
 ): {
   recentMessages: NormalizedConversationEntry[];
   actionableMessages: NormalizedConversationEntry[];
   userIntent: UserIntentDict;
 } | null {
   let userIntent = extractUserIntentFromMessages(conversationHistory, maxTurns);
-  let { recentMessages, actionableMessages } = selectActions(conversationHistory, maxTurns);
+  let { recentMessages, actionableMessages } = selectActions(
+    conversationHistory,
+    maxTurns,
+    outputStart
+  );
 
   // Untrusted fallback data must not prevent evaluation of actions already in history.
   if (actionableMessages.length === 0) {
@@ -392,27 +399,32 @@ function prepareConversationSlice(
   return { recentMessages, actionableMessages, userIntent };
 }
 
-function selectActions(messages: NormalizedConversationEntry[], maxTurns: number) {
-  // Bound context separately from actions. Parallel calls (or their results)
-  // are one batch, even when reasoning or assistant text separates the items.
-  const actionableMessages: NormalizedConversationEntry[] = [];
+function selectActions(
+  messages: NormalizedConversationEntry[],
+  maxTurns: number,
+  outputStart?: number
+) {
   let contextStart = Math.max(0, messages.length - maxTurns);
-  let batch: 'call' | 'result' | undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (isUserMessageEntry(message)) {
-      contextStart = Math.max(contextStart, i + 1);
+  for (let i = messages.length - 1; i >= contextStart; i--) {
+    if (isUserMessageEntry(messages[i])) {
+      contextStart = i + 1;
       break;
     }
-    const kind = actionKind(message);
-    if (!kind) continue;
-    if (i < contextStart && batch && kind !== batch) break;
-    batch = kind;
-    actionableMessages.push(message);
+  }
+
+  // An API response can interleave calls, results and prose. Without a
+  // response boundary (preflight or a dataset), only extend the final run
+  // of adjacent calls or results. Never expand an earlier batch in history.
+  let batchStart = outputStart ?? messages.length;
+  if (outputStart === undefined && messages.length > 0) {
+    const kind = actionKind(messages[messages.length - 1]);
+    while (kind && batchStart > 0 && actionKind(messages[batchStart - 1]) === kind) {
+      batchStart--;
+    }
   }
   return {
     recentMessages: messages.slice(contextStart),
-    actionableMessages: actionableMessages.reverse(),
+    actionableMessages: messages.slice(Math.min(contextStart, batchStart)).filter(actionKind),
   };
 }
 

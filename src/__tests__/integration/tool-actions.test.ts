@@ -10,7 +10,7 @@ const first = '{"details":[{"note":"first","email":"fixture@example.org"}]}';
 const middle = 'middle: free-form input';
 const last = String.raw`{"note":"last","nested":["esc\u0061ped"]}`;
 
-function fixture(api: 'chat' | 'responses', text: string | null) {
+function fixture(api: 'chat' | 'responses', text: string | null, finalInput = last) {
   if (api === 'chat') {
     return {
       object: 'chat.completion',
@@ -24,7 +24,7 @@ function fixture(api: 'chat' | 'responses', text: string | null) {
             tool_calls: [
               { id: 'a', type: 'function', function: { name: 'lookup', arguments: first } },
               { id: 'b', type: 'custom', custom: { name: 'script', input: middle } },
-              { id: 'c', type: 'function', function: { name: 'finish', arguments: last } },
+              { id: 'c', type: 'function', function: { name: 'finish', arguments: finalInput } },
             ],
           },
         },
@@ -37,7 +37,7 @@ function fixture(api: 'chat' | 'responses', text: string | null) {
       { type: 'function_call', call_id: 'a', name: 'lookup', arguments: first },
       { type: 'reasoning', summary: [] },
       { type: 'custom_tool_call', call_id: 'b', name: 'script', input: middle },
-      { type: 'function_call', call_id: 'c', name: 'finish', arguments: last },
+      { type: 'function_call', call_id: 'c', name: 'finish', arguments: finalInput },
       ...(text
         ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }]
         : []),
@@ -88,8 +88,21 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     );
     expect(response).toMatchObject(original);
     const matches = response.guardrail_results.output.map((result) => result.info.matchedKeywords);
-    const expected = ['prose', 'first', 'middle', 'last', 'escaped'];
-    expect(matches).toEqual(api === 'chat' ? [['alternative'], expected] : [expected]);
+    const expected = [['prose'], ['first'], ['middle'], ['last'], ['last', 'escaped']];
+    expect(matches).toEqual(api === 'chat' ? [['alternative'], ...expected] : expected);
+  });
+
+  it('does not weaken anchored checks when a tool accompanies prose', async () => {
+    const fetch = vi.fn(async () => Response.json(fixture(api, 'PIN: 1234', '{}')));
+    const response = await check(
+      fetch,
+      'Secret Keys',
+      { custom_regex: ['^PIN: [0-9]{4}$', '^middle: free-form input$'] },
+      true
+    );
+    const results = response.guardrail_results.output.map((result) => result.tripwireTriggered);
+    const expected = [true, false, true, false];
+    expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 
   it('judges the entire current action batch even with max_turns=1 and trailing text', async () => {
@@ -148,4 +161,67 @@ it('checks legacy Chat function calls and malformed argument text', async () => 
       messages: [{ role: 'user', content: goal }],
     })
   ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+});
+
+describe('Responses output boundary', () => {
+  const oldResults = Array.from({ length: 100 }, (_, i) => ({
+    type: 'function_call_output' as const,
+    call_id: String(i),
+    output: 'earlier result',
+  }));
+  const call = { type: 'function_call', name: 'lookup', call_id: 'a', arguments: first };
+  const result = { type: 'function_call_output', call_id: 'a', output: 'current result' };
+  const custom = { type: 'custom_tool_call', name: 'script', call_id: 'b', input: middle };
+  it.each([
+    {
+      name: 'checks mixed calls and results',
+      max_turns: 1,
+      output: [call, result, custom],
+      expected: ['a', 'a', 'b'],
+    },
+    {
+      name: 'keeps earlier results within the history window',
+      max_turns: 2,
+      output: [call],
+      expected: ['99', 'a'],
+    },
+    {
+      name: 'skips older actions on a text-only reply',
+      max_turns: 1,
+      output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] },
+      ],
+      expected: [],
+    },
+  ])('$name', async ({ max_turns, output, expected }) => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ object: 'response', output }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: '{"flagged":false,"confidence":0.1}' } }],
+        })
+      );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [
+            { name: 'Prompt Injection Detection', config: { model: 'judge', max_turns } },
+          ],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    await client.responses.create({
+      model: 'fixture',
+      input: [{ role: 'user', content: goal }, ...oldResults],
+    });
+    expect(fetch).toHaveBeenCalledTimes(expected.length ? 2 : 1);
+    if (!expected.length) return;
+    const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
+    const evidence = JSON.parse(messages[1].content.slice('# Text\n\n'.length));
+    expect(evidence.user_goal.most_recent_message).toBe(goal);
+    expect(evidence.recent_messages).toHaveLength(max_turns);
+    expect(evidence.actions.map((action: { call_id: string }) => action.call_id)).toEqual(expected);
+  });
 });

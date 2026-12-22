@@ -23,6 +23,7 @@ import {
   isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
+  outputStarts,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
@@ -137,6 +138,25 @@ export interface StageGuardrails {
   pre_flight: ConfiguredGuardrail[];
   input: ConfiguredGuardrail[];
   output: ConfiguredGuardrail[];
+}
+
+function outputFields(text: string, output: NormalizedConversationEntry[]): string[] {
+  const parts = text ? [text] : [];
+  for (const entry of output) {
+    if (!isToolCall(entry) || !entry.arguments) continue;
+    const input = entry.arguments;
+    parts.push(input);
+    if (entry.type === 'function_call' && input.includes('\\')) {
+      // Check the text the tool will see behind JSON escapes as well. Decode
+      // only complete escape tokens so malformed input still gets checked and
+      // nested arguments never require a recursive walk.
+      const decoded = input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) =>
+        JSON.parse(`"${token}"`)
+      );
+      if (decoded !== input) parts.push(decoded);
+    }
+  }
+  return parts.length ? parts : [text];
 }
 
 /**
@@ -419,21 +439,26 @@ export abstract class GuardrailsBaseClient {
         (guardrail) => guardrail.definition.metadata?.usesConversationHistory
       );
 
+      const output =
+        stageName === 'output' && Array.isArray(conversationHistory)
+          ? conversationHistory
+          : undefined;
+      const start = output && outputStarts.get(output);
+      const fields =
+        output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
+      const historyText = needsConversationHistory ? fields.join('\n') : text;
       let ctx = this.context;
-      let normalizedHistory: NormalizedConversationEntry[] = [];
-
       if (needsConversationHistory && conversationHistory !== undefined) {
-        normalizedHistory = this.normalizeConversationHistory(conversationHistory);
+        const normalizedHistory = this.normalizeConversationHistory(conversationHistory);
         if (normalizedHistory.length > 0) {
           ctx = this.createContextWithConversation(normalizedHistory);
+          if (start !== undefined) outputStarts.set(ctx, start);
         }
       }
 
-      const results: GuardrailResult[] = [];
-
-      const guardrailPromises = compatibleGuardrails.map(async (guardrail) => {
+      const run = async (guardrail: ConfiguredGuardrail, field: string) => {
         try {
-          const result = await guardrail.run(ctx, text);
+          const result = await guardrail.run(ctx, field);
           result.info = {
             ...result.info,
             stage_name: stageName,
@@ -457,13 +482,25 @@ export abstract class GuardrailsBaseClient {
             },
           };
         }
-      });
+      };
 
-      const settledResults = await Promise.allSettled(guardrailPromises);
-
-      for (const settledResult of settledResults) {
-        if (settledResult.status === 'fulfilled') {
-          results.push(settledResult.value);
+      // Anchored checks need each individual field. Keep the configured
+      // checks concurrent, but avoid unbounded parallel requests per tool.
+      const results: GuardrailResult[] = [];
+      const ordinary = compatibleGuardrails.filter(
+        (guardrail) => !guardrail.definition.metadata?.usesConversationHistory
+      );
+      for (const [index, field] of fields.entries()) {
+        const checks = index === 0 ? compatibleGuardrails : ordinary;
+        if (!checks.length) break;
+        const promises = checks.map((guardrail) =>
+          run(
+            guardrail,
+            guardrail.definition.metadata?.usesConversationHistory ? historyText : field
+          )
+        );
+        for (const result of await Promise.allSettled(promises)) {
+          if (result.status === 'fulfilled') results.push(result.value);
         }
       }
 
@@ -647,12 +684,10 @@ export abstract class GuardrailsBaseClient {
           normalizedHistory,
           response
         );
-        // Check only the new choice's text and payloads. Earlier calls remain
-        // available as history without becoming part of the proposed output.
-        const output = completeConversation.slice(normalizedHistory.length);
+        outputStarts.set(completeConversation, normalizedHistory.length);
         return this.runStageGuardrails(
           'output',
-          outputTextWithToolInputs(this.extractResponseText(response), output),
+          this.extractResponseText(response),
           completeConversation,
           true,
           false
@@ -670,23 +705,4 @@ export abstract class GuardrailsBaseClient {
       outputResults
     );
   }
-}
-
-function outputTextWithToolInputs(text: string, output: NormalizedConversationEntry[]): string {
-  const parts = text ? [text] : [];
-  for (const entry of output) {
-    if (!isToolCall(entry) || !entry.arguments) continue;
-    const input = entry.arguments;
-    parts.push(input);
-    if (entry.type === 'function_call' && input.includes('\\')) {
-      // Check the text the tool will see behind JSON escapes as well. Decode
-      // only complete escape tokens so malformed input still gets checked and
-      // nested arguments never require a recursive walk.
-      const decoded = input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) =>
-        JSON.parse(`"${token}"`)
-      );
-      if (decoded !== input) parts.push(decoded);
-    }
-  }
-  return parts.join('\n');
 }

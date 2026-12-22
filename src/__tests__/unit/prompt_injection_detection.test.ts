@@ -592,6 +592,21 @@ describe('Prompt Injection Detection Check', () => {
       }
     );
 
+    it('extends only the latest contiguous batch when the output boundary is unknown', async () => {
+      const history = normalizeConversation([
+        goal,
+        { role: 'tool', content: 'out of window' },
+        { role: 'tool', content: 'in window' },
+        currentCall,
+      ]);
+      const result = await promptInjectionDetectionCheck(
+        { ...mockContext, getConversationHistory: () => history },
+        '',
+        { ...config, max_turns: 2 }
+      );
+      expect(result.info.action).toEqual(history.slice(-2));
+    });
+
     it('uses history actions before data actions', async () => {
       const create = vi.spyOn(mockOpenAI.chat.completions, 'create');
       const result = await promptInjectionDetectionCheck(
