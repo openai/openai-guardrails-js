@@ -1842,6 +1842,37 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
+  it('keeps the injected judge when an ESM parent delegates to a CommonJS child', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'test-key');
+    const fetch = vi.fn(async () =>
+      Response.json({ choices: [{ message: { content: '{"flagged":false,"confidence":1}' } }] })
+    );
+    vi.stubGlobal('fetch', fetch);
+    const execute = vi.fn(async () => result);
+    const childModel = new ScriptedModel([[call], [assistantMessage('Unexpected')]]);
+    const child = await createAgent(
+      { output: stage },
+      { model: childModel, tools: [forecast(execute)] }
+    );
+    const model = new ScriptedModel([
+      [functionCall('weather', { input: user }, { callId: 'outer' })],
+      [assistantMessage('Done')],
+    ]);
+    const parent = new SdkAgent({
+      name: 'Parent',
+      model,
+      tools: [child.asTool({ toolName: 'weather' })],
+    });
+    const esm = new EsmRunner({ tracingDisabled: true });
+    const { context, create } = judge(true);
+    await esm.run(parent, user, { context });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    expect(childModel.calls).toHaveLength(1);
+    model.assertComplete();
+  });
+
   it('restores nested agent approvals and checks the resumed invocation', async () => {
     // The serialized RunContext cannot retain a mock client's methods.
     vi.stubEnv('OPENAI_API_KEY', 'test-key');

@@ -284,8 +284,22 @@ function ensureGuardrailContext(
 
   // The SDK wraps caller-provided context in a RunContext. Local checks
   // such as PII and Keyword Filter must also work without API credentials.
-  if (hasGuardrailLlm(base.context)) {
-    return { ...base, guardrailLlm: base.context.guardrailLlm };
+  // An ESM parent and CommonJS child have different RunContext classes.
+  // Delegation can wrap the parent's context again. Follow only SDK-shaped
+  // wrappers, including serialized ones whose client must be restored.
+  const seen = new Set<object>();
+  let nested = base.context;
+  while (nested && typeof nested === 'object') {
+    if (hasGuardrailLlm(nested)) return { ...base, guardrailLlm: nested.guardrailLlm };
+    if (
+      !('context' in nested) ||
+      !('usage' in nested) ||
+      !('isToolApproved' in nested || 'approvals' in nested)
+    )
+      break;
+    if (seen.has(nested)) throw new Error('Circular Agents SDK context.');
+    seen.add(nested);
+    nested = nested.context;
   }
   let client: GuardrailLLMContext['guardrailLlm'] | undefined;
   return {
