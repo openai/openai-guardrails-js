@@ -187,12 +187,30 @@ describe('Runtime Module', () => {
 
       const bundle = createBundle({ threshold: 1 });
 
-      const results = await runGuardrails('payload', bundle, context);
+      const results = await runGuardrails('payload', bundle, context, false);
 
       expect(results).toHaveLength(1);
       expect(results[0].executionFailed).toBe(true);
       expect(results[0].tripwireTriggered).toBe(false);
       expect(results[0].info?.guardrailName).toBe('Runtime Test Guard');
+    });
+
+    it('rejects execution failures by default, including in checkPlainText', async () => {
+      const failure = new Error('unavailable');
+      vi.mocked(guardrailCheck).mockRejectedValue(failure);
+      await expect(runGuardrails('payload', createBundle(), context)).rejects.toBe(failure);
+      await expect(checkPlainText('payload', createBundle(), context)).rejects.toBe(failure);
+    });
+
+    it('provides an error when a failed check omits the original exception', async () => {
+      vi.mocked(guardrailCheck).mockReturnValue({
+        executionFailed: true,
+        tripwireTriggered: false,
+        info: {},
+      });
+      await expect(runGuardrails('payload', createBundle(), context)).rejects.toThrow(
+        'Guardrail execution failed'
+      );
     });
 
     it('should rethrow the first execution failure when raiseGuardrailErrors=true', async () => {

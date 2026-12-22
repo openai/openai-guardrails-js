@@ -90,7 +90,7 @@ describe('output execution-error policy', () => {
                       input: 'Hi',
                       suppressTripwire,
                     });
-              if (strict) {
+              if (strict !== false) {
                 if (failureKind === 'result without exception') {
                   await expect(response).rejects.toThrow('Guardrail execution failed');
                 } else {
@@ -131,7 +131,7 @@ describe('output execution-error policy', () => {
             const consume = async () => {
               for await (const response of iterator) yielded.push(response);
             };
-            if (strict) {
+            if (strict !== false) {
               if (failureKind === 'result without exception') {
                 await expect(consume()).rejects.toThrow('Guardrail execution failed');
               } else {
@@ -176,7 +176,7 @@ describe('output execution-error policy', () => {
         )) {
           yielded.push(response);
         }
-        expect(check).toHaveBeenCalledTimes(strict ? 1 : 0);
+        expect(check).toHaveBeenCalledTimes(strict === false ? 0 : 1);
         expect(yielded).toHaveLength(1);
         expect(yielded[0]).toMatchObject(chunk);
         expect(yielded[0].guardrail_results.output).toEqual([]);

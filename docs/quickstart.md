@@ -64,7 +64,7 @@ Replace your OpenAI client with the Guardrails version (`GuardrailsOpenAI`):
 We support `chat.completions.create` and `responses.create`.
 
 ```typescript
-import { GuardrailsOpenAI } from '@openai/guardrails';
+import { GuardrailsOpenAI, GuardrailTripwireTriggered } from '@openai/guardrails';
 
 async function main() {
     // Use GuardrailsOpenAI instead of OpenAI
@@ -80,9 +80,11 @@ async function main() {
         console.log(response.output_text);
         
     } catch (error) {
-        if (error.constructor.name === 'GuardrailTripwireTriggered') {
-            console.log(`Guardrail triggered: ${error.guardrailResult.info}`);
+        if (error instanceof GuardrailTripwireTriggered) {
+            console.log('Message blocked by guardrails');
+            return;
         }
+        throw error;
     }
 }
 
@@ -134,30 +136,29 @@ while (true) {
 
 ## Guardrail Execution Error Handling
 
-Guardrails supports two error handling modes for guardrail execution failures:
+### Stopping on execution errors by default {#fail-secure-mode}
 
-### Fail-Safe Mode (Default)
-By default, most guardrail execution failures return a result with `executionFailed: true` and allow the request to continue. Chat Completions and Responses stop before dispatch if preflight PII masking fails on user text or encoded PII analysis is incomplete. Suppressing tripwires does not allow incomplete masking to proceed.
+The SDK now raises execution errors by default (`raiseGuardrailErrors = true`). A check can fail to run if its provider is unavailable or returns malformed JSON. Handle these errors when awaiting a request and when consuming a stream.
+
+- Chat Completions and Responses stop before model dispatch on preflight or input errors. Output errors reject a non-streaming request or interrupt a stream. Earlier chunks may already have reached the caller.
+- `GuardrailAgent` propagates execution errors. Use `pre_flight` for checks that must finish before model dispatch. The Agents SDK can run `input` checks in parallel with the model.
+- `runGuardrails` raises execution errors and returns tripwire decisions for inspection. `checkPlainText` raises on either outcome.
+
+Execution errors take priority over [tripwires](/tripwires/). For example, `Contains PII` rejects empty text. A tool-only reply with no assistant text can therefore raise an execution error even if its tool arguments trigger a tripwire.
+
+### Keeping the previous error policy {#fail-safe-mode-default}
+
+Pass `false` explicitly only if the application can continue without a guardrail decision. The argument is third for both clients, fourth for `runGuardrails`, and fifth for `GuardrailAgent.create`. For `checkPlainText`, switch to `runGuardrails` if you need to inspect failures yourself.
 
 ```typescript
-// Default: raiseGuardrailErrors=false
-const client = await GuardrailsOpenAI.create(config);
+import { GuardrailsOpenAI, runGuardrails } from '@openai/guardrails';
+
+const client = await GuardrailsOpenAI.create(config, undefined, false);
+const results = await runGuardrails(text, bundle, context, false);
+const failed = results.filter(result => result.executionFailed);
 ```
 
-### Fail-Secure Mode
-Enable strict mode to raise exceptions on guardrail execution failures:
-
-```typescript
-// Strict mode: raiseGuardrailErrors=true
-const client = await GuardrailsOpenAI.create(
-    config,
-    undefined,
-    true  // raiseGuardrailErrors = true
-);
-// Raises exceptions if guardrails fail to execute properly
-```
-
-**Note**: This only affects guardrail execution errors. Safety violations (tripwires) are handled separately - see [Tripwires](/tripwires/) for details.
+Setting `raiseGuardrailErrors` to `false` leaves tripwires active, including positive provider `content_filter` decisions returned by `runLLM` to built-in checks. Conversely, `suppressTripwire: true` leaves execution errors active by default. Neither option allows Chat Completions or Responses to proceed after failed preflight PII masking on user text or incomplete encoded PII analysis.
 
 ## Agents SDK Integration
 

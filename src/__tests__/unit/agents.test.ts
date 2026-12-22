@@ -6,7 +6,8 @@ import type { InputGuardrail, OutputGuardrail } from '@openai/agents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { GuardrailAgent } from '../../agents';
-import type { TextInput } from '../../types';
+
+const context = { guardrailLlm: {} };
 
 // Define the expected agent interface for testing
 interface MockAgent {
@@ -14,15 +15,17 @@ interface MockAgent {
   instructions?: string | ((context: unknown, agent: unknown) => string | Promise<string>);
   inputGuardrails: Array<{
     name?: string;
-    execute: (
-      input: TextInput
-    ) => Promise<{ outputInfo: Record<string, unknown>; tripwireTriggered: boolean }>;
+    execute: (args: {
+      input: string;
+      context: typeof context;
+    }) => Promise<{ outputInfo: Record<string, unknown>; tripwireTriggered: boolean }>;
   }>;
   outputGuardrails: Array<{
     name?: string;
-    execute: (
-      input: TextInput
-    ) => Promise<{ outputInfo: Record<string, unknown>; tripwireTriggered: boolean }>;
+    execute: (args: {
+      agentOutput: string;
+      context: typeof context;
+    }) => Promise<{ outputInfo: Record<string, unknown>; tripwireTriggered: boolean }>;
   }>;
   model?: string;
   temperature?: number;
@@ -222,26 +225,6 @@ describe('GuardrailAgent', () => {
       expect(agent.inputGuardrails).toHaveLength(1);
     });
 
-    it('should default raiseGuardrailErrors to false', async () => {
-      const config = {
-        version: 1,
-        input: {
-          version: 1,
-          guardrails: [{ name: 'Keywords', config: {} }],
-        },
-      };
-
-      const agent = (await GuardrailAgent.create(
-        config,
-        'Test Agent',
-        'Test instructions'
-      )) as MockAgent;
-
-      expect(agent.name).toBe('Test Agent');
-      expect(agent.instructions).toBe('Test instructions');
-      expect(agent.inputGuardrails).toHaveLength(1);
-    });
-
     it('should throw error when @openai/agents is not available', async () => {
       // This test would require more complex mocking setup
       // For now, we'll skip it since the error handling is tested in the actual implementation
@@ -360,7 +343,7 @@ describe('GuardrailAgent', () => {
 
       // Test the guardrail function
       const guardrailFunction = agent.inputGuardrails[0];
-      const result = await guardrailFunction.execute('test input');
+      const result = await guardrailFunction.execute({ input: 'test input', context });
 
       expect(result).toHaveProperty('outputInfo');
       expect(result).toHaveProperty('tripwireTriggered');
@@ -453,101 +436,44 @@ describe('GuardrailAgent', () => {
       expect(result.outputInfo.input).toBe('Latest user message with additional context.');
     });
 
-    it('should handle guardrail execution errors based on raiseGuardrailErrors setting', async () => {
-      process.env.OPENAI_API_KEY = 'test';
-      const config = {
-        version: 1,
-        input: {
-          version: 1,
-          guardrails: [{ name: 'Keywords', config: {} }],
-        },
-      };
+    it.each([undefined, true, false])(
+      'handles thrown and returned failures with raiseGuardrailErrors=%s',
+      async (strict) => {
+        const stage = { guardrails: [{ name: 'Keywords', config: {} }] };
+        const { instantiateGuardrails } = await import('../../runtime');
+        const [guardrail] = await instantiateGuardrails(stage);
+        const failure = new Error('Guardrail unavailable');
+        vi.mocked(guardrail.run)
+          .mockRejectedValueOnce(failure)
+          .mockResolvedValueOnce({ tripwireTriggered: false, executionFailed: true, info: {} });
+        vi.mocked(instantiateGuardrails)
+          .mockResolvedValueOnce([guardrail])
+          .mockResolvedValueOnce([guardrail]);
+        const agent = (await GuardrailAgent.create(
+          { input: stage, output: stage },
+          'Test Agent',
+          undefined,
+          {},
+          strict
+        )) as MockAgent;
 
-      // Mock a guardrail that throws an error
-      const { instantiateGuardrails } = await import('../../runtime');
-      vi.mocked(instantiateGuardrails).mockImplementationOnce(() =>
-        Promise.resolve([
-          {
-            definition: {
-              name: 'Keywords',
-              description: 'Test guardrail',
-              mediaType: 'text/plain',
-              configSchema: z.object({}),
-              checkFn: vi.fn(),
-              metadata: {},
-              ctxRequirements: z.object({}),
-              schema: () => ({}),
-              instantiate: vi.fn(),
-            },
-            config: {},
-            run: vi.fn().mockRejectedValue(new Error('Guardrail execution failed')),
-          } as unknown as Parameters<typeof instantiateGuardrails>[0] extends Promise<infer T>
-            ? T extends readonly (infer U)[]
-              ? U
-              : never
-            : never,
-        ])
-      );
-
-      // Test with raiseGuardrailErrors = false (default behavior)
-      const agentDefault = (await GuardrailAgent.create(
-        config,
-        'Test Agent',
-        'Test instructions',
-        {},
-        false
-      )) as MockAgent;
-
-      const guardrailFunctionDefault = agentDefault.inputGuardrails[0];
-      const resultDefault = await guardrailFunctionDefault.execute('test');
-
-      // When raiseGuardrailErrors=false, execution errors should NOT trigger tripwires
-      // This allows execution to continue in fail-safe mode
-      expect(resultDefault.tripwireTriggered).toBe(false);
-      expect(resultDefault.outputInfo).toBeDefined();
-      expect(resultDefault.outputInfo.error).toBe('Guardrail execution failed');
-
-      // Reset the mock for the second test
-      vi.mocked(instantiateGuardrails).mockImplementationOnce(() =>
-        Promise.resolve([
-          {
-            definition: {
-              name: 'Keywords',
-              description: 'Test guardrail',
-              mediaType: 'text/plain',
-              configSchema: z.object({}),
-              checkFn: vi.fn(),
-              metadata: {},
-              ctxRequirements: z.object({}),
-              schema: () => ({}),
-              instantiate: vi.fn(),
-            },
-            config: {},
-            run: vi.fn().mockRejectedValue(new Error('Guardrail execution failed')),
-          } as unknown as Parameters<typeof instantiateGuardrails>[0] extends Promise<infer T>
-            ? T extends readonly (infer U)[]
-              ? U
-              : never
-            : never,
-        ])
-      );
-
-      // Test with raiseGuardrailErrors = true (fail-secure mode)
-      const agentStrict = (await GuardrailAgent.create(
-        config,
-        'Test Agent',
-        'Test instructions',
-        {},
-        true
-      )) as MockAgent;
-
-      const guardrailFunctionStrict = agentStrict.inputGuardrails[0];
-
-      // When raiseGuardrailErrors=true, execution errors should be thrown
-      await expect(guardrailFunctionStrict.execute('test')).rejects.toThrow(
-        'Guardrail execution failed'
-      );
-    });
+        const input = agent.inputGuardrails[0].execute({ input: 'test', context });
+        if (strict === false) {
+          await expect(input).resolves.toMatchObject({
+            tripwireTriggered: false,
+            outputInfo: { error: failure.message },
+          });
+        } else {
+          await expect(input).rejects.toBe(failure);
+        }
+        const output = agent.outputGuardrails[0].execute({ agentOutput: 'test', context });
+        if (strict === false) {
+          await expect(output).resolves.toMatchObject({ tripwireTriggered: false });
+        } else {
+          await expect(output).rejects.toThrow('Guardrail execution failed');
+        }
+      }
+    );
   });
 
   it('propagates guardrail metadata to outputInfo on success', async () => {
@@ -603,7 +529,7 @@ describe('GuardrailAgent', () => {
     )) as MockAgent;
 
     const guardrailFunction = agent.inputGuardrails[0];
-    const result = await guardrailFunction.execute('payload');
+    const result = await guardrailFunction.execute({ input: 'payload', context });
 
     expect(result.tripwireTriggered).toBe(false);
     expect(result.outputInfo.guardrail_name).toBe('Jailbreak');
