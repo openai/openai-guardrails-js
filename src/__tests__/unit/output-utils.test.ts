@@ -48,7 +48,15 @@ describe('OutputSchema', () => {
 
     const value = schema.validateJson('{"response":{"name":"guardrails","count":2}}');
     expect(value).toEqual({ name: 'guardrails', count: 2 });
-    expect(schema.validateJson('{"response":{"name":"missing"}}')).toEqual({ name: 'missing' });
+    expect(() => schema.validateJson('{"response":{"name":"missing"}}')).toThrow(
+      'Missing required property: count'
+    );
+    expect(() => schema.validateJson('{"response":{"name":"a","count":"2"}}')).toThrow(
+      'Expected number'
+    );
+    expect(() => schema.validateJson('{"response":{"name":"a","count":2,"extra":1}}')).toThrow(
+      'Unexpected property: extra'
+    );
   });
 
   it('wraps array-like specifications and unwraps validated results', () => {
@@ -68,10 +76,22 @@ describe('OutputSchema', () => {
 
     const value = schema.validateJson('{"response":["a","b"]}');
     expect(value).toEqual(['a', 'b']);
-    expect(schema.validateJson('{"response":[1]}')).toEqual([1]);
+    expect(() => schema.validateJson('{"response":["a",1]}')).toThrow('Expected string');
     expect(() => schema.validateJson('{"unexpected":["a"]}')).toThrow(
       'Missing required property: response'
     );
+  });
+
+  it('checks constraints on the wrapped schema before unwrapping', () => {
+    const schema = new OutputSchema([String]);
+    const items = { type: 'string', enum: ['allowed'] };
+    schema.jsonSchema().properties = { response: { type: 'array', items } };
+
+    expect(schema.validateJson('{"response":["allowed"]}')).toEqual(['allowed']);
+    expect(() => schema.validateJson('{"response":["other"]}')).toThrow('enum');
+
+    schema.jsonSchema().properties = { response: { items: { pattern: '^allowed$' } } };
+    expect(() => schema.validateJson('{"response":[]}')).toThrow('unsupported JSON schema');
   });
 
   it('enforces wrapper key for wrapped outputs', () => {

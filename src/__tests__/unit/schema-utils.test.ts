@@ -185,6 +185,104 @@ describe('schema utilities', () => {
       expect(() => validateJson('{"not":"array"}', schema)).toThrow('Expected array');
     });
 
+    it('validates every nested property and array item without coercion', () => {
+      const schema = {
+        type: 'object',
+        properties: {
+          members: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['role'],
+              properties: {
+                role: { type: 'string', enum: ['guest', 'user'] },
+                score: { type: ['integer', 'null'] },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+      };
+      const members = [
+        { role: 'guest' },
+        { role: 'user', score: null },
+        { role: 'user', score: 1 },
+      ];
+      expect(validateJson(JSON.stringify({ members }), schema)).toEqual({ members });
+
+      const check = (last: unknown) =>
+        validateJson(JSON.stringify({ members: [...members, last] }), schema);
+      expect(() => check(null)).toThrow('Expected object');
+      expect(() => check([])).toThrow('Expected object');
+      expect(() => check({})).toThrow('Missing required property: role');
+      expect(() => check({ role: 1 })).toThrow('Expected string');
+      expect(() => check({ role: 'admin' })).toThrow('enum');
+      expect(() => check({ role: 'user', score: 1.5 })).toThrow('Expected integer');
+      expect(() => check({ role: 'guest', extra: false })).toThrow('Unexpected property: extra');
+    });
+
+    it('enforces keywords without type and checks additional properties against schemas', () => {
+      const schema = {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        description: 'Status and optional flags',
+        required: ['status'],
+        properties: { status: { const: 'ok' } },
+        additionalProperties: { items: { type: 'boolean' } },
+      };
+      expect(validateJson('{"status":"ok","flags":[true]}', schema)).toEqual({
+        status: 'ok',
+        flags: [true],
+      });
+      expect(() => validateJson('{}', schema)).toThrow('Missing required property: status');
+      expect(() => validateJson('{"status":"fail"}', schema)).toThrow('const');
+      expect(() => validateJson('{"status":"ok","flags":[1]}', schema)).toThrow('Expected boolean');
+    });
+
+    it('compares enum values structurally and applies sibling constraints', () => {
+      const schema = { type: 'object', enum: [null, { a: 1, b: ['two'] }] };
+      expect(validateJson('{"b":["two"],"a":1}', schema)).toEqual({ a: 1, b: ['two'] });
+      expect(validateJson('[-0]', { enum: [[0]] })).toEqual([-0]);
+      expect(() => validateJson('null', schema)).toThrow('Expected object');
+      expect(() => validateJson('{"b":[2],"a":1}', schema)).toThrow('enum');
+    });
+
+    it('counts only own properties and validates prototype names as data', () => {
+      const schema = {
+        required: ['constructor'],
+        properties: { constructor: true, ['__proto__']: { type: 'number' } },
+        additionalProperties: false,
+      };
+      expect(() => validateJson('{}', schema)).toThrow('Missing required property: constructor');
+      expect(() => validateJson('{"constructor":1,"toString":2}', schema)).toThrow(
+        'Unexpected property'
+      );
+      expect(() => validateJson('{"constructor":1,"__proto__":false}', schema)).toThrow(
+        'Expected number'
+      );
+      expect(validateJson('{"constructor":1,"__proto__":2}', schema)).toEqual({
+        constructor: 1,
+        ['__proto__']: 2,
+      });
+    });
+
+    it.each([
+      { type: 'unknown' },
+      { required: [42] },
+      { additionalProperties: null },
+      { properties: { absent: { enum: [] } } },
+      { properties: { absent: { pattern: '.*' } } },
+      { items: { $ref: '#/missing' } },
+      { items: 'string' },
+    ])('rejects invalid or unsupported schemas even on unused branches %j', (schema) => {
+      expect(() => validateJson('{}', schema)).toThrow('Invalid or unsupported JSON schema');
+    });
+
+    it('rejects cyclic schemas without overflowing the stack', () => {
+      const schema: Record<string, unknown> = { type: 'array' };
+      schema.items = schema;
+      expect(() => validateJson('[]', schema)).toThrow('maximum depth');
+    });
+
     it('reports invalid JSON syntax', () => {
       expect(() => validateJson('{invalid}', strictObjectSchema)).toThrow(/Invalid JSON:/);
     });
