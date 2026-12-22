@@ -510,9 +510,10 @@ function markCustomMatches(
     const zeroWidth = new Set<number>();
     for (const { match, overlap } of matches(regex, text)) {
       if (!match[0]) {
-        // At an overlapping start, a token assertion at the same offset
-        // could match a different alternative. There is no safe span.
-        if (overlap) return false;
+        // An overlapping assertion or a different alternative at the
+        // same offset cannot establish a safe range. Treat any pipe as
+        // a potential alternative without trying to parse regex syntax.
+        if (overlap || source.includes('|')) return false;
         zeroWidth.add(match.index);
         continue;
       }

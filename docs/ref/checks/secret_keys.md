@@ -29,6 +29,9 @@ text.
   span words and anchored token patterns still work. If a zero-width assertion
   matches only across tokens or overlaps a full-text match, the check blocks
   and masks the entire input because it cannot safely identify the range to redact.
+  The same precaution applies to a zero-width full-text match if its pattern
+  contains a vertical bar, even a literal one. Prefer a pattern that consumes
+  the credential itself.
 
 ## Implementation Notes
 

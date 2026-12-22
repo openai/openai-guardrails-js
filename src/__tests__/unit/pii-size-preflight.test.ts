@@ -75,6 +75,8 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
+  const suffix = `a${'\u0315'.repeat(180)}\u0301`;
+  const prefix = `A\u0308${'\u0315'.repeat(127)}\u0304`.repeat(3);
   it('masks a folded email across text parts without altering other content', async () => {
     const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
       Response.json(api === 'chat' ? { choices: [] } : { output: [] })
@@ -113,6 +115,22 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
     Buffer.from(value).toString('base64')
   );
   it.each([
+    {
+      description: 'a folded email next to a reordered accent',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['Zm9vQGV4', `YW1wbGUub3Jn${suffix}`],
+      checked: `<EMAIL_ADDRESS_ENCODED>${suffix}`,
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS>', `<EMAIL_ADDRESS>${suffix}`],
+    },
+    {
+      description: 'an isolated email after combining marks',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: [`${prefix}: USER\u2066foo@example.org\u2069!`, 'safe'],
+      checked: `${prefix}: USER\u2066<EMAIL_ADDRESS>\u2069! safe`,
+      hidden: ['foo@example.org'],
+      expected: [`${prefix}: USER\u2066<EMAIL_ADDRESS>\u2069!`, 'safe'],
+    },
     {
       description: 'one folded Base64 email',
       entities: [PIIEntity.EMAIL_ADDRESS],

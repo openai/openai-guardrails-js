@@ -761,8 +761,9 @@ describe('secret key guardrail', () => {
   it.each([
     ['^mylabel$|(?=label\\s+\\w+)|(?=label$)', 'mylabel dummy'],
     ['label label|(?=label\\s+\\w+)|(?=label$)', 'label label dummy'],
+    ['(?=label\\s+\\w+)|(?=label$)', 'label dummy'],
   ])(
-    'does not clear a cross-token assertion with an overlapping alternative in %s',
+    'does not clear a cross-token assertion with a different alternative in %s',
     async (pattern, text) => {
       const config = SecretKeysConfig.parse({ custom_regex: [pattern] });
       const result = await secretKeysCheck({}, text, config);

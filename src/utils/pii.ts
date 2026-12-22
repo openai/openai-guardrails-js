@@ -7,20 +7,46 @@ export interface ReplacementSpan {
   priority: number;
 }
 
-// Canonical ordering of a long run of combining marks can take quadratic
-// time. Break only within such runs, including half-width voiced marks
-// which decompose to combining marks. Preserve real joiners in the source.
-export function normalizePiiSource(text: string, form: 'NFKC' | 'NFD' = 'NFKC'): string {
-  const chunks: string[] = [];
-  let start = 0;
-  for (const match of text.matchAll(/[\p{M}\uFF9E\uFF9F]{30}/gu)) {
-    const end = match.index + match[0].length;
-    chunks.push(text.slice(start, end).normalize(form));
-    start = end;
+export function normalizePiiSource(text: string): string {
+  // Canonical reordering can be quadratic on long runs of out-of-order
+  // marks. Half-width voiced marks also decompose to combining marks.
+  const ordered = text.replace(/[\p{M}\uFF9E\uFF9F]{128,}/gu, (marks) => {
+    const result: string[] = [];
+    const run: string[] = [];
+    for (const char of marks) {
+      for (const mark of char.normalize('NFKD')) {
+        // Only a starter (class zero) keeps these two marks of classes
+        // 240 and 1 in descending order. Never sort across a starter.
+        const probe = `\u0345${mark}\u0334`;
+        if (probe.normalize('NFD') === probe) {
+          result.push(run.sort(compareMarks).join(''), mark);
+          run.length = 0;
+        } else {
+          run.push(mark);
+        }
+      }
+    }
+    result.push(run.sort(compareMarks).join(''));
+    return result.join('');
+  });
+  return ordered.normalize('NFKC');
+
+  // NFD on a pair of decomposed marks compares canonical combining
+  // classes. Stable sorting preserves the original order for ties.
+  function compareMarks(a: string, b: string) {
+    if (a === b) return 0;
+    if ((a + b).normalize('NFD') !== a + b) return 1;
+    return (b + a).normalize('NFD') !== b + a ? -1 : 0;
   }
-  if (!start) return text.normalize(form);
-  chunks.push(text.slice(start).normalize(form));
-  return chunks.join('');
+}
+
+// Decomposition lengths add across code-point boundaries. There is no
+// need to reorder a whole message to compute the offsets.
+function decomposedLength(text: string) {
+  if (text.length <= 128) return text.normalize('NFD').length;
+  let length = 0;
+  for (const [chunk] of text.matchAll(/.{1,128}/gsu)) length += chunk.normalize('NFD').length;
+  return length;
 }
 
 export function normalizePii(text: string): string {
@@ -41,10 +67,8 @@ function sourceSpans(
   let cursor = 0;
   let decomposedOffset = 0;
   const decomposed = spans.map((span) => {
-    const start =
-      decomposedOffset + normalizePiiSource(normalized.slice(cursor, span.start), 'NFD').length;
-    decomposedOffset =
-      start + normalizePiiSource(normalized.slice(span.start, span.end), 'NFD').length;
+    const start = decomposedOffset + decomposedLength(normalized.slice(cursor, span.start));
+    decomposedOffset = start + decomposedLength(normalized.slice(span.start, span.end));
     cursor = span.end;
     return { ...span, start, end: decomposedOffset };
   });
@@ -53,7 +77,7 @@ function sourceSpans(
   let start = 0;
   let offset = 0;
   for (const { segment, index } of new Intl.Segmenter().segment(text)) {
-    const end = offset + normalizePiiSource(normalizePii(segment), 'NFD').length;
+    const end = offset + decomposedLength(normalizePii(segment));
     while (mapped.length < decomposed.length) {
       const span = decomposed[mapped.length];
       if (span.start >= end) break;
@@ -78,7 +102,7 @@ function sourceSpans(
     }
     offset = end;
   }
-  return offset === normalizePiiSource(normalized, 'NFD').length ? mapped : undefined;
+  return offset === decomposedLength(normalized) ? mapped : undefined;
 }
 
 function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] {
@@ -202,8 +226,9 @@ function isolateMappings(
   let cursor = 0;
   let end = 0;
   for (const match of raw.matchAll(/[\u2066-\u2068]([^\u2066-\u2069]+)\u2069/g)) {
-    const start = end + normalizePii(raw.slice(cursor, match.index)).length;
-    const value = normalizePii(match[1]);
+    const start =
+      end + raw.slice(cursor, match.index).replace(/\p{Default_Ignorable_Code_Point}/gu, '').length;
+    const value = match[1].replace(/\p{Default_Ignorable_Code_Point}/gu, '');
     end = start + value.length;
     cursor = match.index + match[0].length;
     const replacement = mappings[value];
