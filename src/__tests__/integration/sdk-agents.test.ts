@@ -436,6 +436,43 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each([{ previousResponseId: 'resp_fixture' }, { conversationId: 'conv_fixture' }])(
+    'allows a pending user turn after managed approval and handoff %j',
+    async (options) => {
+      const targetModel = new ScriptedModel([[assistantMessage('Transferred')]]);
+      const target = await createAgent({ pre_flight }, { model: targetModel });
+      const transfer = handoff(target);
+      const execute = vi.fn(async () => 'Ready');
+      const lookup = tool({
+        name: 'lookup',
+        description: 'Look up a record',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute,
+      });
+      const model = new ScriptedModel([
+        [
+          functionCall('lookup', {}, { callId: 'lookup' }),
+          functionCall(transfer.toolName, {}, { callId: 'transfer' }),
+        ],
+      ]);
+      const source = new SdkAgent({ name: 'Source', model, tools: [lookup], handoffs: [transfer] });
+      const paused = await runner.run(source, 'Look up and transfer', options);
+      expect(paused.interruptions).toHaveLength(1);
+      paused.state.approve(paused.interruptions[0]);
+      paused.state.addInput('Continue');
+      await expect(runner.run(source, paused.state)).resolves.toMatchObject({
+        finalOutput: 'Transferred',
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(targetModel.calls[0].request.input).toContainEqual(
+        expect.objectContaining({ role: 'user', content: 'Continue' })
+      );
+      model.assertComplete();
+      targetModel.assertComplete();
+    }
+  );
+
   it('allows a clean incoming handoff without treating it as an unchecked first turn', async () => {
     const targetModel = new ScriptedModel([[assistantMessage('Transferred')]]);
     const target = await createAgent({ pre_flight }, { model: targetModel });

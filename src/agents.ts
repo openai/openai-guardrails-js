@@ -764,13 +764,18 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
       const boundary = input.map((item) => item.type).lastIndexOf('compaction');
       if (boundary >= 0) expected.push(preflightUserTexts(input.slice(boundary + 1)));
     }
+    // After approval and handoff, a managed conversation can omit the
+    // already-sent history. Still check it, but accept the exact pending turn.
+    const run = getConversationContext(args.context);
+    if (input !== args.input && run?.resumedRun?.rawResponses.length) {
+      expected.push(preflightUserTexts(args.input));
+    }
     const result = await execute(args);
     if (result.tripwireTriggered) return result;
     // A separate ESM Runner can reuse the same context across runs. Never
     // let a second preflight replace a check still awaiting agent_start.
     // The matching Runner identifies one run even when an input filter
     // defers pending input and the SDK checks it again on the next turn.
-    const run = getConversationContext(args.context);
     const key = run ?? args.context;
     if (!run && checked.has(key)) {
       throw new Error(

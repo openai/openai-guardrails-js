@@ -135,7 +135,9 @@ too, including remote checks. A clean retry can proceed.
 `RunState.addInput()` leaves a rejected message in place. Preflight
 allows the exact user text originally checked or the exact text after the
 last SDK compaction item. Runs using `previousResponseId` or `conversationId`
-can retain the full input. PII preflight still checks supplied user text
+can retain the full input. After approval and handoff, the server can already
+hold the previous turns and receive only the pending text. PII preflight
+still checks supplied user text
 before the compaction boundary. For automatic preflight masking, use the
 [Chat Completions or Responses wrappers](/ref/checks/pii/).
 
