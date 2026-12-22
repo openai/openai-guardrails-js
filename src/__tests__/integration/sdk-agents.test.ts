@@ -1017,82 +1017,120 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
-  it.each(['own', 'inherited'])(
-    'keeps SDK input transforms for an assigned tool with an %s approval method',
-    async (method) => {
-      const model = new ScriptedModel([
-        [functionCall('command', { action: ' delete ' }, { callId: 'command-1' })],
-        [assistantMessage('Done')],
-      ]);
-      const check = vi.fn(
-        async (_context: unknown, input: { action: string }) => input.action === 'delete'
-      );
-      const execute = vi.fn(async (input: { action: string }) => input.action);
-      const registered = tool({
-        name: 'command',
-        description: 'Run a command',
-        // A root transform selects the SDK's Standard Schema approval path.
-        parameters: z
-          .object({ action: z.string() })
-          .transform(({ action }) => ({ action: action.trim() })),
-        needsApproval: check,
-        execute,
-      });
-      class Command {
-        #check = check;
-        async needsApproval(context: unknown, input: { action: string }) {
-          return this.#check(context, input);
+  it.each([
+    'assigned fields',
+    'inherited approval method',
+    'inherited tool',
+    'class getters',
+    'non-enumerable fields',
+    'non-enumerable prototype fields',
+  ] as const)('keeps SDK input transforms for %s', async (kind) => {
+    const model = new ScriptedModel([
+      [functionCall('command', { action: ' delete ' }, { callId: 'command-1' })],
+      [assistantMessage('Done')],
+    ]);
+    const check = vi.fn(
+      async (_context: unknown, input: { action: string }) => input.action === 'delete'
+    );
+    const execute = vi.fn(async (input: { action: string }) => input.action);
+    const registered = tool({
+      name: 'command',
+      description: 'Run a command',
+      // A root transform selects the SDK's Standard Schema approval path.
+      parameters: z
+        .object({ action: z.string() })
+        .transform(({ action }) => ({ action: action.trim() })),
+      needsApproval: check,
+      execute,
+    });
+    class Command {
+      async needsApproval(context: unknown, input: { action: string }) {
+        return check(context, input);
+      }
+    }
+    class Accessors {
+      #tool = registered;
+      get invoke() {
+        return this.#tool.invoke;
+      }
+      get needsApproval() {
+        return this.#tool.needsApproval;
+      }
+    }
+    const { invoke, needsApproval, ...fields } = registered;
+    const methods = { invoke: { value: invoke }, needsApproval: { value: needsApproval } };
+    class PrototypeFields {}
+    Object.defineProperties(PrototypeFields.prototype, methods);
+    const variants = {
+      'assigned fields': Object.assign(new Command(), registered),
+      'inherited approval method': Object.assign(new Command(), fields, { invoke }),
+      'inherited tool': Object.create(registered),
+      'class getters': Object.assign(new Accessors(), fields),
+      'non-enumerable fields': Object.defineProperties({ ...fields }, methods),
+      'non-enumerable prototype fields': Object.assign(new PrototypeFields(), fields),
+    };
+    const agent = await createAgent({ output: stage }, { model, tools: [variants[kind]] });
+    const { context } = judge(false, false);
+    const paused = await runner.run(agent, user, { context });
+    expect(check.mock.calls[0][1]).toEqual({ action: 'delete' });
+    expect(paused.interruptions).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+    const [view] = await agent.getAllTools(new RunContext(context));
+    if (view.type !== 'function') throw new Error('Expected a function tool');
+    expect(view.invoke).toBe(invoke);
+    expect(view.needsApproval).toBe(variants[kind].needsApproval);
+    paused.state.approve(paused.interruptions[0]);
+    await runner.run(agent, paused.state);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0][0]).toEqual({ action: 'delete' });
+    model.assertComplete();
+  });
+
+  it.each([false, true])(
+    'requires binding for methods accessing private fields, bound=%s',
+    async (bound) => {
+      const model = new ScriptedModel(bound ? [[call], [assistantMessage('Done')]] : [[call]]);
+      const execute = vi.fn(async () => result);
+      class Forecast {
+        type = 'function' as const;
+        name = call.name;
+        description = 'Get a forecast';
+        parameters = forecast(execute).parameters;
+        strict = true;
+        #approved = false;
+        async needsApproval() {
+          this.#approved = true;
+          return true;
+        }
+        async invoke() {
+          if (!this.#approved) throw new Error('Approval missing');
+          return execute();
         }
       }
-      const { needsApproval, ...rest } = registered;
-      const assigned = Object.assign(new Command(), method === 'own' ? registered : rest);
-      const agent = await createAgent({ output: stage }, { model, tools: [assigned] });
-      const { context } = judge(false, false);
+      const custom = new Forecast();
+      if (bound) {
+        custom.needsApproval = custom.needsApproval.bind(custom);
+        custom.invoke = custom.invoke.bind(custom);
+      }
+      const agent = await createAgent({ output: stage }, { model, tools: [custom] });
+      const { context, create } = judge(false, false);
+      if (!bound) {
+        await expect(runner.run(agent, user, { context })).rejects.toThrow(/private/i);
+        expect(execute).not.toHaveBeenCalled();
+        expect(create).not.toHaveBeenCalled();
+        model.assertComplete();
+        return;
+      }
       const paused = await runner.run(agent, user, { context });
-      expect(check.mock.calls[0][1]).toEqual({ action: 'delete' });
       expect(paused.interruptions).toHaveLength(1);
       expect(execute).not.toHaveBeenCalled();
-      const [view] = await agent.getAllTools(new RunContext(context));
-      expect(view).toHaveProperty('invoke', registered.invoke);
-      if (method === 'own') expect(view).toHaveProperty('needsApproval', needsApproval);
       paused.state.approve(paused.interruptions[0]);
-      await runner.run(agent, paused.state);
+      await expect(runner.run(agent, paused.state)).resolves.toMatchObject({ finalOutput: 'Done' });
       expect(execute).toHaveBeenCalledOnce();
-      expect(execute.mock.calls[0][0]).toEqual({ action: 'delete' });
+      expect(create).toHaveBeenCalledTimes(2);
       model.assertComplete();
     }
   );
-
-  it('keeps class methods and their receiver through approval and execution', async () => {
-    const model = new ScriptedModel([[call], [assistantMessage('Done')]]);
-    const execute = vi.fn(async () => result);
-    class Forecast {
-      type = 'function' as const;
-      name = call.name;
-      description = 'Get a forecast';
-      parameters = forecast(execute).parameters;
-      strict = true;
-      #approved = false;
-      async needsApproval() {
-        this.#approved = true;
-        return true;
-      }
-      async invoke() {
-        if (!this.#approved) throw new Error('Approval missing');
-        return execute();
-      }
-    }
-    const agent = await createAgent({ output: stage }, { model, tools: [new Forecast()] });
-    const { context, create } = judge(false, false);
-    const paused = await runner.run(agent, user, { context });
-    expect(paused.interruptions).toHaveLength(1);
-    expect(execute).not.toHaveBeenCalled();
-    paused.state.approve(paused.interruptions[0]);
-    await expect(runner.run(agent, paused.state)).resolves.toMatchObject({ finalOutput: 'Done' });
-    expect(execute).toHaveBeenCalledOnce();
-    expect(create).toHaveBeenCalledTimes(2);
-    model.assertComplete();
-  });
 
   it('checks an approved call when the SDK resumes a paused run', async () => {
     const model = new ScriptedModel([[call]]);

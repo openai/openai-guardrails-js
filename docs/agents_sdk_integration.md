@@ -180,11 +180,16 @@ custom `toJSON` method. Tools with `outputSchema` use the full JSON
 representation sent to the model.
 
 The guarded view forwards property reads and writes to the configured tool.
-It binds inherited `invoke` and `needsApproval` methods to the instance and
-preserves directly assigned functions and their SDK parser registrations.
-If a custom function assigned directly to the tool
-relies on exact object identity, such as a `WeakMap` keyed by `this`, bind
-that function to the original object before adding the tool to the agent.
+It preserves `invoke` and `needsApproval` function identities so SDK parser
+registrations survive inherited properties and getters. Leave functions
+provided by the SDK's `tool()` helper unchanged.
+
+If your own methods rely on exact object identity, such as private class
+fields or a `WeakMap` keyed by `this`, bind them before adding the tool to
+the agent. For example, in your custom tool's constructor, assign
+`this.needsApproval = this.needsApproval.bind(this)` and
+`this.invoke = this.invoke.bind(this)`. Accessing a private field through
+the guarded view throws a `TypeError`.
 
 Agents SDK 0.17.2 passes transformed arguments to `needsApproval` for
 Standard Schema tools. With a native Zod object, the callback receives the
