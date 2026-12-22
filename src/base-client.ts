@@ -25,6 +25,7 @@ import {
   isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
+  outputSignals,
   outputStarts,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
@@ -414,6 +415,7 @@ export abstract class GuardrailsBaseClient {
           ? conversationHistory
           : undefined;
       const start = output && outputStarts.get(output);
+      const signal = output && outputSignals.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
       let ctx = this.context;
@@ -462,6 +464,7 @@ export abstract class GuardrailsBaseClient {
         (guardrail) => guardrail.definition.metadata?.checksToolBatch !== true
       );
       for (const [index, field] of fields.entries()) {
+        signal?.throwIfAborted();
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
         const promises = checks.map((guardrail) => run(guardrail, field));

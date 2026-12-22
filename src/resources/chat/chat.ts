@@ -106,7 +106,8 @@ export class ChatCompletions {
         preflightResults,
         inputResults,
         normalizedConversation,
-        suppressTripwire
+        suppressTripwire,
+        requestOptions?.signal
       );
     } else {
       // Access protected handleLlmResponse - necessary for external resource classes

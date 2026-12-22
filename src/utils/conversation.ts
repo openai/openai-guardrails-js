@@ -21,9 +21,10 @@ function checkNesting(value: unknown, limit: number, depth = 0): void {
   }
 }
 
-// Associate each non-streaming choice's history and check context with the
-// first new item. This stays internal and never enters serialized evidence.
+// Keep output boundaries and streaming cancellation out of serialized evidence.
+// The check context also needs the boundary to identify the current tool batch.
 export const outputStarts = new WeakMap<object, number>();
+export const outputSignals = new WeakMap<object, AbortSignal>();
 
 export interface NormalizedConversationEntry {
   role?: string;

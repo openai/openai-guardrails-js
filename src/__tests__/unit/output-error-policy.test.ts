@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { OpenAI } from 'openai';
+import { APIUserAbortError, OpenAI } from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GuardrailsBaseClient, type GuardrailsResponse } from '../../base-client';
 import { GuardrailTripwireTriggered } from '../../exceptions';
@@ -107,24 +107,18 @@ describe('output execution-error policy', () => {
           }
         }
 
-        for (const [checkpoint, interval, suppressTripwire] of [
-          ['periodic', 1, false],
-          ['periodic suppressed', 1, true],
-          ['final', 100, false],
-          ['final suppressed', 100, true],
-        ] as const) {
-          it(`streaming ${checkpoint}`, async () => {
+        for (const suppressTripwire of [false, true]) {
+          it(`streaming suppressTripwire=${suppressTripwire}`, async () => {
             const { client, error } = setup();
             async function* chunks() {
               yield { choices: [{ delta: { content: 'Hello' } }] };
             }
-            const iterator = new StreamingMixin().streamWithGuardrails.call(
+            const iterator = StreamingMixin.streamWithGuardrailsSync(
               client,
               chunks(),
               [],
               [],
               [],
-              interval,
               suppressTripwire
             );
             const yielded: GuardrailsResponse[] = [];
@@ -137,13 +131,12 @@ describe('output execution-error policy', () => {
               } else {
                 await expect(consume()).rejects.toBe(error);
               }
-              // A final check can fail after chunks were streamed, but emits no successful final result.
-              expect(yielded).toHaveLength(interval === 1 ? 0 : 1);
+              expect(yielded).toHaveLength(0);
             } else {
               await consume();
-              expect(yielded).toHaveLength(suppressTripwire ? 1 : 2);
-              if (!suppressTripwire) {
-                const result = yielded[1].guardrail_results.output[0];
+              expect(yielded).toHaveLength(2);
+              for (const response of yielded) {
+                const result = response.guardrail_results.output[0];
                 expect(result.executionFailed).toBe(true);
                 expect(result.originalException).toBe(
                   failureKind === 'result without exception' ? undefined : error
@@ -176,10 +169,13 @@ describe('output execution-error policy', () => {
         )) {
           yielded.push(response);
         }
-        expect(check).toHaveBeenCalledTimes(strict ? 1 : 0);
-        expect(yielded).toHaveLength(1);
+        expect(check).toHaveBeenCalledOnce();
+        expect(yielded).toHaveLength(2);
         expect(yielded[0]).toMatchObject(chunk);
-        expect(yielded[0].guardrail_results.output).toEqual([]);
+        expect(yielded[1]).toMatchObject({ type: 'final', accumulated_text: 'Hello' });
+        for (const response of yielded) {
+          expect(response.guardrail_results.output).toMatchObject([{ tripwireTriggered }]);
+        }
       });
     }
   }
@@ -187,7 +183,7 @@ describe('output execution-error policy', () => {
   for (const api of ['chat', 'responses'] as const) {
     for (const count of [99, 100, 101, 200]) {
       for (const suppressTripwire of [false, true]) {
-        it(`${api}: checks only pending suppressed text after ${count} chunks, suppression=${suppressTripwire}`, async () => {
+        it(`${api}: checks the full output once after ${count} chunks, suppression=${suppressTripwire}`, async () => {
           const check = vi.fn(() => ({ tripwireTriggered: false, info: {} }));
           const client = new OutputTestClient(check, true);
           async function* chunks() {
@@ -196,8 +192,9 @@ describe('output execution-error policy', () => {
                 ? { choices: [{ delta: { content: 'Hello' } }] }
                 : { type: 'response.output_text.delta', delta: 'Hello' };
             }
-            yield { type: 'response.output_text.delta', delta: '' };
-            yield { type: 'response.output_text.done', text: 'Hello' };
+            if (api === 'responses') {
+              yield { type: 'response.output_text.done', text: 'Hello'.repeat(count) };
+            }
           }
           const yielded: GuardrailsResponse[] = [];
           for await (const response of StreamingMixin.streamWithGuardrailsSync(
@@ -210,9 +207,9 @@ describe('output execution-error policy', () => {
           )) {
             yielded.push(response);
           }
-          const finalChecks = !suppressTripwire || count % 100 !== 0 ? 1 : 0;
-          expect(check).toHaveBeenCalledTimes(Math.floor(count / 100) + finalChecks);
-          expect(yielded).toHaveLength(count + 2 + (suppressTripwire ? 0 : 1));
+          expect(check).toHaveBeenCalledOnce();
+          expect(yielded).toHaveLength(count + (api === 'responses' ? 2 : 1));
+          expect(yielded.at(-1)).toMatchObject({ accumulated_text: 'Hello'.repeat(count) });
         });
       }
     }
@@ -247,10 +244,10 @@ describe('output execution-error policy', () => {
         ))
           yielded.push(response);
       }).rejects.toBe(error);
-      expect(yielded).toHaveLength(interval === 1 ? 0 : 1);
+      expect(yielded).toHaveLength(0);
     });
 
-    it(`still emits genuine violations before rejecting at interval ${interval}`, async () => {
+    it(`rejects genuine violations before delivery at interval ${interval}`, async () => {
       const result = { tripwireTriggered: true, info: {} };
       const client = new OutputTestClient(() => result, true);
       async function* chunks() {
@@ -268,12 +265,11 @@ describe('output execution-error policy', () => {
         ))
           yielded.push(response);
       }).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
-      expect(yielded).toHaveLength(interval === 1 ? 1 : 2);
-      expect(yielded.at(-1)?.guardrail_results.output).toEqual([result]);
+      expect(yielded).toHaveLength(0);
     });
   }
 
-  it('applies strict policy enabled after a non-strict checkpoint', async () => {
+  it('applies strict policy enabled before the check starts', async () => {
     const error = new Error('Inert check failure');
     const check = vi.fn(() => ({
       tripwireTriggered: false,
@@ -295,12 +291,41 @@ describe('output execution-error policy', () => {
       1,
       true
     );
-    expect((await iterator.next()).done).toBe(false);
     await expect(iterator.next()).rejects.toBe(error);
-    expect(check).toHaveBeenCalledTimes(2);
+    expect(check).toHaveBeenCalledOnce();
   });
 
-  it('does not mark a pending check strict when its result is accepted non-strictly', async () => {
+  it('starts no further argument checks after a stream is cancelled', async () => {
+    const pending = Promise.withResolvers<GuardrailResult>();
+    const started = Promise.withResolvers<void>();
+    const check = vi.fn(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const client = new OutputTestClient(check, true);
+    const controller = new AbortController();
+    async function* chunks() {
+      yield { choices: [{ delta: { function_call: { name: 'lookup', arguments: '{}' } } }] };
+    }
+    const iterator = StreamingMixin.streamWithGuardrailsSync(
+      client,
+      chunks(),
+      [],
+      [],
+      [],
+      false,
+      controller.signal
+    );
+    const first = iterator.next();
+    await started.promise;
+    controller.abort();
+    await expect(first).rejects.toBeInstanceOf(APIUserAbortError);
+    pending.resolve({ tripwireTriggered: false, info: {} });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(check).toHaveBeenCalledOnce();
+  });
+
+  it('uses the policy in effect when a pending check settles', async () => {
     const error = new Error('Inert pending check failure');
     const result: GuardrailResult = {
       tripwireTriggered: false,
@@ -341,10 +366,8 @@ describe('output execution-error policy', () => {
       await checkStarted;
       client.raiseGuardrailErrors = false;
       finish(result);
-      expect((await next).done).toBe(false);
-      client.raiseGuardrailErrors = true;
-      await expect(iterator.next()).rejects.toBe(error);
-      expect(check).toHaveBeenCalledTimes(2);
+      expect((await next).value.guardrail_results.output[0].executionFailed).toBe(true);
+      expect(check).toHaveBeenCalledOnce();
     } finally {
       finish(result);
       await iterator.return(undefined);

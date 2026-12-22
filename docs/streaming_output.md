@@ -1,44 +1,76 @@
-# Streaming vs Blocking
+# Streaming output {#streaming-vs-blocking}
 
-Guardrails supports two approaches for handling LLM output: non-streaming (safe, default) and streaming (fast). The choice balances safety vs. speed.
+Chat Completions and Responses run preflight and input checks before sending
+the model request.
 
-## Non-Streaming (blocking): Safe and Reliable (Default)
+## Non-streaming requests {#non-streaming-blocking-safe-and-reliable-default}
 
-![Safe Pipeline](/assets/images/slow_pipeline.png)
+With the default `stream: false`, the client checks the
+completed response and returns it in one piece.
 
-Default behavior (`stream=False`):
+## Streaming requests {#streaming-fast-but-less-safe}
 
-- **All guardrails complete** before showing output
-- **Complete safety** - no unsafe content exposure
-- **Higher latency** - user waits for full validation
+With `stream: true`, the client returns an async iterator. When the pipeline
+has **output guardrails**, the first iteration waits for the complete stream
+and its checks. The client then replays the original events in order, followed
+by a final summary with `guardrail_results`. Allow for this delay when setting
+timeouts. A blocking tripwire or strict execution failure rejects iteration
+before any event or summary reaches the caller.
 
-**Best for**: High-assurance, compliance-critical scenarios
+Without output guardrails, events arrive as the model generates them. The
+client keeps up to 4 MiB of text for the optional `accumulated_text` summary.
+Larger streams continue live and omit that field. Consume the original events
+if your application needs the full text.
+
+## Checking text and tools
+
+The client checks complete text for each Chat choice separately. It assembles
+function arguments and custom tool inputs across events, including deprecated
+Chat function calls. Responses can repeat a value in several completion events.
+The client checks it once. Conflicting snapshots or a choice mixing prose
+and refusal text cause an error before delivery. Prompt Injection
+Detection receives the current tool batch and conversation context. Validate
+tool inputs and authorize actions independently before running a tool. These
+checks cannot prevent tools from executing on the provider's servers.
+
+By default, execution failures appear in results and the client continues.
+Pass `true` as the third argument to `GuardrailsOpenAI.create` or
+`GuardrailsAzureOpenAI.create` to raise them instead. With
+[`suppressTripwire: true`](/tripwires/), the client returns violations for your
+application to handle. Checked events and the final summary carry the same
+output results, even for a short stream. Inspect results before displaying
+text or acting on a call. Count guardrail token usage once per stream.
 
 ```typescript
-const response = await client.responses.create({
+const stream = await client.guardrails.responses.create({
   model: 'gpt-6.3-astra',
-  input: 'Your input',
-  stream: false  // Safe and reliable (default)
+  input: 'Summarize the schedule',
+  stream: true,
+  suppressTripwire: true,
 });
+
+for await (const event of stream) {
+  const results = event.guardrail_results;
+  if (results.tripwiresTriggered || results.allResults.some(r => r.executionFailed)) {
+    break;
+  }
+  if ('type' in event && event.type === 'response.output_text.delta' &&
+      'delta' in event && typeof event.delta === 'string') {
+    process.stdout.write(event.delta);
+  }
+}
 ```
 
-## Streaming: Fast but Less Safe
+## Limits with output guardrails
 
-![Fast Pipeline](/assets/images/fast_pipeline.png)
+Each stream allows up to 16,384 decoded events and 4 MiB of event JSON
+including metadata. Normalized input history has a separate 4 MiB limit and
+allows 500 entries. The client supports up to 16 Chat choices, 500 Responses
+output items and 128 function or custom calls across the stream. Collection
+and validation have a shared five-minute deadline starting on first iteration.
 
-Set `stream=True` for real-time output:
-
-- **Pre-flight & Input guardrails** run first
-- **LLM output streams** to user immediately
-- **Output guardrails** run in parallel with streaming
-- **Risk**: Violative content may briefly appear before guardrails trigger
-
-**Best for**: Low-risk, latency-sensitive applications
-
-```typescript
-const response = await client.responses.create({
-  model: 'gpt-6.3-astra',
-  input: 'Your input',
-  stream: true  // Fast but some risk
-});
-```
+Exceeding a limit raises `GuardrailExecutionError` before delivery, even with
+suppressed tripwires. Reduce output length, choices or history, or use a
+non-streaming request when these limits are unsuitable. Pass a request
+`signal` to cancel collection or stop waiting for validation. A check that
+has already started may continue to run.

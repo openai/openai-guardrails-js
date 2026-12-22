@@ -159,7 +159,8 @@ export class Responses {
         preflightResults,
         inputResults,
         normalizedConversation,
-        suppressTripwire
+        suppressTripwire,
+        options?.signal
       );
     } else {
       // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.
