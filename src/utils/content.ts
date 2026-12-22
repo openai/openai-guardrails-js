@@ -10,6 +10,12 @@ import type { ContentPart, Message, TextContentPart, TextOnlyMessageArray } from
 export const TEXT_CONTENT_TYPES = ['input_text', 'text', 'output_text', 'summary_text'] as const;
 const TEXT_CONTENT_TYPES_SET = new Set<string>(TEXT_CONTENT_TYPES);
 
+// Inspect the text behind JSON escapes without recursively walking nested
+// output. Only decode complete tokens so malformed arguments still get checked.
+export function decodeJsonEscapes(input: string): string {
+  return input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) => JSON.parse(`"${token}"`));
+}
+
 export class ContentUtils {
   /**
    * Check if a content part is text-based.

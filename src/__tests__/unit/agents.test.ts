@@ -37,6 +37,8 @@ vi.mock('@openai/agents', () => ({
   Agent: vi.fn().mockImplementation(function MockAgent(config) {
     return {
       name: config.name,
+      on: vi.fn(),
+      asTool: vi.fn(),
       instructions: config.instructions,
       inputGuardrails: config.inputGuardrails || [],
       outputGuardrails: config.outputGuardrails || [],
@@ -74,6 +76,7 @@ vi.mock('../../runtime', () => ({
 // Mock the registry
 vi.mock('../../registry', () => ({
   defaultSpecRegistry: {
+    register: vi.fn(),
     get: vi.fn(() => ({
       instantiate: vi.fn(() => ({ run: vi.fn() })),
     })),

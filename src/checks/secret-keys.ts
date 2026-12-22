@@ -590,20 +590,16 @@ function blockedResult(): GuardrailResult {
   };
 }
 
-function detectSecretKeys(
-  text: string,
-  cfg: (typeof CONFIGS)[string],
-  customRegex?: string[]
-): GuardrailResult {
+function scanCustomPatterns(text: string, customRegex?: string[]) {
   if (text.length > MAX_INPUT_BYTES || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
-    return blockedResult();
+    return undefined;
   }
 
   // One byte per UTF-16 code unit lets overlapping matches share a single mask.
   const mask = new Uint8Array(text.length);
   const credentials = new Set<string>();
   if (customRegex?.length) {
-    if (!validPatterns(customRegex)) return blockedResult();
+    if (!validPatterns(customRegex)) return undefined;
     try {
       const complete = runInNewContext(
         'markCustomMatches(text, patterns, mask, credentials)',
@@ -616,12 +612,29 @@ function detectSecretKeys(
         },
         { timeout: PATTERN_TIMEOUT_MS }
       );
-      if (!complete) return blockedResult();
+      if (!complete) return undefined;
     } catch {
-      return blockedResult();
+      return undefined;
     }
   }
 
+  return { mask, credentials };
+}
+
+/** @internal Apply bounded JSON patterns without scoring punctuation as entropy. */
+export function blocksStructuredSecretPattern(text: string, patterns?: string[]): boolean {
+  const scan = scanCustomPatterns(text, patterns);
+  return !scan || scan.mask.includes(1);
+}
+
+function detectSecretKeys(
+  text: string,
+  cfg: (typeof CONFIGS)[string],
+  customRegex?: string[]
+): GuardrailResult {
+  const scan = scanCustomPatterns(text, customRegex);
+  if (!scan) return blockedResult();
+  const { mask, credentials } = scan;
   const budget = { remaining: MAX_REPEAT_COMPARISONS };
   let bearerStart = -1;
   let hasUnmaskedTokens = false;
