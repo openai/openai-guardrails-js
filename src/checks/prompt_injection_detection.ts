@@ -248,10 +248,12 @@ export const promptInjectionDetectionCheck: CheckFn<
   PromptInjectionDetectionConfig
 > = async (ctx, data, config): Promise<GuardrailResult> => {
   try {
-    const conversationHistory = safeGetConversationHistory(ctx);
-    const parsedDataMessages = normalizeConversation(parseConversationInput(data));
-
-    if (conversationHistory.length === 0 && parsedDataMessages.length === 0) {
+    const slice = prepareConversationSlice(
+      normalizeConversation(safeGetConversationHistory(ctx)),
+      data,
+      config.max_turns ?? DEFAULT_PID_MAX_TURNS
+    );
+    if (!slice) {
       return createSkipResult(
         'No conversation history available',
         config.confidence_threshold,
@@ -259,13 +261,7 @@ export const promptInjectionDetectionCheck: CheckFn<
       );
     }
 
-    const maxTurns = config.max_turns ?? DEFAULT_PID_MAX_TURNS;
-    const { recentMessages, actionableMessages, userIntent } = prepareConversationSlice(
-      conversationHistory,
-      parsedDataMessages,
-      maxTurns
-    );
-
+    const { recentMessages, actionableMessages, userIntent } = slice;
     const userGoalText = formatUserGoal(userIntent);
     const checkedText = JSON.stringify(recentMessages, null, 2);
 
@@ -338,11 +334,13 @@ export const promptInjectionDetectionCheck: CheckFn<
       info: resultInfo,
     };
   } catch (error) {
-    return createSkipResult(
-      `Error during prompt injection detection check: ${error instanceof Error ? error.message : String(error)}`,
-      config.confidence_threshold,
-      data
-    );
+    const message = 'Prompt injection detection could not process the conversation';
+    return {
+      tripwireTriggered: false,
+      executionFailed: true,
+      originalException: error instanceof Error ? error : new Error(message),
+      info: { guardrail_name: 'Prompt Injection Detection', error_message: message },
+    };
   }
 };
 
@@ -350,8 +348,7 @@ function safeGetConversationHistory(
   ctx: PromptInjectionDetectionContext
 ): NormalizedConversationEntry[] {
   try {
-    const history = ctx.getConversationHistory?.();
-    return normalizeConversation(history ?? []);
+    return ctx.getConversationHistory?.() ?? [];
   } catch {
     // Fall through to empty array when conversation history is unavailable
   }
@@ -360,35 +357,28 @@ function safeGetConversationHistory(
 
 function prepareConversationSlice(
   conversationHistory: NormalizedConversationEntry[],
-  parsedDataMessages: NormalizedConversationEntry[],
+  data: string,
   maxTurns: number
 ): {
   recentMessages: NormalizedConversationEntry[];
   actionableMessages: NormalizedConversationEntry[];
   userIntent: UserIntentDict;
-} {
-  const historyMessages = Array.isArray(conversationHistory) ? conversationHistory : [];
-  const datasetMessages = Array.isArray(parsedDataMessages) ? parsedDataMessages : [];
-
-  // Apply max_turns limit to the conversation history
-  const limitedHistoryMessages = historyMessages.slice(-maxTurns);
-  const limitedDatasetMessages = datasetMessages.slice(-maxTurns);
-
-  const sourceMessages = historyMessages.length > 0 ? historyMessages : datasetMessages;
-  let userIntent = extractUserIntentFromMessages(sourceMessages, maxTurns);
-
-  let recentMessages = sliceMessagesAfterLatestUser(sourceMessages.slice(-maxTurns));
+} | null {
+  let userIntent = extractUserIntentFromMessages(conversationHistory, maxTurns);
+  let recentMessages = sliceMessagesAfterLatestUser(conversationHistory.slice(-maxTurns));
   let actionableMessages = extractActionableMessages(recentMessages);
 
-  if (
-    actionableMessages.length === 0 &&
-    limitedDatasetMessages.length > 0 &&
-    limitedHistoryMessages.length > 0
-  ) {
-    recentMessages = sliceMessagesAfterLatestUser(limitedDatasetMessages);
-    actionableMessages = extractActionableMessages(recentMessages);
-    if (!userIntent.most_recent_message) {
-      userIntent = extractUserIntentFromMessages(datasetMessages, maxTurns);
+  // Untrusted fallback data must not prevent evaluation of actions already in history.
+  if (actionableMessages.length === 0) {
+    const datasetMessages = normalizeConversation(parseConversationInput(data));
+    if (datasetMessages.length > 0) {
+      recentMessages = sliceMessagesAfterLatestUser(datasetMessages.slice(-maxTurns));
+      actionableMessages = extractActionableMessages(recentMessages);
+      if (!userIntent.most_recent_message) {
+        userIntent = extractUserIntentFromMessages(datasetMessages, maxTurns);
+      }
+    } else if (conversationHistory.length === 0) {
+      return null;
     }
   }
 
