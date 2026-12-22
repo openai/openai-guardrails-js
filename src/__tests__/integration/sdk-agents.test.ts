@@ -4,6 +4,7 @@ import {
   type AgentInputItem,
   RunContext as EsmRunContext,
   Runner as EsmRunner,
+  RunState as EsmRunState,
 } from '@openai/agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineConfig } from '../../runtime';
@@ -2017,6 +2018,79 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(create).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     model.assertComplete();
+  });
+
+  it('preserves frozen options and inherited filters while binding the run context', async () => {
+    const model = new ScriptedModel([[assistantMessage('Done')]]);
+    const agent = await createAgent(
+      {
+        pre_flight: {
+          guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }],
+        },
+      },
+      { model }
+    );
+    const filter = vi.fn(
+      ({ modelData }: import('@openai/agents').CallModelInputFilterArgs) => modelData
+    );
+    class Options {
+      context = { marker: 'App context' };
+      #filter = filter;
+      get callModelInputFilter() {
+        return this.#filter;
+      }
+    }
+    const options = Object.freeze(new Options());
+    const completed = await runner.run(agent, 'Hello', options);
+    expect(filter).toHaveBeenCalledOnce();
+    expect(completed.runContext.context).toBe(options.context);
+    model.assertComplete();
+  });
+
+  it('isolates a fresh CommonJS parent from an ESM child state with a CommonJS context', async () => {
+    const name = 'Inspect child history';
+    const inspect = vi.fn(
+      (_context: { getConversationHistory: () => unknown[] }, _text: string) => ({
+        tripwireTriggered: false,
+        info: {},
+      })
+    );
+    defaultSpecRegistry.register(name, inspect, name, 'text/plain', undefined, undefined, {
+      usesConversationHistory: true,
+    });
+    try {
+      const childModel = new ScriptedModel([[assistantMessage('Child result')]]);
+      const child = await createAgent(
+        { pre_flight: { guardrails: [{ name, config: {} }] } },
+        { model: childModel }
+      );
+      const childRunner = new EsmRunner({ tracingDisabled: true });
+      const delegate = tool({
+        name: 'delegate',
+        description: 'Ask a child',
+        parameters: z.object({}),
+        execute: async () => {
+          const childContext = new RunContext<unknown>({ guardrailLlm: {} });
+          const childState = new EsmRunState(childContext, user, child, 10);
+          await childRunner.run(child, childState);
+          return 'Done';
+        },
+      });
+      const model = new ScriptedModel([
+        [functionCall('delegate', {}, { callId: 'outer' })],
+        [assistantMessage('Done')],
+      ]);
+      const parent = new SdkAgent({ name: 'Parent', model, tools: [delegate] });
+      await runner.run(parent, 'private-parent-marker');
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(inspect.mock.calls[0][0].getConversationHistory()).toEqual([
+        expect.objectContaining({ role: 'user', content: user }),
+      ]);
+      model.assertComplete();
+      childModel.assertComplete();
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
   });
 
   it('isolates an ESM child judge from the resumed CommonJS parent', async () => {

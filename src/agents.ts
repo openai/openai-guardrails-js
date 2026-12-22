@@ -44,7 +44,7 @@ type ConversationSession = {
 
 interface AgentConversationContext {
   session: ConversationSession | null;
-  ownsContext: (context: unknown) => boolean;
+  runContext: object;
   resumedRun?: InstanceType<typeof RunResult>;
   fallbackConversation: NormalizedConversationEntry[] | null;
   cachedConversation: NormalizedConversationEntry[] | null;
@@ -80,7 +80,7 @@ function getConversationContext(agentContext: unknown): AgentConversationContext
     : fallbackConversationContext;
   // A nested ESM Runner can inherit the parent async store without going
   // through the CommonJS patch. Never read or update that parent's history.
-  return run?.ownsContext(agentContext) ? run : null;
+  return run && run.runContext === agentContext ? run : null;
 }
 
 function cloneEntries(
@@ -542,6 +542,18 @@ function resolveOutputText(agentOutput: unknown, secretFields?: SecretFields): s
   }
 }
 
+// The SDK both reads options directly and spreads their enumerable keys.
+// Preserve inherited getters and frozen options without changing the caller.
+function withRunContext(options: Record<string, unknown>, context: object) {
+  const descriptors = Object.getOwnPropertyDescriptors(options);
+  descriptors.context = { value: context, enumerable: true };
+  return new Proxy(Object.create(null, descriptors), {
+    get(_target, key) {
+      return key === 'context' ? context : Reflect.get(options, key);
+    },
+  });
+}
+
 let agentRunnerPatched = false;
 
 function ensureAgentRunnerPatch(): void {
@@ -577,17 +589,28 @@ function ensureAgentRunnerPatch(): void {
         fallbackConversation.length > 0 ? cloneEntries(fallbackConversation) : null;
 
       const resumedRun = input instanceof RunState ? new RunResult(input) : undefined;
+      // Match the SDK's context creation and pass the same instance through.
+      // A foreign Runner can reuse this module's RunContext class.
+      const supplied = resumedRun?.runContext ?? normalizedOptions.context;
+      const runContext =
+        resumedRun?.runContext ??
+        (supplied instanceof RunContext ? supplied : new RunContext(supplied));
       const context: AgentConversationContext = {
         session,
-        ownsContext: (candidate) =>
-          resumedRun ? candidate === resumedRun.runContext : candidate instanceof RunContext,
+        runContext,
         ...(resumedRun ? { resumedRun } : {}),
         fallbackConversation: normalizedFallback,
         cachedConversation: normalizedFallback,
       };
 
+      const runOptions =
+        resumedRun || supplied === runContext
+          ? normalizedOptions
+          : options
+            ? withRunContext(options, runContext)
+            : { context: runContext };
       return runWithConversationContext(context, () =>
-        originalRun.call(this, agent, input, normalizedOptions)
+        originalRun.call(this, agent, input, runOptions)
       );
     };
 
