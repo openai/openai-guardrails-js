@@ -24,29 +24,37 @@ if your application needs the full text.
 
 ## Checking text and tools
 
-The client checks complete text for each Chat choice separately. It checks
-assistant audio transcripts as a separate text field when present. These
-checks do not decode or validate the audio itself. For a protected stream
-with only a transcript, the summary uses that transcript as its text.
+The client checks assistant text or refusals for each Chat choice separately.
+For Responses it checks each distinct message, text part and the combined
+answer. This keeps commentary from hiding a match in the final answer.
+Assistant audio transcripts receive separate text checks. If a protected
+stream contains only a transcript, the summary uses that transcript as its text.
 
-The client assembles
-function arguments and custom tool inputs across events, including deprecated
-Chat function calls. Responses can repeat a value in several completion events.
-The client checks each distinct message and text part as well as the combined
-text. This keeps commentary from hiding a match in the final answer. Prompt
-Injection Detection receives the tool batch and conversation context once
-per choice. A namespaced Responses tool includes both `tool_namespace` and
-`tool_name` in that evidence. Conflicting message parts, item identities,
-tool namespaces or a mix of prose and refusal text cause an error before delivery.
+Responses plaintext reasoning summaries and reasoning text also go to the
+configured text checks, including remote checks. Each stays separate from the
+answer and from `accumulated_text`. The client excludes encrypted reasoning,
+binary audio and image data, and event metadata from these checks. Replayed
+events still carry the original data. Display only `response.output_text.delta`
+events when showing the answer.
 
-**Breaking change for Responses tools.** Protected streams now reject local
-shell, shell, patch, computer and client-executed tool search calls. This
-includes command and patch deltas, even when the stream has no final item.
-These actions and unsupported `tool_call` items raise `GuardrailExecutionError`
-even with suppressed tripwires. Use function or custom tools for actions that
-need streaming output checks. Validate tool inputs and authorize actions
-independently before running a tool. These checks cannot prevent tools from
-executing on the provider's servers.
+The client assembles function arguments and custom tool inputs across events,
+including deprecated Chat function calls. Prompt Injection Detection receives
+the tool batch and conversation context once per choice. A namespaced Responses
+tool includes both `tool_namespace` and `tool_name` in that evidence.
+Conflicting message parts, item identities, tool namespaces or a mix of prose
+and refusal text cause an error before delivery.
+
+**Breaking change for Responses tools.** Protected streams now reject MCP
+approval requests, shell and local shell calls, patch operations, computer
+actions, client-executed tool searches and unsupported `tool_call` items.
+This includes command and patch deltas even when the stream has no final
+item. These events raise `GuardrailExecutionError` even with suppressed
+tripwires. Use function or custom tools for actions that need streaming
+output checks. Validate tool inputs and authorize actions independently.
+
+These checks do not validate or prevent server-executed tools such as web
+search, code interpreter or remote MCP calls. Configure permissions and
+approval controls on the provider side before enabling those tools.
 
 By default, a failed output check raises before the first event. Pass `false`
 as the third argument to `GuardrailsOpenAI.create` or `GuardrailsAzureOpenAI.create`
@@ -83,8 +91,9 @@ for await (const event of stream) {
 Each stream allows up to 16,384 decoded events and 4 MiB of event JSON
 including metadata. Normalized input history has a separate 4 MiB limit and
 allows 500 entries. The client supports up to 16 Chat choices, 500 Responses
-output items, 128 Responses text parts and 128 function or custom calls across
-the stream. Use standard SDK events. Event envelopes such as those produced
+output items and 128 function or custom calls across the stream. The 128
+Responses text parts allowed per stream include message, reasoning summary
+and reasoning text parts. Use standard SDK events. Event envelopes such as those produced
 by `__synthesizeEventData: true` raise `GuardrailExecutionError`. Collection
 and validation have a shared five-minute deadline starting on first iteration.
 

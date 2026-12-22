@@ -78,18 +78,20 @@ async function processInput(
       stream: true,
     });
 
-    // Stream the assistant's output
-    let outputText = 'Assistant output: ';
-    console.log(outputText);
+    console.log('Assistant output: ');
 
     let responseIdToReturn: string | null = null;
     let lastChunk: unknown = null;
 
     for await (const chunk of stream) {
       lastChunk = chunk;
-      // Access streaming response exactly like native OpenAI API
-      if ('delta' in chunk && chunk.delta && typeof chunk.delta === 'string') {
-        outputText += chunk.delta;
+      // Other deltas can contain tool arguments, reasoning or encoded media.
+      if (
+        'type' in chunk &&
+        chunk.type === 'response.output_text.delta' &&
+        'delta' in chunk &&
+        typeof chunk.delta === 'string'
+      ) {
         process.stdout.write(chunk.delta);
       }
 

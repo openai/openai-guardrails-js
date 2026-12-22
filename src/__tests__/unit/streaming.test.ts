@@ -61,7 +61,12 @@ describe('guarded streaming', () => {
     const events = [
       { type: 'response.created', response: { output: [] } },
       delta('Hello'),
-      { type: 'response.reasoning_summary_text.delta', delta: 'reasoning' },
+      {
+        type: 'response.reasoning_summary_text.delta',
+        output_index: 1,
+        summary_index: 0,
+        delta: 'reasoning',
+      },
       delta(' world'),
       { type: 'response.output_text.done', text: 'Hello world' },
       {
@@ -73,6 +78,7 @@ describe('guarded streaming', () => {
               id: 'message_1',
               content: [{ type: 'output_text', text: 'Hello world' }],
             },
+            { type: 'reasoning', summary: [{ type: 'summary_text', text: 'reasoning' }] },
           ],
           output_text: 'Hello world',
         },
@@ -288,6 +294,22 @@ describe('guarded streaming', () => {
             type: 'output_text',
             text: String(i),
           })),
+        },
+      },
+    ],
+    [
+      'combined answer and reasoning parts',
+      {
+        type: 'response.completed',
+        response: {
+          output: [
+            { type: 'message', content: [{ type: 'output_text', text: 'answer' }] },
+            {
+              type: 'reasoning',
+              summary: Array(64).fill({ type: 'summary_text', text: 'summary' }),
+              content: Array(64).fill({ type: 'reasoning_text', text: 'content' }),
+            },
+          ],
         },
       },
     ],

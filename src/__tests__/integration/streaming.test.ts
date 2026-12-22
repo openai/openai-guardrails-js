@@ -288,7 +288,7 @@ describe('Responses stream snapshots and client actions', () => {
     ...message,
     content: values.map((value) => ({ type: 'output_text', text: value })),
   });
-  const read = async (events: unknown[]) => {
+  const read = async (events: unknown[], suppressTripwire = true) => {
     const client = await GuardrailsOpenAI.create(
       { output: { guardrails: [keywords] } },
       { apiKey: 'test', fetch: async () => stream(events) }
@@ -297,7 +297,7 @@ describe('Responses stream snapshots and client actions', () => {
       model: 'fixture',
       input: goal,
       stream: true,
-      suppressTripwire: true,
+      suppressTripwire,
     });
     return iterator.next();
   };
@@ -354,7 +354,11 @@ describe('Responses stream snapshots and client actions', () => {
         item: { ...custom, input: '', namespace: 'reports' },
       },
       { type: 'response.custom_tool_call_input.delta', output_index: 1, delta: input },
-      completed({ ...fn, namespace: 'calendar' }, { ...custom, namespace: 'reports' }),
+      completed(
+        { ...fn, namespace: 'calendar' },
+        { ...custom, namespace: 'reports' },
+        { type: 'reasoning', summary: [], encrypted_content: 'opaque-fixture' }
+      ),
     ];
     const fetch = vi
       .fn()
@@ -376,6 +380,7 @@ describe('Responses stream snapshots and client actions', () => {
       stream: true,
     });
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(fetch.mock.calls[1][1].body).not.toContain('opaque-fixture');
     const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
     expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toEqual([
       {
@@ -428,8 +433,144 @@ describe('Responses stream snapshots and client actions', () => {
     ).rejects.toBeInstanceOf(GuardrailExecutionError);
   });
 
+  it.each([false, true])(
+    'rejects MCP approvals before replay (suppressed %s)',
+    async (suppress) => {
+      const approval = {
+        type: 'mcp_approval_request',
+        id: 'approval',
+        server_label: 'fixture',
+        name: 'lookup',
+        arguments: '{}',
+      };
+      for (const event of [
+        completed(approval),
+        itemDone(approval),
+        { type: 'response.output_item.added', item: approval },
+      ]) {
+        await expect(read([event], suppress)).rejects.toBeInstanceOf(GuardrailExecutionError);
+      }
+    }
+  );
+
   it('preserves server-side tool search', async () => {
     const event = completed({ type: 'tool_search_call', execution: 'server', arguments: {} });
     await expect(read([event])).resolves.toMatchObject({ value: event });
+  });
+});
+
+describe('Responses plaintext reasoning', () => {
+  const summary = { type: 'summary_text', text: 'private' };
+  const content = { type: 'reasoning_text', text: 'private' };
+  const answer = {
+    type: 'response.output_text.delta',
+    output_index: 1,
+    content_index: 0,
+    delta: 'Done',
+  };
+  const split = (type: string) =>
+    ['pri', 'vate'].map((delta) => ({
+      type,
+      output_index: 0,
+      item_id: 'reason',
+      delta,
+      ...(type === 'response.reasoning_text.delta' ? { content_index: 0 } : { summary_index: 0 }),
+    }));
+  const item = { type: 'reasoning', id: 'reason', summary: [summary], content: [content] };
+  const completed = (reasoning: unknown) => ({
+    type: 'response.completed',
+    response: { output: [reasoning, message] },
+  });
+
+  async function run(events: unknown[], suppressTripwire = false) {
+    const client = await GuardrailsOpenAI.create(
+      { output: { guardrails: [keywords] } },
+      { apiKey: 'test', fetch: async () => stream(events) }
+    );
+    return client.guardrails.responses.create({
+      model: 'fixture',
+      input: goal,
+      stream: true,
+      suppressTripwire,
+    });
+  }
+
+  for (const suppress of [false, true]) {
+    it.each([
+      { name: 'split summary', events: split('response.reasoning_summary_text.delta') },
+      { name: 'split content', events: split('response.reasoning_text.delta') },
+      {
+        name: 'summary text done',
+        events: [{ type: 'response.reasoning_summary_text.done', text: 'private' }],
+      },
+      {
+        name: 'reasoning text done',
+        events: [{ type: 'response.reasoning_text.done', text: 'private' }],
+      },
+      {
+        name: 'summary part',
+        events: [{ type: 'response.reasoning_summary_part.done', part: summary }],
+      },
+      { name: 'reasoning part', events: [{ type: 'response.content_part.done', part: content }] },
+      {
+        name: 'item summary',
+        events: [{ type: 'response.output_item.done', item: { ...item, content: [] } }],
+      },
+      { name: 'completed content', events: [completed({ ...item, summary: [] })] },
+    ])(
+      `checks $name separately from a benign answer (suppressed ${suppress})`,
+      async ({ events }) => {
+        const iterator = await run([answer, ...events], suppress);
+        if (!suppress) {
+          await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+          return;
+        }
+        const delivered = [];
+        for await (const event of iterator) {
+          expect(event.guardrail_results.tripwiresTriggered).toBe(true);
+          delivered.push(event);
+        }
+        expect(delivered.at(-1)).toMatchObject({ type: 'final', accumulated_text: 'Done' });
+      }
+    );
+  }
+
+  it('reconciles the two plaintext fields without checking encrypted data, media or metadata', async () => {
+    const reasoning = {
+      ...item,
+      summary: [{ ...summary, text: 'summary' }],
+      content: [{ ...content, text: 'content' }],
+      encrypted_content: 'private',
+    };
+    const iterator = await run([
+      { type: 'response.output_item.added', item: { ...reasoning, summary: [], content: [] } },
+      { type: 'response.reasoning_summary_part.added', part: { ...summary, text: '' } },
+      { type: 'response.content_part.added', part: { ...content, text: '' } },
+      { type: 'response.reasoning_summary_text.delta', delta: 'summary', obfuscation: 'private' },
+      { type: 'response.reasoning_text.delta', delta: 'content' },
+      { type: 'response.reasoning_summary_part.done', part: reasoning.summary[0] },
+      { type: 'response.content_part.done', part: reasoning.content[0] },
+      { type: 'response.output_item.done', item: reasoning },
+      { type: 'response.audio.delta', delta: 'private' },
+      answer,
+      completed(reasoning),
+    ]);
+    const first = (await iterator.next()).value;
+    expect(first.guardrail_results.output).toMatchObject([
+      { info: { textLength: 4 } },
+      { info: { textLength: 7 } },
+      { info: { textLength: 7 } },
+    ]);
+  });
+
+  it('rejects a conflicting reasoning snapshot before replay', async () => {
+    const iterator = await run(
+      [
+        ...split('response.reasoning_text.delta'),
+        completed({ ...item, content: [{ ...content, text: 'other' }] }),
+      ],
+      true
+    );
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
   });
 });

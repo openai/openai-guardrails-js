@@ -5,12 +5,16 @@ import type { NormalizedConversationEntry } from './utils/conversation';
 type ChatChunk = OpenAI.Chat.Completions.ChatCompletionChunk;
 type ResponseEvent = OpenAI.Responses.ResponseStreamEvent;
 type ToolType = 'function_call' | 'custom_tool_call';
+type TextPart =
+  | OpenAI.Responses.ResponseContentPartAddedEvent['part']
+  | OpenAI.Responses.ResponseReasoningSummaryPartAddedEvent['part'];
 
 const MAX_CHOICES = 16;
 const MAX_CALLS = 128;
 const MAX_TEXT_PARTS = 128;
 const MAX_RESPONSE_ITEMS = 500;
 const UNSUPPORTED_ACTIONS = [
+  'mcp_approval_request',
   'local_shell_call',
   'shell_call',
   'apply_patch_call',
@@ -97,18 +101,48 @@ class Tool {
   }
 }
 
-type Message = { parts: Map<number, Field>; complete: boolean };
+class TextParts {
+  readonly type = 'message';
+  readonly parts = new Map<number, Field>();
+  complete = false;
+
+  // A whole-word or anchored match can disappear when distinct parts
+  // or messages (e.g. commentary and final answer) are joined.
+  collect(fields: Set<string>) {
+    const parts = ordered(this.parts).map(([index, part], i) => {
+      if (index !== i) invalid();
+      return part.value;
+    });
+    const content = parts.join('');
+    fields.add(content);
+    for (const part of parts) fields.add(part);
+    return content;
+  }
+}
+
+class Reasoning {
+  readonly type = 'reasoning';
+  readonly summary = new TextParts();
+  readonly content = new TextParts();
+}
 
 class Choice {
   readonly transcript = new Field();
-  readonly items = new Map<number, Message | Tool>();
+  readonly items = new Map<number, TextParts | Reasoning | Tool>();
 
   private refusal: boolean | undefined;
   private textPartCount = 0;
 
-  message(index: number): Message {
-    const message = this.items.get(index) ?? { parts: new Map<number, Field>(), complete: false };
-    if (message instanceof Tool) invalid();
+  reasoning(index: number) {
+    const item = this.items.get(index) ?? new Reasoning();
+    if (!(item instanceof Reasoning)) invalid();
+    this.items.set(index, item);
+    return item;
+  }
+
+  message(index: number) {
+    const message = this.items.get(index) ?? new TextParts();
+    if (!(message instanceof TextParts)) invalid();
     this.items.set(index, message);
     return message;
   }
@@ -119,7 +153,10 @@ class Choice {
       if (this.refusal !== undefined && this.refusal !== refusal) invalid();
       this.refusal = refusal;
     }
-    const message = this.message(index);
+    this.addPart(this.message(index), part, value, snapshot, index >= 0 ? refusal : undefined);
+  }
+
+  addPart(message: TextParts, part: number, value: string, snapshot = false, refusal?: boolean) {
     let field = message.parts.get(part);
     if (!field) {
       if (message.complete) invalid();
@@ -129,7 +166,7 @@ class Choice {
       field = new Field(refusal);
       message.parts.set(part, field);
     }
-    if (index >= 0 && field.refusal !== refusal) invalid();
+    if (refusal !== undefined && field.refusal !== refusal) invalid();
     field.add(value, snapshot);
   }
 
@@ -138,6 +175,8 @@ class Choice {
     const callIds = new Set<string>();
     const textFields = new Set<string>();
     let text = '';
+    let summary = '';
+    let reasoning = '';
     for (const [, item] of ordered(this.items)) {
       if (item instanceof Tool) {
         if (item.id) {
@@ -145,20 +184,19 @@ class Choice {
           callIds.add(item.id);
         }
         entries.push(item.entry());
+      } else if (item instanceof Reasoning) {
+        // Check only plaintext fields, separately from the assistant's
+        // answer. Keep them out of history and accumulated_text.
+        if (item.summary.parts.size) summary += item.summary.collect(textFields);
+        if (item.content.parts.size) reasoning += item.content.collect(textFields);
       } else {
-        // A whole-word or anchored match can disappear when distinct
-        // parts or messages (e.g. commentary and final answer) are joined.
-        const parts = ordered(item.parts).map(([index, part], i) => {
-          if (index !== i) invalid();
-          return part.value;
-        });
-        const content = parts.join('');
-        textFields.add(content);
-        for (const part of parts) textFields.add(part);
+        const content = item.collect(textFields);
         text += content;
         entries.push({ role: 'assistant', content });
       }
     }
+    if (summary) textFields.add(summary);
+    if (reasoning) textFields.add(reasoning);
     textFields.delete(text);
     return { text, entries, textFields: [...textFields], transcript: this.transcript.value };
   }
@@ -243,16 +281,46 @@ export class StreamOutput {
     return key;
   }
 
-  private part(
-    choice: Choice,
-    index: number,
-    partIndex: number,
-    part: OpenAI.Responses.ResponseContentPartAddedEvent['part'],
-    done: boolean
-  ) {
-    if (part.type === 'reasoning_text') return;
+  private part(choice: Choice, index: number, partIndex: number, part: TextPart, done: boolean) {
+    if (part.type === 'summary_text' || part.type === 'reasoning_text') {
+      const item = choice.reasoning(index);
+      const target = part.type === 'summary_text' ? item.summary : item.content;
+      choice.addPart(target, partIndex, part.text, done || !!part.text);
+      return;
+    }
+    if (part.type !== 'output_text' && part.type !== 'refusal') invalid();
     const text = part.type === 'refusal' ? part.refusal : part.text;
     choice.textPart(index, partIndex, text, part.type === 'refusal', done || !!text);
+  }
+
+  private snapshot(
+    choice: Choice,
+    index: number,
+    target: TextParts,
+    kind: 'message' | 'summary_text' | 'reasoning_text',
+    parts: TextPart[],
+    done: boolean
+  ) {
+    if (!Array.isArray(parts)) invalid();
+    // Empty added items are placeholders. Once an item carries text,
+    // snapshots must agree on the full set of parts, including empty ones.
+    const complete =
+      done ||
+      target.complete ||
+      parts.some((part) => (part.type === 'refusal' ? part.refusal : part.text));
+    for (const [i, part] of parts.entries()) {
+      if (
+        kind === 'message'
+          ? part.type !== 'output_text' && part.type !== 'refusal'
+          : part.type !== kind
+      )
+        invalid();
+      this.part(choice, index, i, part, complete);
+    }
+    if (complete) {
+      if (target.parts.size !== parts.length) invalid();
+      target.complete = true;
+    }
   }
 
   private item(
@@ -265,22 +333,13 @@ export class StreamOutput {
     if (this.itemTypes.has(key) && this.itemTypes.get(key) !== item.type) invalid();
     this.itemTypes.set(key, item.type);
     if (item.type === 'message') {
-      const message = choice.message(key);
-      if (!Array.isArray(item.content)) invalid();
-      // Empty added items are placeholders. Once a message carries text,
-      // snapshots must agree on the full set of parts, including empty ones.
-      const complete =
-        done ||
-        message.complete ||
-        item.content.some((part) => (part.type === 'output_text' ? part.text : part.refusal));
-      for (const [i, part] of item.content.entries()) {
-        if (part.type !== 'output_text' && part.type !== 'refusal') invalid();
-        this.part(choice, key, i, part, complete);
-      }
-      if (complete) {
-        if (message.parts.size !== item.content.length) invalid();
-        message.complete = true;
-      }
+      this.snapshot(choice, key, choice.message(key), 'message', item.content, done);
+    } else if (item.type === 'reasoning') {
+      const reasoning = choice.reasoning(key);
+      if (item.summary != null)
+        this.snapshot(choice, key, reasoning.summary, 'summary_text', item.summary, done);
+      if (item.content != null)
+        this.snapshot(choice, key, reasoning.content, 'reasoning_text', item.content, done);
     } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
       const tool = this.tool(choice, key);
       tool.setNamespace(item.namespace);
@@ -334,6 +393,33 @@ export class StreamOutput {
         break;
       case 'response.audio.transcript.done':
         choice.transcript.add(choice.transcript.value, true);
+        break;
+      case 'response.reasoning_summary_part.added':
+      case 'response.reasoning_summary_part.done':
+        this.part(
+          choice,
+          index,
+          position(event.summary_index),
+          event.part,
+          event.type === 'response.reasoning_summary_part.done'
+        );
+        break;
+      case 'response.reasoning_summary_text.delta':
+        choice.addPart(choice.reasoning(index).summary, position(event.summary_index), event.delta);
+        break;
+      case 'response.reasoning_summary_text.done':
+        choice.addPart(
+          choice.reasoning(index).summary,
+          position(event.summary_index),
+          event.text,
+          true
+        );
+        break;
+      case 'response.reasoning_text.delta':
+        choice.addPart(choice.reasoning(index).content, part, event.delta);
+        break;
+      case 'response.reasoning_text.done':
+        choice.addPart(choice.reasoning(index).content, part, event.text, true);
         break;
       case 'response.output_text.delta':
       case 'response.refusal.delta':
@@ -391,7 +477,7 @@ export class StreamOutput {
     for (const [index, item] of this.choices.get(0)?.items ?? []) {
       if (this.outputLength !== undefined && index >= this.outputLength) invalid();
       const type = this.itemTypes.get(index);
-      if (type && type !== (item instanceof Tool ? item.type : 'message')) invalid();
+      if (type && type !== item.type) invalid();
     }
     const choices = ordered(this.choices).map(([index, choice]) => ({ index, ...choice.finish() }));
     const first = choices[0];
