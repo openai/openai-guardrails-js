@@ -33,7 +33,9 @@ read access to those items. Use one handle per request. Pass the input in
 `create` parameters and avoid request body overrides.
 
 Use a dedicated client or `withOptions()` for each project. For stored history,
-set headers, query defaults and transport routing on the client. Per-request
+set headers, query defaults and transport routing on the client. You can still
+pass `X-Client-Request-Id`, `X-Request-Id`, `traceparent` and `tracestate`
+on individual requests. Per-request
 overrides of those options, path or method are rejected so retrieved content
 cannot cross from a different project into the configured guardrail judge.
 

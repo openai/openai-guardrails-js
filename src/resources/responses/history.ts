@@ -13,23 +13,27 @@ type HistorySource = { conversation: string } | { previous: string };
 
 const item = z
   .looseObject({ type: z.string().optional(), role: z.string().optional() })
-  .refine((value) => value.type || value.role)
-  .transform((value) => {
-    // Image/file identifiers and URLs are not user instructions. The general
-    // conversation normalizer stringifies unknown objects, so extract text here.
-    if (value.role === 'user') {
-      const content = value.content;
-      if (Array.isArray(content)) {
-        value.content = content
+  .refine((value) => value.type || value.role);
+
+// Only text parts can supply a goal. In particular, an image-only user entry
+// must neither become the goal nor hide the preceding tool result.
+export function textHistory(
+  items: ReadonlyArray<{ role?: string | undefined; content?: unknown }>
+) {
+  return items.flatMap((entry) => {
+    if (entry.role !== 'user') return [entry];
+    const value = entry.content;
+    const content = Array.isArray(value)
+      ? value
           .filter((part) => ContentUtils.isText(part) && typeof part.text === 'string')
           .map((part) => part.text)
-          .join(' ');
-      } else if (typeof content !== 'string') {
-        throw unavailable();
-      }
-    }
-    return value;
+          .join(' ')
+      : value;
+    if (typeof content !== 'string') throw unavailable();
+    return content.trim() ? [{ ...entry, content }] : [];
   });
+}
+
 // Reject an oversized collection before allocating validation results for each item.
 function items(limit: number) {
   return z
@@ -97,7 +101,7 @@ async function collect(
     signal,
   };
   const budget = { remaining: MAX_BYTES };
-  const entries: unknown[] = [];
+  const entries: z.infer<typeof item>[] = [];
   const cursors = new Set<string>();
   let after: string | undefined;
   for (let i = 0; i < MAX_PAGES; i++) {
@@ -114,7 +118,9 @@ async function collect(
         : client.responses.inputItems.list(id, query, request);
     const data = page.parse(await readBody(await list.asResponse(), budget, signal));
     const last = data.data[data.data.length - 1]?.id;
+    const cursor = data.last_id ?? last;
     if (
+      (typeof cursor === 'string' && cursors.has(cursor)) ||
       (after && !data.data.length) ||
       (data.last_id != null && last != null && data.last_id !== last)
     ) {
@@ -134,16 +140,9 @@ async function collect(
         }
         entries.push(...saved.output);
       }
-      return normalizeConversation(entries);
+      return normalizeConversation(textHistory(entries));
     }
-    const cursor = data.last_id ?? last;
-    if (
-      !data.data.length ||
-      typeof cursor !== 'string' ||
-      !cursor ||
-      cursors.has(cursor) ||
-      entries.length === MAX_ITEMS
-    )
+    if (!data.data.length || typeof cursor !== 'string' || !cursor || entries.length === MAX_ITEMS)
       throw unavailable();
     cursors.add(cursor);
     after = cursor;
@@ -156,20 +155,6 @@ export async function loadResponseHistory(
   source: HistorySource,
   options: OpenAI.RequestOptions = {}
 ) {
-  // The guardrail judge uses the client's configured authority. Per-request
-  // overrides on create cannot safely be forwarded to an independent judge.
-  if (
-    options.headers != null ||
-    options.query != null ||
-    options.fetchOptions != null ||
-    options.defaultBaseURL !== undefined ||
-    options.path !== undefined ||
-    options.method !== undefined
-  ) {
-    throw new GuardrailExecutionError(
-      'Configure routing and credentials on the client for stored Responses history'
-    );
-  }
   const controller = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([controller.signal, options.signal])
@@ -191,4 +176,26 @@ export async function loadResponseHistory(
     clearTimeout(timeout);
     controller.abort();
   }
+}
+
+// The judge uses the client's configured authority. A gateway can route by
+// arbitrary headers or query fields. Keep trace headers for the model request,
+// and require tenant routing to be configured consistently on the client.
+export function historyRequestOptions(options: OpenAI.RequestOptions): OpenAI.RequestOptions {
+  const { headers, query, fetchOptions, ...rest } = options;
+  const trace = new Headers((headers ?? {}) as ConstructorParameters<typeof Headers>[0]);
+  const allowed = new Set(['x-client-request-id', 'x-request-id', 'traceparent', 'tracestate']);
+  if (
+    Array.from(trace.keys()).some((name) => !allowed.has(name)) ||
+    Object.keys(query ?? {}).length ||
+    Object.keys(fetchOptions ?? {}).length ||
+    rest.defaultBaseURL !== undefined ||
+    rest.path !== undefined ||
+    rest.method !== undefined
+  ) {
+    throw new GuardrailExecutionError(
+      'Configure routing and credentials on the client for stored Responses history'
+    );
+  }
+  return { ...rest, headers: trace };
 }

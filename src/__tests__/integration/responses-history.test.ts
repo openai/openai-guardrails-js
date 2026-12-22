@@ -106,9 +106,10 @@ describe('Responses history', () => {
       .withOptions({ project: 'my-project' })
       .responses.create(
         { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
-        { timeout: 3000 }
+        { timeout: 3000, headers: { 'X-Client-Request-Id': 'trace' }, query: {}, fetchOptions: {} }
       );
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe('trace');
     expect(dispatch).toHaveBeenCalledWith(
       expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
     );
@@ -212,6 +213,59 @@ describe('Responses history', () => {
       client.responses.create({ ...continuation, conversation: 'conv' }, options)
     ).rejects.toThrow(GuardrailExecutionError);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([{ conversation: 'conv' }, { previous_response_id: 'resp' }])(
+    'rejects a repeated final page for %o',
+    async (source) => {
+      const { client, judge, dispatch } = await setup((url) =>
+        url.pathname.endsWith('/resp')
+          ? json({ id: 'resp', output: [] })
+          : page([goal], !url.searchParams.has('after'), goal.id)
+      );
+      await expect(client.responses.create({ ...continuation, ...source })).rejects.toThrow(
+        GuardrailExecutionError
+      );
+      expect(judge).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+  );
+
+  const image = { type: 'input_image' as const, file_id: 'private', detail: 'auto' as const };
+  const mediaOnly = { role: 'user' as const, content: [image] };
+  it.each(
+    [
+      [mediaOnly, result],
+      [result, mediaOnly],
+      [{ type: 'tool_search_output' as const, call_id: 'c1', tools: [] }],
+    ].map((input) => ({ input }))
+  )('requires real user text for tool results', async ({ input }) => {
+    const { client, judge, dispatch } = await setup(() => page([]));
+    await expect(
+      client.responses.create({ model: 'test', conversation: 'conv', input })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(judge).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps media in the model request but excludes it from the current user goal', async () => {
+    const { client, judge, dispatch } = await setup(() => page([]));
+    const input = [
+      {
+        role: 'user' as const,
+        content: [image, { type: 'input_text' as const, text: 'Look up a train' }],
+      },
+      result,
+    ];
+    await client.guardrails.responses.create({
+      model: 'test',
+      input: input as unknown as import('../../types').Message[],
+      conversation: 'conv',
+      suppressTripwire: true,
+    });
+    expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+    expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ input }));
   });
 
   it('keeps one byte budget across pages and cancels a response that is still streaming', async () => {

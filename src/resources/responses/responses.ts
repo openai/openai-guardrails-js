@@ -7,7 +7,7 @@ import { GuardrailExecutionError } from '../../exceptions';
 import type { Message } from '../../types';
 import { mergeConversationWithItems } from '../../utils/conversation';
 import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../../utils/safety-identifier';
-import { loadResponseHistory } from './history';
+import { historyRequestOptions, loadResponseHistory, textHistory } from './history';
 
 /**
  * Responses API with guardrails.
@@ -94,9 +94,12 @@ export class Responses {
     if (needsHistory && conversation && typeof conversation === 'object') {
       kwargs.conversation = { id: conversationId ?? '' };
     }
+    if (needsHistory && source && options) options = historyRequestOptions(options);
     const priorHistory =
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
-    const currentTurn = this.client.normalizeConversationHistory(input);
+    const currentTurn = this.client.normalizeConversationHistory(
+      needsHistory && source && Array.isArray(input) ? textHistory(input) : input
+    );
     const normalizedConversation =
       priorHistory.length > 0 ? mergeConversationWithItems(priorHistory, currentTurn) : currentTurn;
 
@@ -107,7 +110,7 @@ export class Responses {
         (entry) =>
           entry.role === 'tool' ||
           entry.type === 'tool_result' ||
-          entry.type?.endsWith('_call_output') ||
+          entry.type?.endsWith('_output') ||
           entry.type?.endsWith('_call')
       ) &&
       !normalizedConversation.some((entry) => entry.role === 'user' && entry.content?.trim())
