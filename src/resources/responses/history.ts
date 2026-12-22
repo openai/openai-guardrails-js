@@ -183,12 +183,30 @@ export async function loadResponseHistory(
 // and require tenant routing to be configured consistently on the client.
 export function historyRequestOptions(options: OpenAI.RequestOptions): OpenAI.RequestOptions {
   const { headers, query, fetchOptions, ...rest } = options;
-  const trace = new Headers((headers ?? {}) as ConstructorParameters<typeof Headers>[0]);
+  // Preserve SDK header records and tuples. A null value clears a default,
+  // whereas undefined leaves it alone. Converting either to a string changes it.
+  const trace = headers instanceof Headers ? new Headers(headers) : structuredClone(headers);
+  const names =
+    trace instanceof Headers
+      ? [...trace.keys()]
+      : Array.isArray(trace)
+        ? trace.map((pair) => pair[0])
+        : Object.keys(trace ?? {});
+  const transport = { ...fetchOptions };
+  const safeOptions = new Set([
+    'cache',
+    'keepalive',
+    'priority',
+    'integrity',
+    'referrerPolicy',
+    'duplex',
+    'highWaterMark',
+  ]);
   const allowed = new Set(['x-client-request-id', 'x-request-id', 'traceparent', 'tracestate']);
   if (
-    Array.from(trace.keys()).some((name) => !allowed.has(name)) ||
+    names.some((name) => typeof name !== 'string' || !allowed.has(name.toLowerCase())) ||
     Object.keys(query ?? {}).length ||
-    Object.keys(fetchOptions ?? {}).length ||
+    Object.keys(transport).some((key) => !safeOptions.has(key)) ||
     rest.defaultBaseURL !== undefined ||
     rest.path !== undefined ||
     rest.method !== undefined
@@ -197,5 +215,5 @@ export function historyRequestOptions(options: OpenAI.RequestOptions): OpenAI.Re
       'Configure routing and credentials on the client for stored Responses history'
     );
   }
-  return { ...rest, headers: trace };
+  return { ...rest, headers: trace, ...(fetchOptions ? { fetchOptions: transport } : {}) };
 }

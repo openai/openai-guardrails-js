@@ -116,6 +116,28 @@ describe('Responses history', () => {
     expect(new Headers(fetch.mock.calls[1][1].headers).get('openai-project')).toBe('my-project');
   });
 
+  it.each([null, undefined])('preserves SDK tracing header semantics for %s', async (value) => {
+    const { client, fetch } = await setup(() => page([]));
+    const scoped = client.withOptions({ defaultHeaders: { 'X-Client-Request-Id': 'initial' } });
+    await scoped.responses.create(
+      { model: 'test', input: 'Hello', conversation: 'conv' },
+      { headers: { 'X-Client-Request-Id': value }, fetchOptions: { cache: 'no-store' } }
+    );
+    expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe(
+      value === null ? null : 'initial'
+    );
+    expect(fetch.mock.calls[1][1].cache).toBe('no-store');
+  });
+
+  it('prevents a continuation with stored tool activity and no text goal', async () => {
+    const { client, dispatch, judge } = await setup(() => page([call, result]));
+    await expect(
+      client.responses.create({ model: 'test', conversation: 'conv', input: [] })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(judge).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('does not read remote history when no configured check consumes it', async () => {
     const { client, fetch, dispatch } = await setup(() => json({}), false);
     await client.responses.create({ ...continuation, previous_response_id: 'resp1' });

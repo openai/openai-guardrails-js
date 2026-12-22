@@ -106,7 +106,7 @@ export class Responses {
     if (
       needsHistory &&
       source &&
-      currentTurn.some(
+      normalizedConversation.some(
         (entry) =>
           entry.role === 'tool' ||
           entry.type === 'tool_result' ||
