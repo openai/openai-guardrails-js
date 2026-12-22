@@ -497,7 +497,12 @@ function resolveOutputText(agentOutput: unknown): string | undefined {
     if (!jsonOutput.safeParse(agentOutput).success) return undefined;
     // Snapshot the original enumerable fields, including "__proto__". The
     // clone omits non-enumerable toJSON methods that could hide siblings.
-    return JSON.stringify(structuredClone(agentOutput));
+    return JSON.stringify(structuredClone(agentOutput), function (key, value) {
+      // Zod skips __proto__ in records. Read that field from the snapshot
+      // since the replacer's value may already be the result of toJSON().
+      if (key === '__proto__') jsonOutput.parse(this[key]);
+      return value;
+    });
   } catch {
     return undefined;
   }
@@ -749,7 +754,7 @@ function toolOutputText(output: unknown): string {
   const { toSmartString } =
     require('@openai/agents/utils') as typeof import('@openai/agents/utils');
   const rendered = toSmartString(output) ?? '';
-  const additional: string[] = [];
+  const textParts: string[] = [];
   for (const item of Array.isArray(output) ? output : [output]) {
     if (
       item &&
@@ -759,10 +764,12 @@ function toolOutputText(output: unknown): string {
       'text' in item
     ) {
       const text = item.text;
-      if (typeof text === 'string' && !rendered.includes(text)) additional.push(text);
+      if (typeof text === 'string') textParts.push(text);
     }
   }
-  return additional.length ? [rendered, ...additional].join('\n') : rendered;
+  // Chat Completions concatenates tool text parts without a separator.
+  const joined = textParts.join('');
+  return joined && !rendered.includes(joined) ? `${rendered}\n${joined}` : rendered;
 }
 
 function guardFunctionTools(

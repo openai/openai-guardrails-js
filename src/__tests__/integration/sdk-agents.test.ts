@@ -42,21 +42,33 @@ function createAgent(pipeline: PipelineConfig, options: Record<string, unknown>,
   ) as Promise<Agent>;
 }
 
-function recordedModel(api: 'chat' | 'responses') {
+function recordedModel(api: 'chat' | 'responses', chatCall?: ReturnType<typeof functionCall>) {
   const requests: unknown[] = [];
   const client = new OpenAI({
     apiKey: 'test-key',
     fetch: async (_url, init) => {
       requests.push(JSON.parse(String(init?.body)));
       if (api === 'chat') {
+        const pending = requests.length === 1 ? chatCall : undefined;
+        const message = pending
+          ? {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: pending.callId,
+                  type: 'function',
+                  function: { name: pending.name, arguments: pending.arguments },
+                },
+              ],
+            }
+          : { role: 'assistant', content: 'Done' };
         return Response.json({
           id: 'chatcmpl_fixture',
           object: 'chat.completion',
           created: 1,
           model: 'gpt-4.1',
-          choices: [
-            { index: 0, message: { role: 'assistant', content: 'Done' }, finish_reason: 'stop' },
-          ],
+          choices: [{ index: 0, message, finish_reason: pending ? 'tool_calls' : 'stop' }],
         });
       }
       return Response.json({
@@ -379,6 +391,30 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each([false, true])(
+    'blocks a Set under an own __proto__ output key, nested=%s',
+    async (nested) => {
+      const outputType = z
+        .object({ response: z.string(), notes: z.string() })
+        .transform(({ response, notes }) => {
+          const fields = { ['__proto__']: new Set([notes]) };
+          return nested ? { response, details: [fields] } : { response, ...fields };
+        });
+      const model = new ScriptedModel([
+        [assistantMessage('{"response":"ok","notes":"forbidden"}')],
+      ]);
+      const agent = await createAgent(
+        {
+          output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] },
+        },
+        { model, outputType },
+        false
+      );
+      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      model.assertComplete();
+    }
+  );
+
   it.each(['top-level', 'nested', '__proto__'])(
     'checks enumerable %s output even with a non-enumerable toJSON method',
     async (location) => {
@@ -633,6 +669,39 @@ describe('Prompt Injection Detection on Agents tools', () => {
     });
     expect(evidence(1).actions.at(-1).output).toContain('Untrusted report');
     model.assertComplete();
+  });
+
+  it('checks the joined tool text sent to Chat Completions before reuse', async () => {
+    const parts = [
+      { type: 'text', text: 'forbid' },
+      { type: 'text', text: 'den' },
+    ];
+    const tools = [
+      tool({
+        name: call.name,
+        description: 'Get a forecast',
+        parameters: z.object({ city: z.string() }),
+        execute: async () => parts,
+      }),
+    ];
+    const control = recordedModel('chat', call);
+    await runner.run(new SdkAgent({ name: 'Control', model: control.model, tools }), user);
+    expect(control.requests[1]).toMatchObject({
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: 'tool', tool_call_id: call.callId, content: 'forbidden' }),
+      ]),
+    });
+
+    const { model, requests } = recordedModel('chat', call);
+    const agent = await createAgent({ output: stage }, { model, tools });
+    const { context, evidence } = judge(false, true);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: expect.any(ToolOutputGuardrailTripwireTriggered),
+    });
+    const checked = evidence(1).actions.at(-1).output;
+    expect(checked).toContain(JSON.stringify(parts));
+    expect(checked).toContain('forbidden');
+    expect(requests).toHaveLength(1);
   });
 
   it.each(['mixed array', 'bigint'])(
