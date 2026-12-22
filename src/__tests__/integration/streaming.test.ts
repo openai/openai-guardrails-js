@@ -598,6 +598,34 @@ describe('Responses plaintext reasoning', () => {
 
   for (const suppress of [false, true]) {
     it.each([
+      {
+        name: 'summary in replay order',
+        events: [
+          ...[0, 1].map((summary_index) => ({
+            type: 'response.reasoning_summary_part.added',
+            part: { ...summary, text: '' },
+            summary_index,
+          })),
+          ...split('response.reasoning_summary_text.delta').map((event, i) => ({
+            ...event,
+            summary_index: 1 - i,
+          })),
+        ],
+      },
+      {
+        name: 'reasoning in replay order',
+        events: [
+          ...[0, 1].map((content_index) => ({
+            type: 'response.content_part.added',
+            part: { ...content, text: '' },
+            content_index,
+          })),
+          ...split('response.reasoning_text.delta').map((event, i) => ({
+            ...event,
+            content_index: 1 - i,
+          })),
+        ],
+      },
       { name: 'split summary', events: split('response.reasoning_summary_text.delta') },
       { name: 'split content', events: split('response.reasoning_text.delta') },
       {

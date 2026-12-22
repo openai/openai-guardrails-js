@@ -31,7 +31,8 @@ Assistant audio transcripts receive separate text checks. If a protected
 stream contains only a transcript, the summary uses that transcript as its text.
 
 Responses plaintext reasoning summaries and reasoning text also go to the
-configured text checks, including remote checks. Each stays separate from the
+configured text checks, including remote checks. The client checks both replay
+order and part order when they differ. Each stays separate from the
 answer and from `accumulated_text`. The client excludes encrypted reasoning,
 binary audio and image data, and event metadata from these checks. Replayed
 events still carry the original data. Display only `response.output_text.delta`

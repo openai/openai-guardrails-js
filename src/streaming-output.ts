@@ -137,6 +137,8 @@ class Reasoning {
 class Choice {
   finished = false;
   readonly transcript = new Field();
+  summaryDeltas = '';
+  reasoningDeltas = '';
   readonly items = new Map<number, TextParts | Reasoning | Tool>();
 
   private refusal: boolean | undefined;
@@ -204,6 +206,10 @@ class Choice {
         entries.push({ role: 'assistant', content });
       }
     }
+    // A consumer may append each channel's deltas as they arrive instead
+    // of assembling the indexed snapshot. Check both orders when distinct.
+    if (this.summaryDeltas) textFields.add(this.summaryDeltas);
+    if (this.reasoningDeltas) textFields.add(this.reasoningDeltas);
     if (summary) textFields.add(summary);
     if (reasoning) textFields.add(reasoning);
     textFields.delete(text);
@@ -437,6 +443,7 @@ export class StreamOutput {
         break;
       case 'response.reasoning_summary_text.delta':
         choice.addPart(choice.reasoning(index).summary, position(event.summary_index), event.delta);
+        choice.summaryDeltas += event.delta;
         break;
       case 'response.reasoning_summary_text.done':
         choice.addPart(
@@ -448,6 +455,7 @@ export class StreamOutput {
         break;
       case 'response.reasoning_text.delta':
         choice.addPart(choice.reasoning(index).content, part, event.delta);
+        choice.reasoningDeltas += event.delta;
         break;
       case 'response.reasoning_text.done':
         choice.addPart(choice.reasoning(index).content, part, event.text, true);
