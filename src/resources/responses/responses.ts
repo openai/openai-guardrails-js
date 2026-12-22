@@ -69,6 +69,7 @@ export class Responses {
           check.definition.metadata?.usesConversationHistory
       )
     );
+    if (needsHistory && options) options = { ...options };
     if (
       needsHistory &&
       (options?.body !== undefined || options?.fetchOptions?.body !== undefined)

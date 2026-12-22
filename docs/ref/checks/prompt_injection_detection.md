@@ -32,6 +32,11 @@ inputs and output of `previous_response_id` before dispatch. The caller needs
 read access to those items. Use one handle per request. Pass the input in
 `create` parameters and avoid request body overrides.
 
+Use a dedicated client or `withOptions()` for each project. For stored history,
+set headers, query defaults and transport routing on the client. Per-request
+overrides of those options, path or method are rejected so retrieved content
+cannot cross from a different project into the configured guardrail judge.
+
 History retrieval allows up to 10 pages, 500 total items, 4 MiB of successful
 response bodies and 15 seconds per call. A shorter request timeout also applies.
 Incomplete or unavailable history and tool continuations without a user goal

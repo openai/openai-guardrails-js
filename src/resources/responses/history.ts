@@ -1,6 +1,7 @@
 import type { OpenAI } from 'openai';
 import { z } from 'zod';
 import { GuardrailExecutionError } from '../../exceptions';
+import { ContentUtils } from '../../utils/content';
 import { normalizeConversation } from '../../utils/conversation';
 
 const MAX_PAGES = 10;
@@ -12,7 +13,23 @@ type HistorySource = { conversation: string } | { previous: string };
 
 const item = z
   .looseObject({ type: z.string().optional(), role: z.string().optional() })
-  .refine((value) => value.type || value.role);
+  .refine((value) => value.type || value.role)
+  .transform((value) => {
+    // Image/file identifiers and URLs are not user instructions. The general
+    // conversation normalizer stringifies unknown objects, so extract text here.
+    if (value.role === 'user') {
+      const content = value.content;
+      if (Array.isArray(content)) {
+        value.content = content
+          .filter((part) => ContentUtils.isText(part) && typeof part.text === 'string')
+          .map((part) => part.text)
+          .join(' ');
+      } else if (typeof content !== 'string') {
+        throw unavailable();
+      }
+    }
+    return value;
+  });
 // Reject an oversized collection before allocating validation results for each item.
 function items(limit: number) {
   return z
@@ -74,12 +91,7 @@ async function collect(
   const id = 'previous' in source ? source.previous : source.conversation;
   if (typeof id !== 'string' || !id.trim()) throw unavailable();
 
-  // Use the same SDK, tenant and request authority as create. Do not copy
-  // write-only options, or allow the caller's pagination to hide earlier items.
   const request = {
-    headers: options.headers,
-    ...(options.fetchOptions ? { fetchOptions: options.fetchOptions } : {}),
-    defaultBaseURL: options.defaultBaseURL,
     timeout: Math.min(options.timeout ?? client.timeout, MAX_DURATION_MS),
     maxRetries: 0,
     signal,
@@ -91,7 +103,6 @@ async function collect(
   for (let i = 0; i < MAX_PAGES; i++) {
     signal.throwIfAborted();
     const query: Record<string, unknown> = {
-      ...options.query,
       after,
       before: undefined,
       order: 'asc',
@@ -102,6 +113,13 @@ async function collect(
         ? client.conversations.items.list(id, query, request)
         : client.responses.inputItems.list(id, query, request);
     const data = page.parse(await readBody(await list.asResponse(), budget, signal));
+    const last = data.data[data.data.length - 1]?.id;
+    if (
+      (after && !data.data.length) ||
+      (data.last_id != null && last != null && data.last_id !== last)
+    ) {
+      throw unavailable();
+    }
     entries.push(...data.data);
     if (entries.length > MAX_ITEMS) throw unavailable();
     if (!data.has_more) {
@@ -109,7 +127,7 @@ async function collect(
       // current tail here could fold in unrelated later turns.
       if ('previous' in source) {
         signal.throwIfAborted();
-        const previous = client.responses.retrieve(id, { ...options.query }, request);
+        const previous = client.responses.retrieve(id, {}, request);
         const saved = response.parse(await readBody(await previous.asResponse(), budget, signal));
         if (saved.id !== id || entries.length + saved.output.length > MAX_ITEMS) {
           throw unavailable();
@@ -118,7 +136,7 @@ async function collect(
       }
       return normalizeConversation(entries);
     }
-    const cursor = data.last_id ?? data.data[data.data.length - 1]?.id;
+    const cursor = data.last_id ?? last;
     if (
       !data.data.length ||
       typeof cursor !== 'string' ||
@@ -138,6 +156,20 @@ export async function loadResponseHistory(
   source: HistorySource,
   options: OpenAI.RequestOptions = {}
 ) {
+  // The guardrail judge uses the client's configured authority. Per-request
+  // overrides on create cannot safely be forwarded to an independent judge.
+  if (
+    options.headers != null ||
+    options.query != null ||
+    options.fetchOptions != null ||
+    options.defaultBaseURL !== undefined ||
+    options.path !== undefined ||
+    options.method !== undefined
+  ) {
+    throw new GuardrailExecutionError(
+      'Configure routing and credentials on the client for stored Responses history'
+    );
+  }
   const controller = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([controller.signal, options.signal])

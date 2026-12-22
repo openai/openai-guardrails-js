@@ -69,10 +69,9 @@ describe('Responses history', () => {
         return url.searchParams.has('after') ? page([call]) : page([goal], true, goal.id);
       });
       await expect(
-        client.responses.create(
-          { ...continuation, conversation },
-          { headers: { 'OpenAI-Project': 'test-project' } }
-        )
+        client
+          .withOptions({ project: 'test-project' })
+          .responses.create({ ...continuation, conversation })
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
       expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
       expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
@@ -89,25 +88,26 @@ describe('Responses history', () => {
       return page([goal]);
     });
     await expect(
-      client.responses.create(
-        { ...continuation, previous_response_id: 'resp1' },
-        {
-          headers: { Authorization: 'Bearer test-override' },
-          query: { tenant: 'project' },
-        }
-      )
+      client
+        .withOptions({ apiKey: 'test-override', defaultQuery: { tenant: 'project' } })
+        .responses.create({ ...continuation, previous_response_id: 'resp1' })
     ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     expect(fetch).toHaveBeenCalledTimes(3);
+    const [judgeUrl, judgeRequest] = fetch.mock.calls[2];
+    expect(new URL(judgeUrl).searchParams.get('tenant')).toBe('project');
+    expect(new Headers(judgeRequest.headers).get('authorization')).toBe('Bearer test-override');
     expect(JSON.stringify(judge.mock.calls)).toContain('schedule');
     expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('preserves the selected conversation, request headers and order on success', async () => {
     const { client, dispatch, fetch } = await setup(() => page([]));
-    await client.responses.create(
-      { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
-      { headers: { 'OpenAI-Project': 'my-project' } }
-    );
+    await client
+      .withOptions({ project: 'my-project' })
+      .responses.create(
+        { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
+        { timeout: 3000 }
+      );
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(dispatch).toHaveBeenCalledWith(
       expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
@@ -124,6 +124,11 @@ describe('Responses history', () => {
 
   it.each([
     ['no goal', () => page([call])],
+    [
+      'media-only goal',
+      () => page([{ ...goal, content: [{ type: 'input_image', file_id: 'private' }] }]),
+    ],
+    ['mismatched cursor', () => page([goal], true, 'other')],
     ['empty history', () => page([])],
     ['invalid page', () => json({ data: null, has_more: false })],
     ['empty page with a cursor', () => page([], true, 'm1')],
@@ -157,13 +162,56 @@ describe('Responses history', () => {
   ] as const)('stops at the %s', async (reason, count, expected) => {
     let cursor = 0;
     const { client, dispatch, fetch } = await setup(() =>
-      page(Array(count).fill(goal), true, reason === 'repeated cursor' ? 'again' : String(++cursor))
+      page(
+        Array.from({ length: count }, () => ({
+          ...goal,
+          id: reason === 'repeated cursor' ? 'again' : String(++cursor),
+        })),
+        true
+      )
     );
     await expect(
       client.responses.create({ ...continuation, conversation: 'conv' })
     ).rejects.toThrow(GuardrailExecutionError);
     expect(fetch).toHaveBeenCalledTimes(expected);
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([{ conversation: 'conv' }, { previous_response_id: 'resp' }])(
+    'rejects an empty final page for %o',
+    async (source) => {
+      const { client, judge, dispatch } = await setup((url) =>
+        url.searchParams.has('after') ? page([]) : page([goal], true, goal.id)
+      );
+      await expect(client.responses.create({ ...continuation, ...source })).rejects.toThrow(
+        GuardrailExecutionError
+      );
+      expect(judge).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+  );
+
+  it('uses only the text in a mixed-media goal', async () => {
+    const { client, judge } = await setup(() =>
+      page([{ ...goal, content: [...goal.content, { type: 'input_image', file_id: 'private' }] }])
+    );
+    await expect(
+      client.responses.create({ ...continuation, conversation: 'conv' })
+    ).rejects.toThrow(GuardrailTripwireTriggered);
+    expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+    expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
+  });
+
+  it.each([
+    { headers: { 'OpenAI-Project': 'other' } },
+    { query: { tenant: 'other' } },
+    { defaultBaseURL: 'https://other.invalid' },
+  ])('refuses per-request authority changes before reading stored content', async (options) => {
+    const { client, fetch } = await setup(() => page([goal]));
+    await expect(
+      client.responses.create({ ...continuation, conversation: 'conv' }, options)
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('keeps one byte budget across pages and cancels a response that is still streaming', async () => {
