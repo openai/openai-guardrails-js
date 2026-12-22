@@ -279,6 +279,30 @@ describe('Runtime Module', () => {
       expect(result).toEqual(config);
     });
 
+    it.each([
+      ['a moderation category', 'Moderation', { categories: ['self-harm/intent'] }],
+      ['a URL', 'URL Filter', { url_allow_list: ['https://example.com'] }],
+      ['an escaped newline', 'Keyword Filter', { keywords: ['first\nsecond'] }],
+      ['a filename', 'Keyword Filter', { keywords: ['settings.json'] }],
+    ])('parses inline JSON containing %s', async (_, name, config) => {
+      const pipeline = { input: { guardrails: [{ name, config }] } };
+
+      await expect(loadPipelineBundles(JSON.stringify(pipeline))).resolves.toEqual(pipeline);
+    });
+
+    it('reports a syntax error for malformed inline JSON containing a path', async () => {
+      const json = ' \n{ "input": "./settings.json",}';
+      await expect(loadPipelineBundles(json)).rejects.toThrow(SyntaxError);
+    });
+
+    it('keeps file errors for relative paths starting with a brace', async () => {
+      const filePath = '{tenant}/missing.json';
+      await expect(loadPipelineBundles(filePath)).rejects.toMatchObject({
+        code: 'ENOENT',
+        path: filePath,
+      });
+    });
+
     it('should load pipeline configs from disk when given a file path', async () => {
       const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-tests-'));
       const filePath = path.join(tempDir, 'pipeline.json');

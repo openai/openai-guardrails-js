@@ -293,17 +293,21 @@ export async function loadConfigBundleFromFile(filePath: string): Promise<Guardr
 export async function loadPipelineBundles(
   config: string | PipelineConfig
 ): Promise<PipelineConfig> {
-  if (typeof config === 'string') {
-    // Check if it's a file path (contains .json extension or path separators)
-    if (config.includes('.json') || config.includes('/') || config.includes('\\')) {
-      // Dynamic import to avoid bundling issues
-      const fs = await import('node:fs/promises');
-      const content = await fs.readFile(config, 'utf-8');
-      return JSON.parse(content) as PipelineConfig;
-    } else {
-      // It's a JSON string
-      return JSON.parse(config) as PipelineConfig;
-    }
+  if (typeof config !== 'string') {
+    return config;
   }
-  return config;
+
+  // A nonempty JSON object starts with a quoted key. Its values can contain path separators.
+  const startsWithObjectKey = /^\s*\{\s*"/.test(config);
+  if (
+    !startsWithObjectKey &&
+    (config.includes('.json') || config.includes('/') || config.includes('\\'))
+  ) {
+    // Dynamic import to avoid bundling issues
+    const fs = await import('node:fs/promises');
+    const content = await fs.readFile(config, 'utf-8');
+    return JSON.parse(content) as PipelineConfig;
+  }
+
+  return JSON.parse(config) as PipelineConfig;
 }
