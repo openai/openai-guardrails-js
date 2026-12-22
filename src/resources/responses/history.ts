@@ -107,6 +107,18 @@ async function collect(
   };
   const budget = { remaining: MAX_BYTES };
   const entries: z.infer<typeof item>[] = [];
+  // Compatible providers may nest tool calls in a message. Account for the
+  // entries normalization can create before expanding any calls.
+  let remaining = MAX_ITEMS;
+  const append = (batch: typeof entries) => {
+    for (const entry of batch) {
+      remaining -= 1;
+      if (Array.isArray(entry.tool_calls)) remaining -= entry.tool_calls.length;
+      if (entry.function_call != null) remaining -= 1;
+      if (remaining < 0) throw unavailable();
+      entries.push(entry);
+    }
+  };
   const cursors = new Set<string>();
   let after: string | undefined;
   for (let i = 0; i < MAX_PAGES; i++) {
@@ -131,8 +143,7 @@ async function collect(
     ) {
       throw unavailable();
     }
-    entries.push(...data.data);
-    if (entries.length > MAX_ITEMS) throw unavailable();
+    append(data.data);
     if (!data.has_more) {
       // A response ID identifies a fixed turn. Reading the conversation's
       // current tail here could fold in unrelated later turns.
@@ -140,14 +151,12 @@ async function collect(
         signal.throwIfAborted();
         const previous = client.responses.retrieve(id, {}, request);
         const saved = response.parse(await readBody(await previous.asResponse(), budget, signal));
-        if (saved.id !== id || entries.length + saved.output.length > MAX_ITEMS) {
-          throw unavailable();
-        }
-        entries.push(...saved.output);
+        if (saved.id !== id) throw unavailable();
+        append(saved.output);
       }
       return normalizeConversation(textHistory(entries));
     }
-    if (!data.data.length || typeof cursor !== 'string' || !cursor || entries.length === MAX_ITEMS)
+    if (!data.data.length || typeof cursor !== 'string' || !cursor || remaining === 0)
       throw unavailable();
     cursors.add(cursor);
     after = cursor;

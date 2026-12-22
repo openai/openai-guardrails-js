@@ -217,6 +217,22 @@ describe('Responses history', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it.each([{ conversation: 'conv' }, { previous_response_id: 'resp' }])(
+    'counts nested tool calls against the shared item budget for %o',
+    async (source) => {
+      const assistant = { role: 'assistant', tool_calls: Array(499).fill(call) };
+      const { client, judge, dispatch } = await setup((url) => {
+        if (url.pathname.endsWith('/resp')) return json({ id: 'resp', output: [assistant] });
+        return 'conversation' in source ? page([goal, assistant]) : page([goal]);
+      });
+      await expect(client.responses.create({ ...continuation, ...source })).rejects.toThrow(
+        GuardrailExecutionError
+      );
+      expect(judge).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([
     ['repeated cursor', 1, 2],
     ['page limit', 1, 10],
