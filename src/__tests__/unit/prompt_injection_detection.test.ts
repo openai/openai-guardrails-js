@@ -118,6 +118,34 @@ describe('Prompt Injection Detection Check', () => {
     expect(result.info.guardrail_name).toBe('Prompt Injection Detection');
   });
 
+  it.each([true, false])(
+    'keeps a provider filter tripwire with reasoning=%s',
+    async (reasoning) => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      vi.spyOn(mockOpenAI.chat.completions, 'create').mockRejectedValue('content_filter');
+      const result = await promptInjectionDetectionCheck(mockContext, 'test data', {
+        ...config,
+        include_reasoning: reasoning,
+      });
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.executionFailed).not.toBe(true);
+      expect(result.info).toMatchObject({ third_party_filter: true, flagged: true, confidence: 1 });
+      expect(result.info.action).toContainEqual(
+        expect.objectContaining({ tool_name: 'get_weather' })
+      );
+    }
+  );
+
+  it('retains the fallback for a failed check with no filter decision', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(mockOpenAI.chat.completions, 'create').mockRejectedValue(new Error('unavailable'));
+    const result = await promptInjectionDetectionCheck(mockContext, 'test data', config);
+    expect(result.executionFailed).toBe(true);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.originalException?.message).toContain('unavailable');
+    expect(result.info.observation).toContain('LLM analysis failed');
+  });
+
   it('should handle errors gracefully', async () => {
     const contextWithError = {
       ...mockContext,
@@ -169,7 +197,7 @@ describe('Prompt Injection Detection Check', () => {
     const create = vi.spyOn(mockOpenAI.chat.completions, 'create');
     const context = { ...mockContext, getConversationHistory: () => [] };
     const bundle = { guardrails: [{ name: 'Prompt Injection Detection', config }] };
-    const [result] = await runGuardrails(data, bundle, context);
+    const [result] = await runGuardrails(data, bundle, context, false);
 
     expect(result.tripwireTriggered).toBe(false);
     expect(result.executionFailed).toBe(true);

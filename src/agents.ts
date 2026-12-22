@@ -522,7 +522,7 @@ export class GuardrailAgent {
     name: string,
     instructions?: string | ((context: unknown, agent: unknown) => string | Promise<string>),
     agentKwargs: Record<string, unknown> = {},
-    raiseGuardrailErrors: boolean = false
+    raiseGuardrailErrors: boolean = true
   ): Promise<unknown> {
     ensureAgentRunnerPatch();
 
@@ -607,7 +607,7 @@ async function createInputGuardrailsFromStage(
   stageName: string,
   stageConfig: GuardrailBundle,
   context?: GuardrailLLMContext,
-  raiseGuardrailErrors: boolean = false
+  raiseGuardrailErrors: boolean = true
 ): Promise<InputGuardrail[]> {
   const guardrails: ConfiguredGuardrail[] = await instantiateGuardrails(stageConfig);
 
@@ -643,7 +643,7 @@ async function createInputGuardrailsFromStage(
         const result: GuardrailResult = await guardrail.run(ctxWithConversation, inputText);
 
         if (raiseGuardrailErrors && result.executionFailed) {
-          throw result.originalException;
+          throw result.originalException ?? new Error('Guardrail execution failed');
         }
 
         return {
@@ -674,7 +674,7 @@ async function createOutputGuardrailsFromStage(
   stageName: string,
   stageConfig: GuardrailBundle,
   context?: GuardrailLLMContext,
-  raiseGuardrailErrors: boolean = false
+  raiseGuardrailErrors: boolean = true
 ): Promise<OutputGuardrail[]> {
   const guardrails: ConfiguredGuardrail[] = await instantiateGuardrails(stageConfig);
 
@@ -706,7 +706,7 @@ async function createOutputGuardrailsFromStage(
         const result: GuardrailResult = await guardrail.run(ctxWithConversation, outputText);
 
         if (raiseGuardrailErrors && result.executionFailed) {
-          throw result.originalException;
+          throw result.originalException ?? new Error('Guardrail execution failed');
         }
 
         return {

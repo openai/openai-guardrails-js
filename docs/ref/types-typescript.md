@@ -40,7 +40,7 @@ export interface GuardrailResult {
 }
 ```
 
-Standard result returned by every guardrail check. The `executionFailed` field indicates if the guardrail itself failed to execute (e.g., invalid model name), and `originalException` contains the exception that caused the failure. These fields are used by the `raise_guardrail_errors` parameter to control error handling behavior.
+Each check returns a `GuardrailResult`. A check that could not execute sets `executionFailed` and may provide the cause in `originalException`. Clients and `runGuardrails` raise execution errors by default. Pass `false` for [`raiseGuardrailErrors`](/quickstart/#guardrail-execution-error-handling) to inspect failed results. Tripwires are handled separately.
 
 ## CheckFn
 

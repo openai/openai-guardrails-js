@@ -8,6 +8,7 @@
 import { defaultSpecRegistry } from './registry';
 import type { GuardrailSpec } from './spec';
 import type { GuardrailResult, TContext, TextInput, TIn } from './types';
+import { getGuardrailFailure } from './utils/guardrail-failure';
 
 /**
  * Configuration for a single guardrail instance.
@@ -100,7 +101,7 @@ export class ConfiguredGuardrail<TContext = object, TIn = TextInput, TCfg = obje
  * @param text Input text to validate.
  * @param bundle Guardrail bundle configuration.
  * @param context Optional context object for the guardrails.
- * @throws {Error} If any guardrail tripwire is triggered.
+ * @throws {Error} If a guardrail fails to execute or triggers a tripwire.
  */
 export async function checkPlainText(
   text: string,
@@ -133,14 +134,15 @@ export async function checkPlainText(
  * @param data Input data to validate.
  * @param bundle Guardrail bundle configuration.
  * @param context Optional context object for the guardrails.
- * @param raiseGuardrailErrors If true, raise exceptions when guardrails fail to execute.
+ * @param raiseGuardrailErrors Raise execution errors by default. Pass false to
+ *   inspect failed checks alongside the other results.
  * @returns Array of guardrail results.
  */
 export async function runGuardrails(
   data: TIn,
   bundle: GuardrailBundle,
   context?: TContext,
-  raiseGuardrailErrors: boolean = false
+  raiseGuardrailErrors: boolean = true
 ): Promise<GuardrailResult[]> {
   const guardrails = await instantiateGuardrails(bundle);
 
@@ -163,16 +165,9 @@ export async function runGuardrails(
 
   const results = (await Promise.all(promises)) as GuardrailResult[];
 
-  // Check for guardrail execution failures and re-raise if configured
-  if (raiseGuardrailErrors) {
-    const executionFailures = results.filter((r) => r.executionFailed);
-
-    if (executionFailures.length > 0) {
-      // Re-raise the first execution failure
-      console.debug('Re-raising guardrail execution error due to raiseGuardrailErrors=true');
-      throw executionFailures[0].originalException;
-    }
-  }
+  // runGuardrails returns tripwires for callers such as checkPlainText to handle.
+  const failure = getGuardrailFailure(results, true, raiseGuardrailErrors);
+  if (failure) throw failure.error;
 
   return results;
 }
