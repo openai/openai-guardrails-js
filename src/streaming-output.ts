@@ -384,21 +384,23 @@ export class StreamOutput {
   }
 
   add(event: ChatChunk | ResponseEvent) {
-    // SDK event envelopes (including __synthesizeEventData) would otherwise
-    // reach the consumer with unchecked output inside the data property.
+    // Reject SDK envelopes with unchecked nested data. Only the wrapper
+    // can produce the final summary and its accumulated text.
     if (
       !event ||
       typeof event !== 'object' ||
       Array.isArray(event) ||
       'event' in event ||
-      'data' in event
+      'data' in event ||
+      'accumulated_text' in event
     )
       invalid();
     if ('choices' in event) {
       if ('type' in event) invalid();
       return this.chat(event);
     }
-    if (typeof event.type !== 'string') invalid();
+    const type: string = event.type;
+    if (typeof type !== 'string' || type === 'final') invalid();
     const choice = this.choice(0);
     const index =
       'output_index' in event

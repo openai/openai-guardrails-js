@@ -121,6 +121,21 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
   });
 
+  it.each([false, true])('reserves wrapper summary fields, suppression=%s', async (suppress) => {
+    const safe =
+      api === 'chat'
+        ? { choices: [{ index: 0, delta: { content: 'hello' } }] }
+        : { type: 'response.output_text.delta', delta: 'hello' };
+    for (const event of [
+      { type: 'final', accumulated_text: 'private' },
+      { type: 'final' },
+      { ...safe, accumulated_text: 'private' },
+    ]) {
+      const iterator = await run(async () => stream([safe, event]), keywords, suppress);
+      await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+    }
+  });
+
   it('judges every action in the right choice once, even with additional messages', async () => {
     const events =
       api === 'chat'
