@@ -270,8 +270,21 @@ describe('Azure asynchronous Chat annotations', () => {
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
   });
 
-  it('rejects choices that mix an annotation and an unchecked message', async () => {
-    const iterator = await run([{ choices: [{ ...annotation, message: { content: 'private' } }] }]);
+  it.each([
+    { message: { role: 'assistant', content: 'private' } },
+    { delta: {}, message: { role: 'assistant', content: 'private' } },
+    {
+      delta: {},
+      message: {
+        role: 'assistant',
+        tool_calls: [
+          { id: 'call', type: 'function', function: { name: 'lookup', arguments: args } },
+        ],
+      },
+    },
+    { delta: { content: 'safe' }, text: 'private' },
+  ])('rejects ambiguous choices before replay', async (payload) => {
+    const iterator = await run([{ choices: [{ ...annotation, ...payload }] }]);
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
   });
 });

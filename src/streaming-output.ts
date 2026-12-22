@@ -243,6 +243,9 @@ export class StreamOutput {
 
   private chat(chunk: ChatChunk) {
     for (const item of chunk.choices) {
+      // A full message or legacy completion text can override the accumulated
+      // delta in a consumer, even when this event also has a valid delta.
+      if ('message' in item || 'text' in item) invalid();
       const { index, delta } = item;
       const choice = this.choice(position(index));
       // Azure asynchronous filtering interleaves annotations without a delta.
