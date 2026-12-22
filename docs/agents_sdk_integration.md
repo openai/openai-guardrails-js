@@ -115,7 +115,9 @@ guardrails cannot replace the submitted messages. If preflight detects PII
 in any supplied user turn, including session history, `GuardrailAgent` raises
 `InputGuardrailTripwireTriggered` even with `block: false`. A custom preflight
 check that returns a different `checked_text` also stops dispatch. To continue,
-redact the affected messages and start a new run with clean history. For
+redact the affected messages and start a new run with clean history.
+`RunState.addInput()` leaves the rejected message in place. The PII check
+blocks replay if the first turn contains text outside the successful preflight. For
 automatic preflight masking, use the [Chat Completions or Responses wrappers](/ref/checks/pii/).
 
 Other preflight checks can see the original input. Keep remote checks that
@@ -142,7 +144,9 @@ individually, so a tripwire cannot undo an already executed sibling call.
 For approval resumes with `RunState.addInput()`, load the matching CommonJS
 Runner with `require('@openai/agents')`. This lets the detector use the goal
 the SDK actually admitted after input filtering. When a separate ESM Runner
-does not expose that history, a subsequent tool call is blocked. Image and
+does not expose that history, a subsequent tool call is blocked. Use a fresh
+`RunContext` per run. Sharing one across paused or concurrent ESM runs blocks
+tool calls because the detector cannot identify the active goal. Image and
 file descriptors alone do not supply a text goal.
 
 Agents SDK 0.17 reports a tool tripwire as a `ToolCallError` whose `error`
@@ -151,10 +155,29 @@ Keep independent authorization and approval checks on privileged tools.
 
 Tools without function guardrail hooks, including hosted tools, are rejected
 when this detector is configured. Wrap them as local function tools where
-possible, or run them separately with their own protections. These checks
-apply to the agent returned by `GuardrailAgent.create`. Use that agent with
-`RunState.fromString()` to restore an approval. For a second agent, call the
-factory again. The SDK's `agent.clone()` does not copy the tool hooks.
+possible, or run them separately with their own protections. The agent
+explicitly supplies its tool list, including an empty list, to override tools
+in saved prompts. Configure tools on the agent. The detector rejects tool
+overrides in `modelSettings.providerData`, including `extra_body` and
+`extraBody`. Independent Runner settings, request filters and custom models
+run outside these checks. Keep them trusted and avoid adding tools there.
+
+Use the agent returned by `GuardrailAgent.create` to restore an approval.
+For a second agent, call the factory again. The SDK's `agent.clone()` does
+not copy the tool hooks. If you injected a `guardrailLlm` client, restore
+the run with a live client because JSON cannot preserve its methods.
+
+```ts
+const restored = await RunState.fromStringWithContext(
+  agent,
+  serializedState,
+  new RunContext({ guardrailLlm: client })
+)
+```
+
+Keep credentials out of serialized state. A missing client method blocks
+tool execution. For live clients, `raiseGuardrailErrors` still controls
+how the agent handles judge request failures.
 
 The SDK invokes handoffs outside function guardrails. With Prompt Injection
 Detection configured, an enabled handoff stops the run before the model call.

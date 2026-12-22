@@ -547,11 +547,15 @@ export class GuardrailAgent {
       const inputGuardrails: InputGuardrail[] = [];
       const outputGuardrails: OutputGuardrail[] = [];
       const toolChecks = new Map<string, ConfiguredGuardrail>();
+      let checkedUserTexts: WeakMap<object, Set<string>> | undefined;
       for (const stage of ['pre_flight', 'input', 'output'] as const) {
         const bundle = pipeline[stage];
         if (!bundle) continue;
         const guardrails = await instantiateGuardrails(bundle);
         for (const guardrail of guardrails) {
+          if (stage === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
+            checkedUserTexts ??= new WeakMap();
+          }
           if (guardrail.definition.name === 'Prompt Injection Detection') {
             // A typical pipeline repeats the same detector in preflight and output.
             toolChecks.set(JSON.stringify(guardrail.config), guardrail);
@@ -563,7 +567,13 @@ export class GuardrailAgent {
           );
         } else {
           inputGuardrails.push(
-            ...createInputGuardrailsFromStage(stage, guardrails, undefined, raiseGuardrailErrors)
+            ...createInputGuardrailsFromStage(
+              stage,
+              guardrails,
+              undefined,
+              raiseGuardrailErrors,
+              checkedUserTexts
+            )
           );
         }
       }
@@ -571,6 +581,8 @@ export class GuardrailAgent {
       if (Array.isArray(userInputGuardrails)) inputGuardrails.push(...userInputGuardrails);
       if (Array.isArray(userOutputGuardrails)) outputGuardrails.push(...userOutputGuardrails);
 
+      // An omitted tool list lets a saved prompt supply its own hosted tools.
+      if (toolChecks.size) filteredAgentKwargs.tools ??= [];
       const agent = new Agent({
         name,
         ...(instructions !== undefined ? { instructions } : {}),
@@ -578,6 +590,19 @@ export class GuardrailAgent {
         outputGuardrails,
         ...filteredAgentKwargs,
       });
+      if (checkedUserTexts) {
+        // After a first-turn tripwire, RunState.addInput() checks just the
+        // pending input. The SDK can still send the rejected original turn.
+        agent.on('agent_start', (context, _agent, input) => {
+          const checked = checkedUserTexts.get(context);
+          checkedUserTexts.delete(context);
+          if (!input || userTextsForPii(input).some((text) => !checked?.has(text))) {
+            throw new Error(
+              'GuardrailAgent cannot replay unchecked user text. Redact the input and start a new run.'
+            );
+          }
+        });
+      }
       if (toolChecks.size) {
         guardFunctionTools(agent, [...toolChecks.values()], raiseGuardrailErrors);
       }
@@ -606,24 +631,23 @@ function blockedRewrite(guardrail: ConfiguredGuardrail) {
   };
 }
 
-async function checkPreflightPii(
-  guardrail: ConfiguredGuardrail,
-  input: InputGuardrailFunctionArgs['input']
-) {
+function userTextsForPii(input: InputGuardrailFunctionArgs['input']) {
   // The model receives every supplied user turn, including session history.
-  const texts =
-    typeof input === 'string'
-      ? [input]
-      : input.flatMap((item) => {
-          if (!('role' in item) || item.role !== 'user') return [];
-          if (typeof item.content === 'string') return [item.content];
-          const parts = item.content
-            .filter((part) => part.type === 'input_text')
-            .map((part) => part.text);
-          // The detector can preserve a zero-width word boundary before an
-          // identifier while ignoring a second boundary inside the same value.
-          return parts.length > 1 ? [parts.join('\u200b'), parts.join(' ')] : parts;
-        });
+  return typeof input === 'string'
+    ? [input]
+    : input.flatMap((item) => {
+        if (!('role' in item) || item.role !== 'user') return [];
+        if (typeof item.content === 'string') return [item.content];
+        const parts = item.content
+          .filter((part) => part.type === 'input_text')
+          .map((part) => part.text);
+        // The detector can preserve a zero-width word boundary before an
+        // identifier while ignoring a second boundary inside the same value.
+        return parts.length > 1 ? [parts.join('\u200b'), parts.join(' ')] : parts;
+      });
+}
+
+async function checkPreflightPii(guardrail: ConfiguredGuardrail, texts: string[]) {
   let outputInfo: Record<string, unknown> = {};
   for (const text of texts) {
     if (!text.trim()) continue;
@@ -647,7 +671,7 @@ function guardFunctionTools(
   // agent_start carries the SDK-prepared input, including session items.
   // Scope history to the run, including when an ESM Runner uses a different
   // module instance and therefore does not share the CommonJS Runner patch.
-  const histories = new WeakMap<object, NormalizedConversationEntry[]>();
+  const histories = new WeakMap<object, NormalizedConversationEntry[] | null>();
   // A different Runner module can reuse the SDK context on resume without
   // emitting agent_start. Invalidate its earlier goal whenever input arrives.
   // Pending input is only a proposal here and filters can still omit it.
@@ -655,12 +679,21 @@ function guardFunctionTools(
     name: 'Prompt Injection Detection: refresh user goal',
     runInParallel: false,
     execute: async ({ context }) => {
-      histories.delete(context);
+      if (!getConversationContext() && histories.has(context)) histories.set(context, null);
       return { tripwireTriggered: false, outputInfo: {} };
     },
   });
   agent.on('agent_start', (context, _agent, input) => {
-    histories.set(getConversationContext() ?? context, normalizeAgentInput(input));
+    // A reused ESM RunContext can belong to two runs, including a suspended
+    // approval. Never replace a previous run's goal with the new run's input.
+    const run = getConversationContext();
+    histories.set(
+      run ?? context,
+      !run && histories.has(context) ? null : normalizeAgentInput(input)
+    );
+  });
+  agent.on('agent_end', (context) => {
+    if (histories.get(context)) histories.delete(context);
   });
 
   async function run(
@@ -678,8 +711,8 @@ function guardFunctionTools(
         behavior: { type: 'throwException' },
         outputInfo: {
           error:
-            !resumed && !histories.has(key)
-              ? 'Use the matching CommonJS Runner to resume a guarded tool run with new input.'
+            !resumed && !histories.get(key)
+              ? 'Use the matching CommonJS Runner to resume guarded tools or use a fresh RunContext per run.'
               : 'Prompt Injection Detection requires a user goal.',
         },
       };
@@ -703,6 +736,11 @@ function guardFunctionTools(
       ensureGuardrailContext(undefined, context),
       history
     );
+    if (typeof guardContext.guardrailLlm.chat?.completions?.create !== 'function') {
+      throw new Error(
+        'Prompt Injection Detection requires a live guardrailLlm client. Restore it with RunState.fromStringWithContext().'
+      );
+    }
     for (const check of checks) {
       const result = await check.run(guardContext, '');
       if (result.executionFailed && raiseGuardrailErrors) {
@@ -727,20 +765,41 @@ function guardFunctionTools(
     return tool;
   }
 
+  function rejectToolOverrides() {
+    const data = agent.modelSettings.providerData;
+    for (const body of [data, data?.extra_body, data?.extraBody]) {
+      if (body && typeof body === 'object' && 'tools' in body) {
+        throw new Error(
+          `GuardrailAgent cannot guard tools supplied by modelSettings.providerData. Configure agent tools directly for ${name}.`
+        );
+      }
+    }
+  }
+
   // Agent.asTool() identities let the SDK resolve a nested approval back to
   // its source agent. Keep the configured tools intact and copy only the
   // execution list, including dynamic tools and tools restored by RunState.
   for (const tool of agent.tools) requireFunctionTool(tool);
+  rejectToolOverrides();
   const getAllTools = agent.getAllTools.bind(agent);
-  agent.getAllTools = async (...args) =>
-    (await getAllTools(...args)).map((candidate) => {
+  agent.getAllTools = async (...args) => {
+    const candidates = await getAllTools(...args);
+    rejectToolOverrides();
+    return candidates.map((candidate) => {
       const tool = requireFunctionTool(candidate);
+      // SDK-created tools key input parsers by invoke identity. Class methods
+      // also need their original receiver, including for private fields.
+      const prototype = Object.getPrototypeOf(tool);
       return {
         ...tool,
+        ...(prototype && prototype !== Object.prototype
+          ? { needsApproval: tool.needsApproval.bind(tool), invoke: tool.invoke.bind(tool) }
+          : {}),
         inputGuardrails: [...(tool.inputGuardrails ?? []), input],
         outputGuardrails: [...(tool.outputGuardrails ?? []), output],
       };
     });
+  };
 
   // The SDK dispatches handoffs separately, without function guardrails.
   const getEnabledHandoffs = agent.getEnabledHandoffs.bind(agent);
@@ -759,7 +818,8 @@ function createInputGuardrailsFromStage(
   stageName: string,
   guardrails: ConfiguredGuardrail[],
   context?: GuardrailLLMContext,
-  raiseGuardrailErrors: boolean = true
+  raiseGuardrailErrors: boolean = true,
+  checkedUserTexts?: WeakMap<object, Set<string>>
 ): InputGuardrail[] {
   return guardrails.map((guardrail: ConfiguredGuardrail) => ({
     name: `${stageName}: ${guardrail.definition.name || 'Unknown Guardrail'}`,
@@ -768,7 +828,10 @@ function createInputGuardrailsFromStage(
       const { input, context: agentContext } = args;
 
       if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-        return checkPreflightPii(guardrail, input);
+        const texts = userTextsForPii(input);
+        const result = await checkPreflightPii(guardrail, texts);
+        if (!result.tripwireTriggered) checkedUserTexts?.set(agentContext, new Set(texts));
+        return result;
       }
 
       try {

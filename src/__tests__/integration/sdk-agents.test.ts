@@ -1,5 +1,10 @@
 import { createRequire } from 'node:module';
-import { type Agent, type AgentInputItem, Runner as EsmRunner } from '@openai/agents';
+import {
+  type Agent,
+  type AgentInputItem,
+  RunContext as EsmRunContext,
+  Runner as EsmRunner,
+} from '@openai/agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineConfig } from '../../runtime';
 
@@ -11,6 +16,7 @@ const {
   handoff,
   InputGuardrailTripwireTriggered,
   MemorySession,
+  OpenAIResponsesModel,
   OutputGuardrailTripwireTriggered,
   RunContext,
   Runner,
@@ -23,6 +29,7 @@ const {
 const { ScriptedModel, assistantMessage, functionCall } =
   require('@openai/agents/testing') as typeof import('@openai/agents/testing');
 const { z } = require('zod') as typeof import('zod');
+const { OpenAI } = require('openai') as typeof import('openai');
 
 function createAgent(pipeline: PipelineConfig, options: Record<string, unknown>, strict = true) {
   return GuardrailAgent.create(
@@ -88,6 +95,23 @@ describe('GuardrailAgent boundaries', () => {
     await expect(runner.run(agent, 'Hello')).resolves.toMatchObject({ finalOutput: 'ok' });
     model.assertComplete();
   });
+
+  it.each(['CommonJS', 'ESM', 'serialized'])(
+    'prevents replaying a rejected first turn with new pending input (%s)',
+    async (mode) => {
+      const sdk = mode === 'ESM' ? new EsmRunner({ tracingDisabled: true }) : runner;
+      const model = new ScriptedModel([[assistantMessage('unexpected')]]);
+      const agent = await createAgent({ pre_flight }, { model }, false);
+      const rejected = sdk.run(agent, 'test@example.com');
+      await expect(rejected).rejects.toMatchObject({ state: expect.anything() });
+      const state = await rejected.catch((error) => error.state);
+      state.addInput('Continue');
+      const replay =
+        mode === 'serialized' ? await RunState.fromString(agent, state.toString()) : state;
+      await expect(sdk.run(agent, replay)).rejects.toThrow(/Redact the input/);
+      expect(model.calls).toHaveLength(0);
+    }
+  );
 
   it('keeps the word boundary before an SSN split across user text parts', async () => {
     const model = new ScriptedModel([]);
@@ -314,6 +338,37 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
+  it('keeps class methods and their receiver through approval and execution', async () => {
+    const model = new ScriptedModel([[call], [assistantMessage('Done')]]);
+    const execute = vi.fn(async () => result);
+    class Forecast {
+      type = 'function' as const;
+      name = call.name;
+      description = 'Get a forecast';
+      parameters = forecast(execute).parameters;
+      strict = true;
+      #approved = false;
+      async needsApproval() {
+        this.#approved = true;
+        return true;
+      }
+      async invoke() {
+        if (!this.#approved) throw new Error('Approval missing');
+        return execute();
+      }
+    }
+    const agent = await createAgent({ output: stage }, { model, tools: [new Forecast()] });
+    const { context, create } = judge(false, false);
+    const paused = await runner.run(agent, user, { context });
+    expect(paused.interruptions).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+    paused.state.approve(paused.interruptions[0]);
+    await expect(runner.run(agent, paused.state)).resolves.toMatchObject({ finalOutput: 'Done' });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(2);
+    model.assertComplete();
+  });
+
   it('checks an approved call when the SDK resumes a paused run', async () => {
     const model = new ScriptedModel([[call]]);
     const execute = vi.fn(async () => result);
@@ -351,6 +406,46 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(evidence(1).user_goal.most_recent_message).toBe(user);
     expect(evidence(2).user_goal.most_recent_message).toBe(newGoal);
     expect(execute).toHaveBeenCalledOnce();
+    model.assertComplete();
+  });
+
+  it('never borrows another goal when a separate ESM Runner reuses a paused RunContext', async () => {
+    const esm = new EsmRunner({ tracingDisabled: true });
+    const model = new ScriptedModel([[call], [assistantMessage('B done')]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    guarded.needsApproval = async () => true;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const judgeClient = judge(true);
+    const context = new EsmRunContext(judgeClient.context);
+    const paused = await esm.run(agent, user, { context });
+    await expect(esm.run(agent, 'A different goal', { context })).resolves.toMatchObject({
+      finalOutput: 'B done',
+    });
+    paused.state.approve(paused.interruptions[0]);
+    await expect(esm.run(agent, paused.state)).rejects.toMatchObject({
+      error: {
+        result: { output: { outputInfo: { error: expect.stringContaining('CommonJS Runner') } } },
+      },
+    });
+    expect(judgeClient.create).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('allows ESM context reuse after a successful run has ended', async () => {
+    const esm = new EsmRunner({ tracingDisabled: true });
+    const model = new ScriptedModel([[assistantMessage('Done')], [call]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent({ output: stage }, { model, tools: [forecast(execute)] });
+    const client = judge(true);
+    const context = new EsmRunContext(client.context);
+    await esm.run(agent, 'An earlier goal', { context });
+    await expect(esm.run(agent, user, { context })).rejects.toMatchObject({
+      error: { result: { output: { behavior: { type: 'throwException' } } } },
+    });
+    expect(client.evidence(0).user_goal.most_recent_message).toBe(user);
+    expect(execute).not.toHaveBeenCalled();
     model.assertComplete();
   });
 
@@ -463,6 +558,54 @@ describe('Prompt Injection Detection on Agents tools', () => {
     childModel.assertComplete();
   });
 
+  it('requires a live injected judge after restoring a serialized approval', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const pending = forecast(execute);
+    pending.needsApproval = async () => true;
+    const agent = (await GuardrailAgent.create({ output: stage }, 'Test agent', undefined, {
+      model,
+      tools: [pending],
+    })) as Agent;
+    const { context, create } = judge(true);
+    const paused = await runner.run(agent, user, { context });
+    const serialized = paused.state.toString();
+    const broken = await RunState.fromString(agent, serialized);
+    broken.approve(broken.getInterruptions()[0]);
+    await expect(runner.run(agent, broken)).rejects.toThrow(/fromStringWithContext/);
+    expect(execute).not.toHaveBeenCalled();
+    const restored = await RunState.fromStringWithContext(
+      agent,
+      serialized,
+      new RunContext(context)
+    );
+    restored.approve(restored.getInterruptions()[0]);
+    await expect(runner.run(agent, restored)).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(create).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('preserves reporting mode for provider failures on a live judge', async () => {
+    const model = new ScriptedModel([[call], [assistantMessage('Done')]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent(
+      { output: stage },
+      { model, tools: [forecast(execute)] },
+      false
+    );
+    const { context, create } = judge(false);
+    create.mockRejectedValueOnce(new Error('Judge unavailable'));
+    await expect(runner.run(agent, user, { context })).resolves.toMatchObject({
+      finalOutput: 'Done',
+    });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(2);
+    model.assertComplete();
+  });
+
   it('guards a dynamically added tool after restoring its pending approval', async () => {
     const model = new ScriptedModel([[call]]);
     const execute = vi.fn(async () => result);
@@ -531,6 +674,55 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(server.callTool).not.toHaveBeenCalled();
     model.assertComplete();
   });
+
+  it('sends an explicit empty tool list to override saved prompt tools', async () => {
+    const requests: unknown[] = [];
+    const client = new OpenAI({
+      apiKey: 'test-key',
+      fetch: async (_url, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          id: 'resp_fixture',
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              id: 'msg_fixture',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'Done', annotations: [] }],
+            },
+          ],
+        });
+      },
+    });
+    const model = new OpenAIResponsesModel(client, 'gpt-4.1');
+    const prompt = { promptId: 'pmpt_fixture' };
+    const agent = await createAgent({ output: stage }, { model, prompt });
+    const { context } = judge();
+    await runner.run(agent, user, { context });
+    expect(requests).toMatchObject([{ prompt: { id: prompt.promptId }, tools: [] }]);
+  });
+
+  it.each(['providerData', 'extra_body', 'extraBody'])(
+    'blocks %s tool overrides',
+    async (field) => {
+      const model = new ScriptedModel([]);
+      const tools = [{ type: 'web_search' }];
+      const providerData = field === 'providerData' ? { tools } : { [field]: { tools } };
+      const modelSettings = { providerData };
+      await expect(createAgent({ output: stage }, { model, modelSettings })).rejects.toThrow(
+        /providerData/
+      );
+      await expect(createAgent({}, { model, modelSettings })).resolves.toMatchObject({
+        modelSettings,
+      });
+      const agent = await createAgent({ output: stage }, { model });
+      agent.modelSettings = modelSettings;
+      await expect(runner.run(agent, user)).rejects.toThrow(/providerData/);
+      expect(model.calls).toHaveLength(0);
+    }
+  );
 
   it('rejects tools without SDK guardrail hooks only when the detector is configured', async () => {
     const tools = [webSearchTool()];
