@@ -703,9 +703,14 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
     if (result.tripwireTriggered) return result;
     // A separate ESM Runner can reuse the same context across runs. Never
     // let a second preflight replace a check still awaiting agent_start.
-    const key = getConversationContext() ?? args.context;
-    if (checked.has(key)) {
-      throw new Error('GuardrailAgent preflight is still pending. Use a fresh RunContext per run.');
+    // The matching Runner identifies one run even when an input filter
+    // defers pending input and the SDK checks it again on the next turn.
+    const run = getConversationContext();
+    const key = run ?? args.context;
+    if (!run && checked.has(key)) {
+      throw new Error(
+        'GuardrailAgent preflight is still pending. Use a fresh RunContext per run or the matching CommonJS Runner for resumed input.'
+      );
     }
     checked.set(key, expected);
     return result;

@@ -125,7 +125,8 @@ Use a fresh `RunContext` per run. A separate ESM Runner cannot distinguish
 overlapping preflight checks that share a context. It rejects a second check
 while a previous check is still waiting for the agent to start. An approval
 resume can skip the start event. Use the matching CommonJS Runner for
-repeated resumes with new input.
+repeated resumes with new input or if a model input filter defers pending
+messages to a later turn.
 `RunState.addInput()` leaves the rejected message in place. Preflight
 allows the exact user text originally checked or the exact text after the
 last SDK compaction item. Runs using `previousResponseId` or `conversationId`

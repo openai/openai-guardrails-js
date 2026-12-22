@@ -212,6 +212,43 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it('rechecks pending input deferred by the CommonJS Runner for one tool turn', async () => {
+    const model = new ScriptedModel([
+      [functionCall('lookup', {}, { callId: 'first' })],
+      [functionCall('lookup', {}, { callId: 'second' })],
+      [assistantMessage('Done')],
+    ]);
+    const lookup = tool({
+      name: 'lookup',
+      description: 'Look up a record',
+      parameters: z.object({}),
+      needsApproval: async (_context, _args, id) => id === 'first',
+      execute: async () => 'Ready',
+    });
+    const agent = await createAgent({ pre_flight }, { model, tools: [lookup] });
+    const paused = await runner.run(agent, 'Check records');
+    paused.state.approve(paused.interruptions[0]);
+    const extra = { role: 'user', content: 'Check another record' } as const;
+    paused.state.addInput([extra]);
+    let defer = true;
+    const result = await runner.run(agent, paused.state, {
+      callModelInputFilter({ modelData }) {
+        if (!defer) return modelData;
+        defer = false;
+        return {
+          ...modelData,
+          input: modelData.input.filter(
+            (item) => !('content' in item && item.content === extra.content)
+          ),
+        };
+      },
+    });
+    expect(result.finalOutput).toBe('Done');
+    expect(model.calls[1].request.input).not.toContainEqual(expect.objectContaining(extra));
+    expect(model.calls[2].request.input).toContainEqual(expect.objectContaining(extra));
+    model.assertComplete();
+  });
+
   it('keeps a pending replay check when ESM runs share a RunContext', async () => {
     const sdk = new EsmRunner({ tracingDisabled: true });
     const context = new EsmRunContext({});
