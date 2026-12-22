@@ -24,8 +24,7 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-
-const ZERO_WIDTH_CHARACTERS = /(?:\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
+import { maskPii, normalizePii, piiMatcher } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -224,35 +223,17 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const normalizeForMasking = (text: string): string =>
-      text.normalize('NFKC').replace(ZERO_WIDTH_CHARACTERS, '');
-
     const originalStringData = typeof data === 'string' ? data : undefined;
+    const findMatches = piiMatcher(piiMappings);
 
     const maskText = (text: string): string => {
       if (typeof text !== 'string') {
         return text as unknown as string;
       }
 
-      const hasMappings = Object.keys(piiMappings).length > 0;
-      const normalizedOriginal = normalizeForMasking(text);
-      let maskedText = normalizedOriginal;
-      const sortedPii = Object.entries(piiMappings).sort((a, b) => b[0].length - a[0].length);
-
-      if (hasMappings) {
-        for (const [originalPii, maskedToken] of sortedPii) {
-          const normalizedKey = normalizeForMasking(originalPii);
-          if (normalizedKey && maskedText.includes(normalizedKey)) {
-            maskedText = maskedText.split(normalizedKey).join(maskedToken);
-          }
-        }
-      }
-
-      const replacementsApplied = hasMappings && maskedText !== normalizedOriginal;
-
-      if (replacementsApplied) {
-        return maskedText;
-      }
+      const normalized = normalizePii(text);
+      const spans = findMatches(normalized, text);
+      if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
         return maskedTextOverride;

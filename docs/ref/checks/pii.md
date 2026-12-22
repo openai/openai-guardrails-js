@@ -68,7 +68,11 @@ If you need to detect person names or national registration numbers, consider th
 
 ## Implementation Notes
 
-Under the hood the TypeScript guardrail normalizes text (Unicode NFKC), strips zero-width characters, and runs curated regex patterns for each configured entity. When `detect_encoded_pii` is enabled the check also decodes Base64, URL-encoded, and hexadecimal substrings before rescanning them for matches, remapping any findings back to the original encoded content.
+The guardrail uses Unicode NFKC normalization and checks text both with and without default-ignorable characters. This catches an email split by a soft hyphen and an SSN separated from its label by an invisible control. Masking preserves the surrounding text, including emoji and their joiners.
+
+With `detect_encoded_pii` enabled, the check also looks for PII inside hexadecimal, Base64 and percent-encoded text. It recognizes partially escaped addresses such as `alice%40example.org` and Base64 split by whitespace. Detection is heuristic because ordinary words can also be valid Base64. Keep encoded values separate from surrounding prose when possible.
+
+Each encoded candidate has a **10,000-byte decoded limit**. A larger candidate triggers a tripwire in either mode, even if no plaintext PII was found. The result retains plaintext findings and includes `encoded_analysis_incomplete: true` and an `error` message. Treat that result as incomplete even if `pii_detected` is false.
 
 **Stage-specific behavior is critical:**
 
@@ -79,7 +83,7 @@ Under the hood the TypeScript guardrail normalizes text (Unicode NFKC), strips z
 **PII masking mode** (default, `block=false`):
 
 - Automatically replaces detected PII with placeholder tokens like `<EMAIL_ADDRESS>`, `<US_SSN>`
-- Does not trigger tripwire - allows content through with PII masked
+- Allows masked content through when analysis completes
 
 **Blocking mode** (`block=true`):
 
