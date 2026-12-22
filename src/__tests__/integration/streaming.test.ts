@@ -185,6 +185,46 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
   });
 
+  it.each([false, true])(
+    'checks split audio transcripts before replay (suppressed %s)',
+    async (suppress) => {
+      const events = ['pri', 'vate'].map((text) =>
+        api === 'chat'
+          ? { choices: [{ index: 0, delta: { audio: { transcript: text } } }] }
+          : { type: 'response.audio.transcript.delta', delta: text }
+      );
+      const iterator = await run(async () => stream(events), keywords, suppress);
+      if (!suppress) {
+        await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+        return;
+      }
+      const delivered = [];
+      for await (const event of iterator) {
+        expect(event.guardrail_results.tripwiresTriggered).toBe(true);
+        delivered.push(event);
+      }
+      expect(delivered.slice(0, -1)).toMatchObject(events);
+    }
+  );
+
+  it('keeps the transcript separate from a benign message', async () => {
+    const events =
+      api === 'chat'
+        ? [
+            {
+              choices: [
+                { index: 0, delta: { content: 'hello', audio: { transcript: 'private' } } },
+              ],
+            },
+          ]
+        : [
+            { type: 'response.output_text.delta', delta: 'hello' },
+            { type: 'response.audio.transcript.delta', delta: 'private' },
+          ];
+    const iterator = await run(async () => stream(events), keywords);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+  });
+
   it('blocks split text without delivering any prefix', async () => {
     const events = ['pri', 'vate'].map((text) =>
       api === 'chat'

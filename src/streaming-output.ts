@@ -100,6 +100,7 @@ class Tool {
 type Message = { parts: Map<number, Field>; complete: boolean };
 
 class Choice {
+  readonly transcript = new Field();
   readonly items = new Map<number, Message | Tool>();
 
   private refusal: boolean | undefined;
@@ -159,7 +160,7 @@ class Choice {
       }
     }
     textFields.delete(text);
-    return { text, entries, textFields: [...textFields] };
+    return { text, entries, textFields: [...textFields], transcript: this.transcript.value };
   }
 }
 
@@ -201,6 +202,15 @@ export class StreamOutput {
       if (!delta) invalid();
       choice.textPart(-2, 0, delta.content ?? '');
       if (delta.refusal != null) choice.textPart(-2, 0, delta.refusal, true);
+      // ChatCompletionStream accumulates this field, but Choice.Delta omits it.
+      if ('audio' in delta && delta.audio != null) {
+        const audio = delta.audio;
+        if (typeof audio !== 'object') invalid();
+        if ('transcript' in audio && audio.transcript != null) {
+          if (typeof audio.transcript !== 'string') invalid();
+          choice.transcript.add(audio.transcript);
+        }
+      }
       if (delta.function_call) {
         const fn = delta.function_call;
         this.tool(choice, -1)
@@ -319,6 +329,12 @@ export class StreamOutput {
       unsupportedAction();
 
     switch (event.type) {
+      case 'response.audio.transcript.delta':
+        choice.transcript.add(event.delta);
+        break;
+      case 'response.audio.transcript.done':
+        choice.transcript.add(choice.transcript.value, true);
+        break;
       case 'response.output_text.delta':
       case 'response.refusal.delta':
         choice.textPart(index, part, event.delta, event.type === 'response.refusal.delta');
@@ -388,6 +404,15 @@ export class StreamOutput {
       (this.deltaText && first.text !== this.deltaText)
     )
       invalid();
+    // Keep transcripts out of the SDK's output_text snapshot comparisons.
+    // Check them independently when the same choice also includes prose.
+    for (const choice of choices) {
+      const { transcript, text, textFields } = choice;
+      if (!transcript || transcript === text) continue;
+      if (!text) choice.text = transcript;
+      else if (!textFields.includes(transcript)) textFields.push(transcript);
+      choice.entries.push({ role: 'assistant', content: transcript });
+    }
     return choices;
   }
 }

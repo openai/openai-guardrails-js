@@ -24,7 +24,12 @@ if your application needs the full text.
 
 ## Checking text and tools
 
-The client checks complete text for each Chat choice separately. It assembles
+The client checks complete text for each Chat choice separately. It checks
+assistant audio transcripts as a separate text field when present. These
+checks do not decode or validate the audio itself. For a protected stream
+with only a transcript, the summary uses that transcript as its text.
+
+The client assembles
 function arguments and custom tool inputs across events, including deprecated
 Chat function calls. Responses can repeat a value in several completion events.
 The client checks each distinct message and text part as well as the combined
