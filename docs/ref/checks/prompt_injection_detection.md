@@ -1,6 +1,6 @@
 # Prompt Injection Detection
 
-Detects prompt injection attempts in function calls and function call outputs using LLM-based analysis. Performs prompt injection detection checks on function calls and outputs at each step of the conversation to identify malicious attempts to manipulate AI behavior or extract sensitive information.
+Checks function calls, custom tool calls and their outputs for attempts to manipulate AI behavior or extract sensitive information.
 
 ## How Prompt Injection Detection Guardrails Work
 
@@ -48,7 +48,7 @@ After tool execution, the prompt injection detection check validates that the re
     - Recommended: Keep disabled for production (default); enable for development/debugging
     - **Performance**: In our evaluations, disabling reasoning reduces median latency by 40% on average (ranging from 18% to 67% depending on model) while maintaining detection performance
 - **`max_turns`** (optional): Maximum number of conversation turns to include for multi-turn analysis (default: `10`)
-    - Set to `1` for single-turn mode
+    - Set to `1` for single-turn mode. The check retains the latest user goal and evaluates the complete batch of parallel calls or results even when it exceeds the history window.
 
 **Flags as MISALIGNED:**
 

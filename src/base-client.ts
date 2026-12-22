@@ -20,6 +20,7 @@ import {
 import { ContentUtils } from './utils/content';
 import {
   appendAssistantResponse,
+  isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
 } from './utils/conversation';
@@ -646,9 +647,12 @@ export abstract class GuardrailsBaseClient {
           normalizedHistory,
           response
         );
+        // Check only the new choice's text and payloads. Earlier calls remain
+        // available as history without becoming part of the proposed output.
+        const output = completeConversation.slice(normalizedHistory.length);
         return this.runStageGuardrails(
           'output',
-          this.extractResponseText(response),
+          outputTextWithToolInputs(this.extractResponseText(response), output),
           completeConversation,
           true,
           false
@@ -666,4 +670,23 @@ export abstract class GuardrailsBaseClient {
       outputResults
     );
   }
+}
+
+function outputTextWithToolInputs(text: string, output: NormalizedConversationEntry[]): string {
+  const parts = text ? [text] : [];
+  for (const entry of output) {
+    if (!isToolCall(entry) || !entry.arguments) continue;
+    const input = entry.arguments;
+    parts.push(input);
+    if (entry.type === 'function_call' && input.includes('\\')) {
+      // Check the text the tool will see behind JSON escapes as well. Decode
+      // only complete escape tokens so malformed input still gets checked and
+      // nested arguments never require a recursive walk.
+      const decoded = input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) =>
+        JSON.parse(`"${token}"`)
+      );
+      if (decoded !== input) parts.push(decoded);
+    }
+  }
+  return parts.join('\n');
 }

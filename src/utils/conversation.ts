@@ -170,28 +170,14 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
   const typeValue = item.type;
   const itemType = typeof typeValue === 'string' ? typeValue : null;
 
-  if (itemType === 'function_call' || itemType === 'tool_call') {
-    const fnSection =
-      item.function && typeof item.function === 'object'
-        ? (item.function as Record<string, unknown>)
-        : null;
-    const argsSource =
-      'arguments' in item && item.arguments !== undefined ? item.arguments : fnSection?.arguments;
-
-    return [
-      createConversationEntry({
-        type: 'function_call',
-        tool_name: extractToolName(item),
-        arguments: stringify(argsSource),
-        call_id: stringify('call_id' in item ? item.call_id : item.id),
-      }),
-    ];
+  if (itemType === 'function_call' || itemType === 'tool_call' || itemType === 'custom_tool_call') {
+    return [normalizeToolCall(item, item.call_id ?? item.id)];
   }
 
-  if (itemType === 'function_call_output') {
+  if (itemType === 'function_call_output' || itemType === 'custom_tool_call_output') {
     return [
       createConversationEntry({
-        type: 'function_call_output',
+        type: itemType,
         tool_name: extractToolName(item),
         arguments: stringify(item.arguments),
         output: stringify('output' in item ? item.output : item.content),
@@ -208,19 +194,16 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
     ...(role !== undefined ? { role } : {}),
     content: textContent,
     type: itemType,
+    call_id: role === 'tool' ? stringify(item.tool_call_id ?? item.call_id) : null,
   });
 
-  const toolCalls = Array.isArray(item.tool_calls)
-    ? normalizeToolCalls(item.tool_calls as unknown[])
-    : [];
+  const entries = [entry];
+  if (item.function_call && typeof item.function_call === 'object') {
+    // Chat Completions also supports the legacy single-call field.
+    entries.push(normalizeToolCall(item.function_call as Record<string, unknown>, null));
+  }
 
-  return [entry, ...toolCalls];
-}
-
-function normalizeToolCalls(toolCalls: unknown[]): NormalizedConversationEntry[] {
-  const entries: NormalizedConversationEntry[] = [];
-
-  for (const call of toolCalls) {
+  for (const call of Array.isArray(item.tool_calls) ? item.tool_calls : []) {
     if (call == null) {
       continue;
     }
@@ -230,26 +213,37 @@ function normalizeToolCalls(toolCalls: unknown[]): NormalizedConversationEntry[]
         ? (call as Record<string, unknown>)
         : ({ arguments: call } as Record<string, unknown>);
 
-    const fnSection =
-      record.function && typeof record.function === 'object'
-        ? (record.function as Record<string, unknown>)
-        : null;
-    const argsSource =
-      'arguments' in record && record.arguments !== undefined
-        ? record.arguments
-        : fnSection?.arguments;
-
-    entries.push(
-      createConversationEntry({
-        type: 'function_call',
-        tool_name: extractToolName(record),
-        arguments: stringify(argsSource),
-        call_id: stringify(record.id ?? record.call_id),
-      })
-    );
+    entries.push(normalizeToolCall(record, record.id ?? record.call_id));
   }
 
   return entries;
+}
+
+function normalizeToolCall(
+  call: Record<string, unknown>,
+  callId: unknown
+): NormalizedConversationEntry {
+  const custom = call.type === 'custom' || call.type === 'custom_tool_call';
+  const section = custom ? call.custom : call.function;
+  const details =
+    section && typeof section === 'object' ? (section as Record<string, unknown>) : call;
+
+  // Chat nests the payload, Responses puts it on the item itself. Re-normalizing
+  // history must also preserve a custom call already stored as arguments.
+  return createConversationEntry({
+    type: custom ? 'custom_tool_call' : 'function_call',
+    tool_name: extractToolName(details) ?? extractToolName(call),
+    arguments: stringify((custom ? details.input : details.arguments) ?? call.arguments),
+    call_id: stringify(callId),
+  });
+}
+
+export function isToolCall(entry: NormalizedConversationEntry): boolean {
+  return (
+    entry.type === 'function_call' ||
+    entry.type === 'custom_tool_call' ||
+    entry.type === 'tool_call'
+  );
 }
 
 function normalizeModelResponse(response: unknown): NormalizedConversationEntry[] {
