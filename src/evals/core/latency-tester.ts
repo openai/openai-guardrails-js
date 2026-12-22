@@ -6,6 +6,7 @@
 
 import { type GuardrailBundle, instantiateGuardrails } from '../../runtime';
 import { AsyncRunEngine } from './async-engine';
+import { prepareEvaluation } from './limits';
 import type { Context, Sample } from './types';
 
 /**
@@ -72,13 +73,17 @@ export class LatencyTester {
       return this.emptyLatencyResult();
     }
 
+    const timedSamples = prepareEvaluation(
+      samples.slice(0, Math.ceil(num)),
+      guardrails.map((g) => g.definition.metadata)
+    );
     const ttcTimes: number[] = [];
     const barDesc = desc || 'Latency';
 
     console.log(`${barDesc}: ${num} samples`);
 
     for (let i = 0; i < num; i += 1) {
-      const sample = samples[i];
+      const { sample } = timedSamples[i];
       const start = performance.now() / 1000; // Convert to seconds
       await engine.run(context, [sample], 1, undefined);
       const ttc = performance.now() / 1000 - start;

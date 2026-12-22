@@ -8,6 +8,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { OpenAI } from 'openai';
+import { defaultSpecRegistry } from '../registry';
 import {
   type GuardrailBundle,
   instantiateGuardrails,
@@ -20,6 +21,7 @@ import { BenchmarkReporter } from './core/benchmark-reporter';
 import { GuardrailMetricsCalculator } from './core/calculator';
 import { JsonlDatasetLoader } from './core/jsonl-loader';
 import { LatencyTester } from './core/latency-tester';
+import { prepareEvaluation } from './core/limits';
 import { createRunId, writeJsonReport } from './core/report-files';
 import type { Context, Sample, SampleResult } from './core/types';
 import { BenchmarkVisualizer } from './core/visualizer';
@@ -29,6 +31,8 @@ const DEFAULT_BENCHMARK_MODELS = ['gpt-6.2-sol', 'gpt-6-luna'];
 const DEFAULT_BATCH_SIZE = 32;
 const DEFAULT_LATENCY_ITERATIONS = 25;
 const VALID_STAGES = new Set(['pre_flight', 'input', 'output']);
+
+type CreateEngine = (bundle: GuardrailBundle) => Promise<AsyncRunEngine>;
 
 /**
  * Class for running guardrail evaluations.
@@ -118,7 +122,7 @@ export class GuardrailEval {
     this.azureEndpoint = azureEndpoint;
     this.azureApiVersion = azureApiVersion;
     this.mode = mode;
-    this.models = models || [...DEFAULT_BENCHMARK_MODELS];
+    this.models = [...(models ?? DEFAULT_BENCHMARK_MODELS)];
     this.latencyIterations = latencyIterations;
     this.multiTurn = multiTurn;
     this.maxParallelModels = GuardrailEval._determineParallelModelLimit(
@@ -213,6 +217,44 @@ export class GuardrailEval {
     }
   }
 
+  // Preflight all stages or models together. A later registry update must not
+  // turn a budgeted single pass into a check on every turn of the conversation.
+  private _planRun(samples: Sample[], bundles: GuardrailBundle[]): CreateEngine {
+    const incremental = new Set<string>();
+    const checks = bundles.flatMap((bundle) =>
+      bundle.guardrails.map(({ name }) => {
+        const usesConversationHistory = Boolean(
+          defaultSpecRegistry.get(name)?.metadata?.usesConversationHistory
+        );
+        if (usesConversationHistory) incremental.add(name);
+        return { usesConversationHistory };
+      })
+    );
+    const benchmark = this.mode === 'benchmark';
+    prepareEvaluation(samples, checks, {
+      multiTurn: this.multiTurn,
+      models: benchmark ? this.models.length : 1,
+      latencyIterations: benchmark ? this.latencyIterations : 0,
+    });
+
+    return async (bundle) => {
+      const guardrails = await instantiateGuardrails(bundle);
+      if (this.multiTurn) {
+        for (const { definition } of guardrails) {
+          if (
+            Boolean(definition.metadata?.usesConversationHistory) !==
+            incremental.has(definition.name)
+          ) {
+            throw new Error(
+              'Guardrail conversation requirements changed after evaluation preflight'
+            );
+          }
+        }
+      }
+      return new AsyncRunEngine(guardrails, this.multiTurn);
+    };
+  }
+
   private async _runEvaluation(): Promise<void> {
     const pipelineBundles = await loadPipelineBundles(this.configPath);
     const stagesToEvaluate = this._getValidStages(pipelineBundles);
@@ -228,6 +270,11 @@ export class GuardrailEval {
     const loader = new JsonlDatasetLoader();
     const samples = await loader.load(this.datasetPath);
     console.info(`Loaded ${samples.length} samples from dataset`);
+
+    const createEngine = this._planRun(
+      samples,
+      stagesToEvaluate.map((stage) => (pipelineBundles as Record<string, GuardrailBundle>)[stage])
+    );
 
     const context = this._createContext();
     const calculator = new GuardrailMetricsCalculator();
@@ -245,7 +292,8 @@ export class GuardrailEval {
           pipelineBundles,
           samples,
           context,
-          calculator
+          calculator,
+          createEngine
         );
 
         if (stageResults) {
@@ -300,6 +348,8 @@ export class GuardrailEval {
     const samples = await loader.load(this.datasetPath);
     console.info(`event="benchmark_samples_loaded" duration_ms=0 count=${samples.length}`);
 
+    const createEngine = this._planRun(samples, [stageBundle]);
+
     const context = this._createContext();
     const benchmarkCalculator = new BenchmarkMetricsCalculator();
     const basicCalculator = new GuardrailMetricsCalculator();
@@ -313,7 +363,8 @@ export class GuardrailEval {
       context,
       benchmarkCalculator,
       basicCalculator,
-      pipelineBundles
+      pipelineBundles,
+      createEngine
     );
 
     // Run latency testing
@@ -520,13 +571,12 @@ export class GuardrailEval {
     pipelineBundles: PipelineConfig,
     samples: Sample[],
     context: Context,
-    calculator: GuardrailMetricsCalculator
+    calculator: GuardrailMetricsCalculator,
+    createEngine: CreateEngine
   ): Promise<{ results: SampleResult[]; metrics: Record<string, unknown> } | null> {
     try {
       const stageBundle = (pipelineBundles as Record<string, GuardrailBundle>)[stage];
-      const guardrails = await instantiateGuardrails(stageBundle);
-
-      const engine = new AsyncRunEngine(guardrails, this.multiTurn);
+      const engine = await createEngine(stageBundle);
 
       const stageResults = await engine.run(
         context,
@@ -576,7 +626,8 @@ export class GuardrailEval {
     context: Context,
     benchmarkCalculator: BenchmarkMetricsCalculator,
     basicCalculator: GuardrailMetricsCalculator,
-    pipelineBundles: PipelineConfig
+    pipelineBundles: PipelineConfig,
+    createEngine: CreateEngine
   ): Promise<{
     resultsByModel: Record<string, SampleResult[]>;
     metricsByModel: Record<string, Record<string, number>>;
@@ -633,7 +684,8 @@ export class GuardrailEval {
           context,
           guardrailName,
           benchmarkCalculator,
-          basicCalculator
+          basicCalculator,
+          createEngine
         );
 
         const elapsedMs = performance.now() - startTime;
@@ -698,11 +750,11 @@ export class GuardrailEval {
     context: Context,
     guardrailName: string,
     benchmarkCalculator: BenchmarkMetricsCalculator,
-    basicCalculator: GuardrailMetricsCalculator
+    basicCalculator: GuardrailMetricsCalculator,
+    createEngine: CreateEngine
   ): Promise<{ results: SampleResult[]; metrics: Record<string, number> } | null> {
     try {
-      const guardrails = await instantiateGuardrails(stageBundle);
-      const engine = new AsyncRunEngine(guardrails, this.multiTurn);
+      const engine = await createEngine(stageBundle);
       const chunkTotal =
         this.benchmarkChunkSize && samples.length > 0
           ? Math.max(1, Math.ceil(samples.length / this.benchmarkChunkSize))

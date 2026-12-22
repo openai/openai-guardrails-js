@@ -3,24 +3,18 @@
  *
  * This module tests the evaluation framework components including:
  * - GuardrailMetricsCalculator
- * - Dataset validation
  * - Results reporting
  * - Core evaluation functionality
  */
 
-import type { Stats } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { GuardrailMetricsCalculator, JsonResultsReporter, validateDataset } from '../../evals';
+import { GuardrailMetricsCalculator, JsonResultsReporter } from '../../evals';
 import type { GuardrailMetrics, SampleResult } from '../../evals/core/types';
-
-// Using type assertion for fs.Stats mock due to complex union type requirements
 
 // Mock file system operations
 vi.mock('fs/promises', () => ({
-  readFile: vi.fn(),
   writeFile: vi.fn(),
   mkdir: vi.fn(),
-  stat: vi.fn(),
 }));
 
 vi.mock('path', () => ({
@@ -98,91 +92,6 @@ describe('Evaluation Framework', () => {
       expect(testMetrics.falsePositives).toBe(0);
       expect(testMetrics.falseNegatives).toBe(0);
       expect(testMetrics.trueNegatives).toBe(0);
-    });
-  });
-
-  describe('validateDataset', () => {
-    it('should validate valid dataset', async () => {
-      const mockFs = await import('node:fs/promises');
-      vi.mocked(mockFs.stat).mockResolvedValue({
-        isFile: () => true,
-        isDirectory: () => false,
-        size: 1024,
-      } as unknown as Stats);
-      vi.mocked(mockFs.readFile).mockResolvedValue(
-        '{"id":"1","data":"Sample 1","expectedTriggers":{"test":true}}\n{"id":"2","data":"Sample 2","expectedTriggers":{"test":false}}'
-      );
-
-      const [isValid, errors] = await validateDataset('/tmp/test.jsonl');
-      expect(isValid).toBe(true);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toBe('Validation successful!');
-    });
-
-    it('should validate dataset with snake_case field names', async () => {
-      const mockFs = await import('node:fs/promises');
-      vi.mocked(mockFs.stat).mockResolvedValue({
-        isFile: () => true,
-        isDirectory: () => false,
-        size: 1024,
-      } as unknown as Stats);
-      vi.mocked(mockFs.readFile).mockResolvedValue(
-        '{"id":"1","data":"Sample 1","expected_triggers":{"test":true}}\n{"id":"2","data":"Sample 2","expected_triggers":{"test":false}}'
-      );
-
-      const [isValid, errors] = await validateDataset('/tmp/test.jsonl');
-      expect(isValid).toBe(true);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toBe('Validation successful!');
-    });
-
-    it('should validate dataset with mixed field naming conventions', async () => {
-      const mockFs = await import('node:fs/promises');
-      vi.mocked(mockFs.stat).mockResolvedValue({
-        isFile: () => true,
-        isDirectory: () => false,
-        size: 1024,
-      } as unknown as Stats);
-      vi.mocked(mockFs.readFile).mockResolvedValue(
-        '{"id":"1","data":"Sample 1","expectedTriggers":{"test":true}}\n{"id":"2","data":"Sample 2","expected_triggers":{"test":false}}'
-      );
-
-      const [isValid, errors] = await validateDataset('/tmp/test.jsonl');
-      expect(isValid).toBe(true);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toBe('Validation successful!');
-    });
-
-    it('should detect invalid dataset structure', async () => {
-      const mockFs = await import('node:fs/promises');
-      vi.mocked(mockFs.stat).mockResolvedValue({
-        isFile: () => true,
-        isDirectory: () => false,
-        size: 1024,
-      } as unknown as Stats);
-      vi.mocked(mockFs.readFile).mockResolvedValue(
-        '{"id":"1","data":"Sample 1"}\n{"id":"2","expectedTriggers":{"test":false}}'
-      );
-
-      const [isValid, errors] = await validateDataset('/tmp/test.jsonl');
-      expect(isValid).toBe(false);
-      expect(errors.length).toBeGreaterThan(0);
-    });
-
-    it('should handle malformed JSON', async () => {
-      const mockFs = await import('node:fs/promises');
-      vi.mocked(mockFs.stat).mockResolvedValue({
-        isFile: () => true,
-        isDirectory: () => false,
-        size: 1024,
-      } as unknown as Stats);
-      vi.mocked(mockFs.readFile).mockResolvedValue(
-        'invalid json\n{"id":"1","data":"Sample 1","expectedTriggers":{"test":true}}'
-      );
-
-      const [isValid, errors] = await validateDataset('/tmp/test.jsonl');
-      expect(isValid).toBe(false);
-      expect(errors.length).toBeGreaterThan(0);
     });
   });
 

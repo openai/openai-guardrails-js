@@ -102,6 +102,40 @@ The `data` field supports:
 }
 ```
 
+## Dataset and run limits
+
+The CLI and `GuardrailEval.run()` reject a run that exceeds any limit before
+running guardrail checks. Use `guardrails validate-dataset <path>` to check
+the file and conversation limits independently of your configuration.
+
+| Resource | Maximum |
+| --- | --- |
+| Regular JSONL file | 16 MiB and 10,000 nonblank records |
+| Line before trimming | 256 KiB in UTF-8, excluding the LF delimiter |
+| JSON nesting | 32 levels of arrays and objects, checked separately for the record and JSON inside `data` |
+| Conversation | 128 normalized turns per sample, including expanded tool calls |
+| Guardrail invocations | 10,000 per run |
+| Estimated serialized work | 64 MiB per run |
+
+Each selected guardrail runs once per sample. With `--multi-turn`, a
+conversation-aware guardrail can run once per turn. The estimate assumes
+no early tripwires. It includes all selected stages or benchmark models,
+including the single-pass latency checks for each model. For example, 200
+samples of 25 turns with one conversation-aware guardrail across two models
+can use all 10,000 invocations before latency testing.
+
+For each invocation, the evaluator counts the UTF-8 size of the compact JSON
+sample and the full normalized history formatted with two-space indentation.
+It counts the history twice for incremental checks because the history can
+also serve as the input when a turn has no text. This conservative estimate
+bounds repeated processing of growing histories. Actual API costs also depend
+on the guardrail, model and retries.
+
+Split large files into separate runs, shorten conversations, or select fewer
+stages or models. Smaller batches and benchmark chunks leave the run totals
+unchanged. The same invocation and work limits apply to each direct call to
+`AsyncRunEngine.run()` or `LatencyTester.testGuardrailLatencyForModel()`.
+
 ## Output Structure
 
 ### Evaluation Mode

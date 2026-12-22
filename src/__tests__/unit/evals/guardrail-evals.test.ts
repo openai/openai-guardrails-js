@@ -45,7 +45,10 @@ describe('GuardrailEval benchmark models', () => {
       'benchmark',
     ] as const;
     expect(new GuardrailEval(...args)).toMatchObject({ models: ['gpt-6.2-sol', 'gpt-6-luna'] });
-    expect(new GuardrailEval(...args, ['team-b', 'team-a'])).toMatchObject({
+    const models = ['team-b', 'team-a'];
+    const benchmark = new GuardrailEval(...args, models);
+    models.push('late-addition');
+    expect(benchmark).toMatchObject({
       models: ['team-b', 'team-a'],
     });
   });

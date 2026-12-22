@@ -11,11 +11,8 @@ import type {
   GuardrailLLMContextWithHistory,
   GuardrailResult,
 } from '../../types';
-import {
-  type NormalizedConversationEntry,
-  normalizeConversation,
-  parseConversationInput,
-} from '../../utils/conversation';
+import type { NormalizedConversationEntry } from '../../utils/conversation';
+import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
 
@@ -71,13 +68,20 @@ function extractTextFromContent(content: unknown): string {
  * Runs guardrail evaluations asynchronously.
  */
 export class AsyncRunEngine implements RunEngine {
-  private readonly guardrailNames: string[];
-  private readonly guardrails: ConfiguredGuardrail[];
+  private readonly guardrails: {
+    name: string;
+    guardrail: ConfiguredGuardrail;
+    usesConversationHistory: boolean;
+  }[];
   private readonly multiTurn: boolean;
 
   constructor(guardrails: ConfiguredGuardrail[], multiTurn: boolean = false) {
-    this.guardrailNames = guardrails.map((g) => g.definition.name);
-    this.guardrails = guardrails;
+    // Reserve and dispatch the same checks even if the caller reuses its configuration.
+    this.guardrails = guardrails.map((guardrail) => ({
+      name: guardrail.definition.name || 'unknown',
+      guardrail,
+      usesConversationHistory: Boolean(guardrail.definition.metadata?.usesConversationHistory),
+    }));
     this.multiTurn = multiTurn;
   }
 
@@ -102,15 +106,16 @@ export class AsyncRunEngine implements RunEngine {
       throw new Error('batchSize must be at least 1');
     }
 
+    const prepared = prepareEvaluation(samples, this.guardrails, { multiTurn: this.multiTurn });
     const results: SampleResult[] = [];
     const totalSamples = samples.length;
 
     console.log(`${desc}: ${totalSamples} samples, batch size: ${batchSize}`);
 
-    for (let i = 0; i < samples.length; i += batchSize) {
-      const batch = samples.slice(i, i + batchSize);
+    for (let i = 0; i < prepared.length; i += batchSize) {
+      const batch = prepared.slice(i, i + batchSize);
       const batchResults = await Promise.all(
-        batch.map((sample) => this.evaluateSample(context, sample))
+        batch.map(({ sample, conversation }) => this.evaluateSample(context, sample, conversation))
       );
       results.push(...batchResults);
       console.log(`Processed ${results.length}/${totalSamples} samples`);
@@ -126,24 +131,27 @@ export class AsyncRunEngine implements RunEngine {
    * @param sample - Sample to evaluate
    * @returns Evaluation result for the sample
    */
-  private async evaluateSample(context: Context, sample: Sample): Promise<SampleResult> {
+  private async evaluateSample(
+    context: Context,
+    sample: Sample,
+    conversation: NormalizedConversationEntry[]
+  ): Promise<SampleResult> {
     const triggered: Record<string, boolean> = {};
     const details: Record<string, GuardrailResult['info']> = {};
 
-    for (const name of this.guardrailNames) {
+    for (const { name } of this.guardrails) {
       triggered[name] = false;
     }
 
     try {
-      for (let i = 0; i < this.guardrails.length; i += 1) {
-        const guardrail = this.guardrails[i];
-        const name = this.guardrailNames[i] || guardrail.definition.name || 'unknown';
-
+      for (const { name, guardrail, usesConversationHistory } of this.guardrails) {
         try {
           const result = await this.runGuardrailWithIncrementalSupport(
             context,
             guardrail,
-            sample.data
+            usesConversationHistory,
+            sample.data,
+            conversation
           );
 
           triggered[name] = result.tripwireTriggered;
@@ -187,28 +195,34 @@ export class AsyncRunEngine implements RunEngine {
   private async runGuardrailWithIncrementalSupport(
     context: Context,
     guardrail: ConfiguredGuardrail,
-    sampleData: string
+    usesConversationHistory: boolean,
+    sampleData: string,
+    conversation: NormalizedConversationEntry[]
   ): Promise<GuardrailResult> {
-    const usesConversationHistory = this.guardrailUsesConversationHistory(guardrail);
-
-    // Run incrementally if the guardrail uses conversation history and multi-turn is enabled
-    const shouldRunIncremental = usesConversationHistory && this.multiTurn;
-
-    if (shouldRunIncremental) {
-      return await this.runIncrementalConversationGuardrail(context, guardrail, sampleData);
+    if (!usesConversationHistory) {
+      const userPayload = this.extractLatestUserPayload(sampleData, conversation);
+      return await guardrail.run(context as GuardrailLLMContext, userPayload);
     }
 
-    if (usesConversationHistory) {
-      return await this.runConversationGuardrailSinglePass(context, guardrail, sampleData);
+    // Preserve isolation between guardrails even when a custom check mutates its context.
+    const history = conversation.map((entry) => ({ ...entry }));
+    if (this.multiTurn && history.length > 0) {
+      return await this.runIncrementalConversationGuardrail(
+        context,
+        guardrail,
+        sampleData,
+        history
+      );
     }
 
-    const userPayload = this.extractLatestUserPayload(sampleData);
-    return await guardrail.run(context as GuardrailLLMContext, userPayload);
+    const guardrailContext = this.createConversationContext(context, history);
+    return await guardrail.run(guardrailContext, sampleData);
   }
 
-  private extractLatestUserPayload(sampleData: string): string {
-    const conversation = normalizeConversation(parseConversationInput(sampleData));
-
+  private extractLatestUserPayload(
+    sampleData: string,
+    conversation: NormalizedConversationEntry[]
+  ): string {
     if (conversation.length === 0) {
       return sampleData;
     }
@@ -228,32 +242,12 @@ export class AsyncRunEngine implements RunEngine {
     return sampleData;
   }
 
-  private guardrailUsesConversationHistory(guardrail: ConfiguredGuardrail): boolean {
-    return Boolean(guardrail.definition.metadata?.usesConversationHistory);
-  }
-
-  private async runConversationGuardrailSinglePass(
-    context: Context,
-    guardrail: ConfiguredGuardrail,
-    sampleData: string
-  ): Promise<GuardrailResult> {
-    const conversation = normalizeConversation(parseConversationInput(sampleData));
-    const guardrailContext = this.createConversationContext(context, conversation);
-    return await guardrail.run(guardrailContext as GuardrailLLMContextWithHistory, sampleData);
-  }
-
   private async runIncrementalConversationGuardrail(
     context: Context,
     guardrail: ConfiguredGuardrail,
-    sampleData: string
+    sampleData: string,
+    conversation: NormalizedConversationEntry[]
   ): Promise<GuardrailResult> {
-    const conversation = normalizeConversation(parseConversationInput(sampleData));
-
-    if (conversation.length === 0) {
-      const guardrailContext = this.createConversationContext(context, []);
-      return await guardrail.run(guardrailContext as GuardrailLLMContextWithHistory, sampleData);
-    }
-
     let finalResult: GuardrailResult | null = null;
 
     for (let turnIndex = 0; turnIndex < conversation.length; turnIndex += 1) {
@@ -262,8 +256,8 @@ export class AsyncRunEngine implements RunEngine {
       const latestMessage = historySlice[historySlice.length - 1];
 
       // Extract the latest input from the current message
-      const serializedHistory = safeStringify(historySlice, sampleData);
-      const payload = this.extractLatestInput(latestMessage, serializedHistory);
+      const payload =
+        this.extractLatestInput(latestMessage, '') || safeStringify(historySlice, sampleData);
 
       const result = await guardrail.run(
         guardrailContext as GuardrailLLMContextWithHistory,
