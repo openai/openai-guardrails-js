@@ -75,6 +75,7 @@ vi.mock('../../runtime', () => ({
 // Mock the registry
 vi.mock('../../registry', () => ({
   defaultSpecRegistry: {
+    register: vi.fn(),
     get: vi.fn(() => ({
       instantiate: vi.fn(() => ({ run: vi.fn() })),
     })),

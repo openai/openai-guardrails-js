@@ -292,6 +292,32 @@ describe('GuardrailAgent boundaries', () => {
     expect(model.calls).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    'normalizes whitespace around a phone number split across user text parts, strict=%s',
+    async (strict) => {
+      const model = new ScriptedModel([[assistantMessage('Unexpected')]]);
+      const agent = await createAgent(
+        {
+          pre_flight: {
+            guardrails: [
+              {
+                name: 'Contains PII',
+                config: { entities: ['PHONE_NUMBER'], block: false, detect_encoded_pii: false },
+              },
+            ],
+          },
+        },
+        { model },
+        strict
+      );
+      const content = ['123 ', ' 456 7890'].map((text) => ({ type: 'input_text' as const, text }));
+      await expect(runner.run(agent, [{ role: 'user', content }])).rejects.toThrow(
+        InputGuardrailTripwireTriggered
+      );
+      expect(model.calls).toHaveLength(0);
+    }
+  );
+
   it('keeps the word boundary before an SSN split across user text parts', async () => {
     const model = new ScriptedModel([]);
     const agent = await createAgent(
@@ -345,6 +371,98 @@ describe('GuardrailAgent boundaries', () => {
       defaultSpecRegistry.remove(name);
     }
   });
+
+  it('checks distinct custom preflight inputs without repeating built-in remote checks', async () => {
+    const name = 'Record preflight';
+    const seen: string[] = [];
+    defaultSpecRegistry.register(
+      name,
+      (_context, text: string) => {
+        seen.push(text);
+        return { tripwireTriggered: false, info: {} };
+      },
+      name
+    );
+    try {
+      const model = new ScriptedModel([[assistantMessage('Done')]]);
+      const agent = await createAgent(
+        {
+          pre_flight: {
+            guardrails: [
+              { name, config: {} },
+              { name: 'Moderation', config: { categories: ['hate'] } },
+            ],
+          },
+        },
+        { model }
+      );
+      const create = vi.fn(async () => ({ results: [{ categories: {} }] }));
+      const context = { guardrailLlm: { moderations: { create } } };
+      const input: AgentInputItem[] = [
+        { role: 'user', content: 'First' },
+        assistantMessage('Reply'),
+        { role: 'user', content: 'First' },
+        { role: 'user', content: 'Last' },
+      ];
+      await runner.run(agent, input, { context });
+      expect(seen).toEqual(['First', 'Last']);
+      expect(create).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ input: 'Last' }));
+      model.assertComplete();
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  });
+
+  it.each(['live', 'serialized', 'ESM'])(
+    'does not replay a rejected pending rewrite after an approval (%s)',
+    async (mode) => {
+      const name = 'Pending rewrite';
+      defaultSpecRegistry.register(
+        name,
+        (_context, text) => ({
+          tripwireTriggered: false,
+          info: text === 'private' ? { checked_text: 'redacted' } : {},
+        }),
+        name
+      );
+      try {
+        const sdk = mode === 'ESM' ? new EsmRunner({ tracingDisabled: true }) : runner;
+        const model = new ScriptedModel([
+          [functionCall('lookup', {}, { callId: 'lookup-1' })],
+          [assistantMessage('Unexpected')],
+        ]);
+        const execute = vi.fn(async () => 'Ready');
+        const lookup = tool({
+          name: 'lookup',
+          description: 'Look up a record',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute,
+        });
+        const agent = await createAgent(
+          { pre_flight: { guardrails: [{ name, config: {} }] } },
+          { model, tools: [lookup] },
+          false
+        );
+        const paused = await sdk.run(agent, 'Look up a record');
+        paused.state.approve(paused.interruptions[0]);
+        paused.state.addInput('private');
+        const rejected = sdk.run(agent, paused.state);
+        await expect(rejected).rejects.toThrow(/Redact the input/);
+        const state = await rejected.catch((error) => error.state);
+        state.addInput('Continue');
+        expect(state.pendingInput).toMatchObject([{ content: 'private' }, { content: 'Continue' }]);
+        const retry =
+          mode === 'serialized' ? await RunState.fromString(agent, state.toString()) : state;
+        await expect(sdk.run(agent, retry)).rejects.toThrow(/Redact the input/);
+        expect(model.calls).toHaveLength(1);
+        expect(execute).toHaveBeenCalledOnce();
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
 
   it.each([
     { response: 'ok\nforbidden', nested: ['safe'] },

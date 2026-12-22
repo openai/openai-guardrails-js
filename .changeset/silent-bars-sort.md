@@ -4,6 +4,8 @@
 
 GuardrailAgent now blocks preflight inputs that require masking. Redact user text before running the agent. Structured output checks inspect the complete JSON object and can run again on decoded text when it contains escapes. Apply non-JSON transformations after the run. Secret Keys also checks individual strings and stops structured results with more than 128 distinct string values.
 
+Custom preflight checks can run once per distinct user text, including pending messages on resume. Account for additional requests if your custom check calls a remote service.
+
 Prompt Injection Detection checks each function call before execution and each result before reuse, including replacement messages from tool guardrails. For tools with `outputSchema`, handle malformed JSON arguments, denied approvals and input rejections as `ToolCallError` in your application. The detector disables unchecked pre-execution `errorFunction` fallbacks.
 
 The detector adds judge requests and requires a text user goal. For tools without `outputSchema`, the judge can see both the SDK's serialized result and the joined text that Chat Completions receives. Use the matching CommonJS Runner when resuming with new input, a fresh `RunContext` per run, and `RunState.fromStringWithContext()` to restore injected judge clients.

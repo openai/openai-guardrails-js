@@ -20,6 +20,7 @@ import type {
   ToolOutputGuardrailData,
 } from '@openai/agents';
 import { z } from 'zod';
+import * as checks from './checks';
 import {
   type ConfiguredGuardrail,
   instantiateGuardrails,
@@ -737,31 +738,44 @@ function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
           .map((part) => part.text);
         // The detector can preserve a zero-width word boundary before an
         // identifier while ignoring a second boundary inside the same value.
-        return parts.length > 1 && parts.some((text) => text.trim())
-          ? [parts.join('\u200b'), parts.join(' ')]
-          : parts;
+        if (parts.length < 2 || !parts.some((text) => text.trim())) return parts;
+        // Retain the usual SDK text projection too. Spaces on either side
+        // of a part boundary can otherwise hide a phone number.
+        return [
+          ...new Set([
+            parts.join('\u200b'),
+            parts.join(' '),
+            extractTextFromContentParts(item.content),
+          ]),
+        ];
       });
 }
 
-async function checkPreflightPii(guardrail: ConfiguredGuardrail, texts: string[]) {
+async function checkPreflightTexts(
+  guardrail: ConfiguredGuardrail,
+  texts: string[],
+  context: object = {},
+  raiseGuardrailErrors = true
+) {
+  const pii = guardrail.definition.name === 'Contains PII';
   // Preserve the detector's empty-input error when no user text is available.
   const nonempty = texts.filter((text) => text.trim());
   let outputInfo: Record<string, unknown> = {};
   let failure: { error: unknown } | undefined;
   for (const text of nonempty.length ? nonempty : ['']) {
     try {
-      const result = await guardrail.run({}, text);
+      const result = await guardrail.run(context, text);
       if (
-        result.tripwireTriggered ||
-        result.info.pii_detected ||
-        (typeof result.info.checked_text === 'string' && result.info.checked_text !== text)
+        (pii && (result.tripwireTriggered || result.info.pii_detected)) ||
+        (typeof result.info?.checked_text === 'string' && result.info.checked_text !== text)
       ) {
         return blockedRewrite(guardrail);
       }
-      if (result.executionFailed) {
-        throw result.originalException ?? new Error('Preflight PII check failed');
+      if (raiseGuardrailErrors && result.executionFailed) {
+        throw result.originalException ?? new Error('Guardrail execution failed');
       }
       outputInfo = { ...result.info, input: text };
+      if (result.tripwireTriggered) return { outputInfo, tripwireTriggered: true };
     } catch (error) {
       // A failure in reporting mode must not hide a later required rewrite.
       failure ??= { error };
@@ -1018,6 +1032,8 @@ function guardFunctionTools(
   };
 }
 
+const builtInChecks = new Set<unknown>(Object.values(checks));
+
 function createInputGuardrailsFromStage(
   stageName: string,
   guardrails: ConfiguredGuardrail[],
@@ -1032,7 +1048,7 @@ function createInputGuardrailsFromStage(
 
       try {
         if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-          return await checkPreflightPii(guardrail, preflightUserTexts(input));
+          return await checkPreflightTexts(guardrail, preflightUserTexts(input));
         }
 
         const guardContext = ensureGuardrailContext(context, agentContext);
@@ -1051,18 +1067,29 @@ function createInputGuardrailsFromStage(
 
         const inputText = resolveInputText(input, conversationHistory);
 
+        if (stageName === 'pre_flight') {
+          const texts = new Set<string>();
+          // A resume can retain rejected pending messages and skip agent_start.
+          // Custom checks may return checked_text only for specific messages.
+          if (!builtInChecks.has(guardrail.definition.checkFn)) {
+            for (const item of normalizedItems) {
+              const text = item.role === 'user' && item.content?.trim();
+              if (text && text !== inputText) texts.add(text);
+            }
+          }
+          texts.add(inputText);
+          return await checkPreflightTexts(
+            guardrail,
+            [...texts],
+            ctxWithConversation,
+            raiseGuardrailErrors
+          );
+        }
+
         const result: GuardrailResult = await guardrail.run(ctxWithConversation, inputText);
 
         if (raiseGuardrailErrors && result.executionFailed) {
           throw result.originalException ?? new Error('Guardrail execution failed');
-        }
-
-        if (
-          stageName === 'pre_flight' &&
-          typeof result.info?.checked_text === 'string' &&
-          result.info.checked_text !== inputText
-        ) {
-          return blockedRewrite(guardrail);
         }
 
         return {

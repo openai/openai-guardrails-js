@@ -116,7 +116,10 @@ guardrails when handing off a running conversation.
 guardrails cannot replace the submitted messages. If preflight detects PII
 in any supplied user turn, including session history, `GuardrailAgent` raises
 `InputGuardrailTripwireTriggered` even with `block: false`. A custom preflight
-check that returns a different `checked_text` also stops dispatch. To continue,
+check that returns a different `checked_text` also stops dispatch. Custom
+preflight checks run once per distinct user text in the supplied input,
+including session history or pending messages on resume. This can add calls
+if a custom check uses a remote service. To continue after a rejection,
 redact the affected messages and start a new run with clean history.
 `RunState.addInput()` leaves the rejected message in place. Preflight
 allows the exact user text originally checked or the exact text after the
