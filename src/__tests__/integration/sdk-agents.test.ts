@@ -1061,6 +1061,28 @@ describe('GuardrailAgent boundaries', () => {
     model.assertComplete();
   });
 
+  it('retains anchored JSON patterns for a structured finalOutput', async () => {
+    const outputType = z.object({ finalOutput: z.object({ pin: z.string() }), note: z.string() });
+    const safe = { finalOutput: { pin: 'none' }, note: 'ok' };
+    const model = new ScriptedModel([
+      [assistantMessage('{"finalOutput":{"pin":"1234"},"note":"ok"}')],
+      [assistantMessage(JSON.stringify(safe))],
+    ]);
+    const agent = await createAgent(
+      {
+        output: {
+          guardrails: [
+            { name: 'Secret Keys', config: { custom_regex: ['^[{]"pin":"[0-9]{4}"[}]$'] } },
+          ],
+        },
+      },
+      { model, outputType }
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    await expect(runner.run(agent, 'Question')).resolves.toMatchObject({ finalOutput: safe });
+    model.assertComplete();
+  });
+
   it('bounds Secret Keys checks by distinct structured values', async () => {
     const outputType = z.object({ response: z.string(), n: z.array(z.string()) });
     const n = Array.from({ length: 128 }, (_, i) => String(i));

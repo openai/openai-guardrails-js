@@ -501,6 +501,7 @@ const jsonOutput = z.json();
 const MAX_SECRET_FIELDS = 128;
 
 interface SecretFields {
+  finalOutput?: unknown;
   tokens: string[];
   values: Set<string>;
 }
@@ -528,6 +529,16 @@ function resolveOutputText(agentOutput: unknown, secretFields?: SecretFields): s
         throw new TypeError('Expected a JSON array without additional properties');
       }
       if (secretFields) {
+        // The previous SDK adapter checked a non-string finalOutput on
+        // its own. Keep that exact snapshot for anchored JSON patterns.
+        if (
+          this === snapshot &&
+          key === 'finalOutput' &&
+          !('response' in this) &&
+          typeof value !== 'string'
+        ) {
+          secretFields.finalOutput = value;
+        }
         const { tokens, values } = secretFields;
         if (key && !Array.isArray(this)) tokens.push(key);
         if (value === null || typeof value !== 'object') tokens.push(String(value));
@@ -1295,17 +1306,19 @@ function createOutputGuardrailsFromStage(
         }
         // Keep existing patterns spanning JSON names and values. The regular
         // detector separately scores the decoded fields without delimiters.
-        if (
-          secretFields &&
-          blocksStructuredSecretPattern(
-            outputText,
-            (guardrail.config as checks.SecretKeysConfig).custom_regex
-          )
-        ) {
-          return {
-            tripwireTriggered: true,
-            outputInfo: { guardrail_name: guardrail.definition.name },
-          };
+        if (secretFields) {
+          const patterns = (guardrail.config as checks.SecretKeysConfig).custom_regex;
+          if (
+            blocksStructuredSecretPattern(outputText, patterns) ||
+            (patterns?.length &&
+              secretFields.finalOutput !== undefined &&
+              blocksStructuredSecretPattern(JSON.stringify(secretFields.finalOutput), patterns))
+          ) {
+            return {
+              tripwireTriggered: true,
+              outputInfo: { guardrail_name: guardrail.definition.name },
+            };
+          }
         }
         const normalizedItems = normalizeAgentOutput(outputText);
         let ctxWithConversation: GuardrailLLMContext;
