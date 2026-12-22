@@ -1017,6 +1017,47 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
+  it.each(['prototype', 'hidden field', 'frozen tool', 'dynamic field'])(
+    'preserves approval checks that depend on a %s',
+    async (kind) => {
+      const model = new ScriptedModel([[call], [assistantMessage('Done')]]);
+      const execute = vi.fn(async () => result);
+      class WriteTool {
+        declare permission?: string;
+      }
+      const guarded = Object.assign(new WriteTool(), forecast(execute), {
+        async needsApproval(this: WriteTool) {
+          if (kind === 'prototype') return this instanceof WriteTool;
+          if (kind === 'frozen tool') {
+            return (
+              Object.isFrozen(this) &&
+              Object.getOwnPropertyDescriptor(this, 'invoke')?.writable === false
+            );
+          }
+          if (kind === 'dynamic field') {
+            this.permission = 'write';
+            if (!Object.getOwnPropertyDescriptor(this, 'permission')) return false;
+          }
+          return 'permission' in this && this.permission === 'write';
+        },
+      });
+      if (kind === 'hidden field') Object.defineProperty(guarded, 'permission', { value: 'write' });
+      if (kind === 'frozen tool') Object.freeze(guarded);
+      const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+      const { context, create } = judge(false, false);
+      const paused = await runner.run(agent, user, { context });
+      expect(paused.interruptions).toHaveLength(1);
+      expect(execute).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (kind === 'dynamic field') expect(guarded.permission).toBe('write');
+      paused.state.approve(paused.interruptions[0]);
+      await runner.run(agent, paused.state);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledTimes(2);
+      model.assertComplete();
+    }
+  );
+
   it.each([
     'assigned fields',
     'inherited approval method',

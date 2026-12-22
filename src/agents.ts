@@ -941,17 +941,31 @@ function guardFunctionTools(
         inputGuardrails: [...inputs, input],
         outputGuardrails: [...outputs, output],
       };
-      // Forward state and preserve invoke and needsApproval exactly. The SDK
-      // keys input parsers and approval policies by function identity.
-      const view = { ...tool, ...overrides };
+      // Approval policies can inspect their receiver's class and descriptors.
+      // Install the hooks on a separate view even for frozen tools, keeping
+      // the original functions that the SDK uses as parser and policy keys.
+      const view: typeof tool = Object.create(Object.getPrototypeOf(tool), {
+        ...Object.getOwnPropertyDescriptors(tool),
+        ...Object.getOwnPropertyDescriptors(overrides),
+      });
+      if (Object.isFrozen(tool)) Object.freeze(view);
+      else if (Object.isSealed(tool)) Object.seal(view);
+      else if (!Object.isExtensible(tool)) Object.preventExtensions(view);
       const receiver = (key: PropertyKey) =>
         Object.getOwnPropertyDescriptor(overrides, key) ? view : tool;
       return new Proxy(view, {
+        has(_target, key) {
+          return Reflect.has(receiver(key), key);
+        },
         get(_target, key) {
           return Reflect.get(receiver(key), key);
         },
-        set(_target, key, value) {
-          return Reflect.set(receiver(key), key, value);
+        set(target, key, value) {
+          const source = receiver(key);
+          if (!Reflect.set(source, key, value)) return false;
+          // Keep own-property checks in sync with state assigned via this.
+          const property = Reflect.getOwnPropertyDescriptor(source, key);
+          return source === target || !property || Reflect.defineProperty(target, key, property);
         },
       });
     });
