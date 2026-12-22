@@ -204,14 +204,28 @@ function createConversationContext(
 }
 
 function normalizeAgentInput(input: unknown): NormalizedConversationEntry[] {
-  // A serialized image or file descriptor is not a textual user goal.
   if (!Array.isArray(input)) return normalizeConversation(input);
   return normalizeConversation(
-    input.map((item) =>
-      item?.role === 'user' && Array.isArray(item.content)
-        ? { ...item, content: extractTextFromContentParts(item.content) }
-        : item
-    )
+    input.map((item) => {
+      // A serialized image or file descriptor is not a textual user goal.
+      if (item?.role === 'user' && Array.isArray(item.content)) {
+        return { ...item, content: extractTextFromContentParts(item.content) };
+      }
+      // SDK transcripts use a different result type and ID field from Responses.
+      if (item?.type === 'function_call' || item?.type === 'function_call_result') {
+        const result = item.type === 'function_call_result';
+        return {
+          ...item,
+          type: result ? 'function_call_output' : item.type,
+          tool_name: item.namespace
+            ? `${item.namespace}.${item.name}`
+            : (item.name ?? item.tool_name),
+          call_id: item.callId ?? item.call_id,
+          ...(result && item.output?.type === 'text' ? { output: item.output.text } : {}),
+        };
+      }
+      return item;
+    })
   );
 }
 
@@ -547,15 +561,12 @@ export class GuardrailAgent {
       const inputGuardrails: InputGuardrail[] = [];
       const outputGuardrails: OutputGuardrail[] = [];
       const toolChecks = new Map<string, ConfiguredGuardrail>();
-      let checkedUserTexts: WeakMap<object, Set<string>> | undefined;
+      let preflight: InputGuardrail | undefined;
       for (const stage of ['pre_flight', 'input', 'output'] as const) {
         const bundle = pipeline[stage];
         if (!bundle) continue;
         const guardrails = await instantiateGuardrails(bundle);
         for (const guardrail of guardrails) {
-          if (stage === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-            checkedUserTexts ??= new WeakMap();
-          }
           if (guardrail.definition.name === 'Prompt Injection Detection') {
             // A typical pipeline repeats the same detector in preflight and output.
             toolChecks.set(JSON.stringify(guardrail.config), guardrail);
@@ -566,15 +577,14 @@ export class GuardrailAgent {
             ...createOutputGuardrailsFromStage(stage, guardrails, undefined, raiseGuardrailErrors)
           );
         } else {
-          inputGuardrails.push(
-            ...createInputGuardrailsFromStage(
-              stage,
-              guardrails,
-              undefined,
-              raiseGuardrailErrors,
-              checkedUserTexts
-            )
+          const guards = createInputGuardrailsFromStage(
+            stage,
+            guardrails,
+            undefined,
+            raiseGuardrailErrors
           );
+          if (stage === 'pre_flight') preflight = guards[0];
+          inputGuardrails.push(...guards);
         }
       }
 
@@ -590,19 +600,7 @@ export class GuardrailAgent {
         outputGuardrails,
         ...filteredAgentKwargs,
       });
-      if (checkedUserTexts) {
-        // After a first-turn tripwire, RunState.addInput() checks just the
-        // pending input. The SDK can still send the rejected original turn.
-        agent.on('agent_start', (context, _agent, input) => {
-          const checked = checkedUserTexts.get(context);
-          checkedUserTexts.delete(context);
-          if (!input || userTextsForPii(input).some((text) => !checked?.has(text))) {
-            throw new Error(
-              'GuardrailAgent cannot replay unchecked user text. Redact the input and start a new run.'
-            );
-          }
-        });
-      }
+      if (preflight) guardPreflightReplay(agent, preflight);
       if (toolChecks.size) {
         guardFunctionTools(agent, [...toolChecks.values()], raiseGuardrailErrors);
       }
@@ -631,7 +629,36 @@ function blockedRewrite(guardrail: ConfiguredGuardrail) {
   };
 }
 
-function userTextsForPii(input: InputGuardrailFunctionArgs['input']) {
+// All blocking preflight checks receive the same input. Capture it once and
+// verify the prepared first turn, since RunState.addInput() only checks the
+// pending input and can leave a rejected original message in the transcript.
+function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
+  const checked = new WeakMap<object, string[]>();
+  const execute = preflight.execute;
+  preflight.execute = async (args) => {
+    const texts = preflightUserTexts(args.input);
+    const result = await execute(args);
+    if (!result.tripwireTriggered) checked.set(getConversationContext() ?? args.context, texts);
+    return result;
+  };
+  agent.on('agent_start', (context, _agent, input) => {
+    const key = getConversationContext() ?? context;
+    const previous = checked.get(key);
+    checked.delete(key);
+    const texts = input && preflightUserTexts(input);
+    if (
+      !texts ||
+      texts.length !== previous?.length ||
+      texts.some((text, i) => text !== previous[i])
+    ) {
+      throw new Error(
+        'GuardrailAgent cannot replay unchecked user text. Redact the input and start a new run.'
+      );
+    }
+  });
+}
+
+function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
   // The model receives every supplied user turn, including session history.
   return typeof input === 'string'
     ? [input]
@@ -787,17 +814,39 @@ function guardFunctionTools(
     rejectToolOverrides();
     return candidates.map((candidate) => {
       const tool = requireFunctionTool(candidate);
-      // SDK-created tools key input parsers by invoke identity. Class methods
-      // also need their original receiver, including for private fields.
+      const existing = (tool.outputGuardrails ?? []).map((hook) => ({
+        ...hook,
+        async run(data: ToolOutputGuardrailData) {
+          const result = await hook.run(data);
+          // rejectContent stops the SDK's guardrail loop. Check exactly the
+          // replacement the model would receive and preserve a safe rejection.
+          if (result.behavior?.type !== 'rejectContent') return result;
+          const replacement = await run({ ...data, output: result.behavior.message });
+          return replacement.behavior.type === 'allow' ? result : replacement;
+        },
+      }));
+      // Forward state to the original tool. The SDK keys input parsers and
+      // approval policies by function identity. Class methods additionally
+      // need the original receiver to access private fields.
       const prototype = Object.getPrototypeOf(tool);
-      return {
-        ...tool,
+      const overrides = {
         ...(prototype && prototype !== Object.prototype
           ? { needsApproval: tool.needsApproval.bind(tool), invoke: tool.invoke.bind(tool) }
           : {}),
         inputGuardrails: [...(tool.inputGuardrails ?? []), input],
-        outputGuardrails: [...(tool.outputGuardrails ?? []), output],
+        outputGuardrails: [...existing, output],
       };
+      const view = { ...tool, ...overrides };
+      const receiver = (key: PropertyKey) =>
+        Object.getOwnPropertyDescriptor(overrides, key) ? view : tool;
+      return new Proxy(view, {
+        get(_target, key) {
+          return Reflect.get(receiver(key), key);
+        },
+        set(_target, key, value) {
+          return Reflect.set(receiver(key), key, value);
+        },
+      });
     });
   };
 
@@ -818,8 +867,7 @@ function createInputGuardrailsFromStage(
   stageName: string,
   guardrails: ConfiguredGuardrail[],
   context?: GuardrailLLMContext,
-  raiseGuardrailErrors: boolean = true,
-  checkedUserTexts?: WeakMap<object, Set<string>>
+  raiseGuardrailErrors: boolean = true
 ): InputGuardrail[] {
   return guardrails.map((guardrail: ConfiguredGuardrail) => ({
     name: `${stageName}: ${guardrail.definition.name || 'Unknown Guardrail'}`,
@@ -828,10 +876,7 @@ function createInputGuardrailsFromStage(
       const { input, context: agentContext } = args;
 
       if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-        const texts = userTextsForPii(input);
-        const result = await checkPreflightPii(guardrail, texts);
-        if (!result.tripwireTriggered) checkedUserTexts?.set(agentContext, new Set(texts));
-        return result;
+        return checkPreflightPii(guardrail, preflightUserTexts(input));
       }
 
       try {

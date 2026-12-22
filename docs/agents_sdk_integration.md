@@ -116,9 +116,10 @@ in any supplied user turn, including session history, `GuardrailAgent` raises
 `InputGuardrailTripwireTriggered` even with `block: false`. A custom preflight
 check that returns a different `checked_text` also stops dispatch. To continue,
 redact the affected messages and start a new run with clean history.
-`RunState.addInput()` leaves the rejected message in place. The PII check
-blocks replay if the first turn contains text outside the successful preflight. For
-automatic preflight masking, use the [Chat Completions or Responses wrappers](/ref/checks/pii/).
+`RunState.addInput()` leaves the rejected message in place. A run with
+preflight checks stops if the first turn's user text differs from the text
+submitted for preflight. For automatic preflight masking, use the
+[Chat Completions or Responses wrappers](/ref/checks/pii/).
 
 Other preflight checks can see the original input. Keep remote checks that
 should run only after preflight in the `input` stage. Avoid logging raw SDK
@@ -140,6 +141,17 @@ add two judge requests per tool invocation. The judge receives the user goal,
 recent context, tool name, arguments and result when available. Supply a text
 user goal or the tool call will be blocked. Parallel calls are checked
 individually, so a tripwire cannot undo an already executed sibling call.
+
+If an existing output guardrail returns `rejectContent`, the detector checks
+the replacement message before the model sees it. A safe replacement keeps
+the original rejection and skips later output hooks. A flagged replacement
+stops the run. Supplied and restored SDK transcripts preserve function call
+IDs, namespaces and results in the detector's recent context.
+
+The SDK invokes plain object methods through a guarded view that forwards
+property reads and writes to the configured tool. If a custom method relies
+on exact object identity, such as a `WeakMap` keyed by `this`, bind the
+method to the original object before adding the tool to the agent.
 
 For approval resumes with `RunState.addInput()`, load the matching CommonJS
 Runner with `require('@openai/agents')`. This lets the detector use the goal

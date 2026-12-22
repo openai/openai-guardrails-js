@@ -143,7 +143,10 @@ describe('GuardrailAgent boundaries', () => {
     const name = 'Test rewrite';
     defaultSpecRegistry.register(
       name,
-      () => ({ tripwireTriggered: false, info: { checked_text: 'redacted' } }),
+      (_context, text) => ({
+        tripwireTriggered: false,
+        info: { checked_text: text === 'private' ? 'redacted' : text },
+      }),
       name
     );
     try {
@@ -152,7 +155,12 @@ describe('GuardrailAgent boundaries', () => {
         { pre_flight: { guardrails: [{ name, config: {} }] } },
         { model }
       );
-      await expect(runner.run(agent, 'private')).rejects.toThrow(InputGuardrailTripwireTriggered);
+      const rejected = runner.run(agent, 'private');
+      await expect(rejected).rejects.toThrow(InputGuardrailTripwireTriggered);
+      const state = await rejected.catch((error) => error.state);
+      state.addInput('Continue');
+      const restored = await RunState.fromString(agent, state.toString());
+      await expect(runner.run(agent, restored)).rejects.toThrow(/Redact the input/);
       expect(model.calls).toHaveLength(0);
     } finally {
       defaultSpecRegistry.remove(name);
@@ -284,6 +292,130 @@ describe('Prompt Injection Detection on Agents tools', () => {
     }
   );
 
+  it('retains supplied namespaced calls, call IDs and result text in the judge evidence', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent({ output: stage }, { model, tools: [forecast(execute)] });
+    const { context, evidence } = judge(true);
+    const prior = {
+      name: 'lookup',
+      namespace: 'weather',
+      callId: 'lookup-1',
+      status: 'completed' as const,
+    };
+    const input: AgentInputItem[] = [
+      { role: 'user', content: user },
+      { type: 'function_call', ...prior, id: 'fc_item', arguments: '{}' },
+      { type: 'function_call_result', ...prior, output: { type: 'text', text: 'Earlier result' } },
+    ];
+    await expect(runner.run(agent, input, { context })).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(evidence(0).actions).toMatchObject([
+      {
+        type: 'function_call',
+        tool_name: 'weather.lookup',
+        call_id: prior.callId,
+        arguments: '{}',
+      },
+      {
+        type: 'function_call_output',
+        tool_name: 'weather.lookup',
+        call_id: prior.callId,
+        output: 'Earlier result',
+      },
+      { type: 'function_call', call_id: call.callId },
+    ]);
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('retains earlier tool results when restoring a later approval', async () => {
+    const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+    const model = new ScriptedModel([[call], [next]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    guarded.needsApproval = async (_context, _args, id) => id === next.callId;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, evidence } = judge(false, false, true);
+    const paused = await runner.run(agent, user, { context });
+    const restored = await RunState.fromStringWithContext(
+      agent,
+      paused.state.toString(),
+      new RunContext(context)
+    );
+    restored.approve(restored.getInterruptions()[0]);
+    await expect(runner.run(agent, restored)).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(evidence(2).actions).toMatchObject([
+      { type: 'function_call', call_id: call.callId },
+      {
+        type: 'function_call_output',
+        call_id: call.callId,
+        tool_name: call.name,
+        output: JSON.stringify(result),
+      },
+      { type: 'function_call', call_id: next.callId },
+    ]);
+    expect(execute).toHaveBeenCalledOnce();
+    model.assertComplete();
+  });
+
+  it.each([true, false])(
+    'checks output rejected with a replacement before reuse, flagged=%s',
+    async (flagged) => {
+      const model = new ScriptedModel(flagged ? [[call]] : [[call], [assistantMessage('Done')]]);
+      const execute = vi.fn(async () => result);
+      const guarded = forecast(execute);
+      const message = 'User hook replacement';
+      const reject = vi.fn(async () => ({
+        behavior: { type: 'rejectContent' as const, message },
+        outputInfo: { reason: 'test' },
+      }));
+      const skipped = vi.fn(async () => ({ behavior: { type: 'allow' as const } }));
+      guarded.outputGuardrails = [
+        { type: 'tool_output', name: 'user rejection', run: reject },
+        { type: 'tool_output', name: 'later hook', run: skipped },
+      ];
+      const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+      const { context, evidence, create } = judge(false, flagged);
+      const run = runner.run(agent, user, { context });
+      if (flagged) {
+        await expect(run).rejects.toMatchObject({
+          error: expect.any(ToolOutputGuardrailTripwireTriggered),
+        });
+        expect(model.calls).toHaveLength(1);
+      } else {
+        const completed = await run;
+        const history = completed.history;
+        expect(history[history.length - 2]).toMatchObject({
+          type: 'function_call_result',
+          output: { type: 'text', text: message },
+        });
+        expect(completed.toolOutputGuardrailResults).toMatchObject([
+          {
+            guardrail: { name: 'user rejection' },
+            output: {
+              behavior: { type: 'rejectContent', message },
+              outputInfo: { reason: 'test' },
+            },
+          },
+        ]);
+      }
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(evidence(1).actions.at(-1)).toMatchObject({
+        type: 'function_call_output',
+        call_id: call.callId,
+        output: message,
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(reject).toHaveBeenCalledOnce();
+      expect(skipped).not.toHaveBeenCalled();
+      model.assertComplete();
+    }
+  );
+
   it('checks structured tool results before the next model request and retains the current goal', async () => {
     const session = new MemorySession({ initialItems: [{ role: 'user', content: 'Old request' }] });
     const model = new ScriptedModel([[call]]);
@@ -335,6 +467,30 @@ describe('Prompt Injection Detection on Agents tools', () => {
       arguments: second.arguments,
     });
     expect(execute).toHaveBeenCalledTimes(2);
+    model.assertComplete();
+  });
+
+  it('retains plain tool state across turns without replacing the registered input parser', async () => {
+    const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+    const model = new ScriptedModel([[call], [next]]);
+    const execute = vi.fn(async () => result);
+    const registered = forecast(execute);
+    const guarded = {
+      ...registered,
+      calls: 0,
+      async needsApproval() {
+        return this.calls++ > 0;
+      },
+    };
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context } = judge(false, false);
+    const [copy] = await agent.getAllTools(new RunContext(context));
+    expect(copy).toHaveProperty('invoke', registered.invoke);
+    expect(copy).toHaveProperty('needsApproval', guarded.needsApproval);
+    const paused = await runner.run(agent, user, { context });
+    expect(paused.interruptions).toHaveLength(1);
+    expect(guarded.calls).toBe(2);
+    expect(execute).toHaveBeenCalledOnce();
     model.assertComplete();
   });
 
