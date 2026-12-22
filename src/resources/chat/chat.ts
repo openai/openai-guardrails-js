@@ -75,7 +75,8 @@ export class ChatCompletions {
     const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
       this.client,
       snapshotInput(messages),
-      suppressTripwire
+      suppressTripwire,
+      requestOptions?.signal
     );
 
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.

@@ -3,6 +3,7 @@ import { setImmediate } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
+const { APIUserAbortError } = require('openai') as typeof import('openai');
 const { GuardrailsOpenAI, GuardrailTripwireTriggered } =
   require('../../..') as typeof import('../../index');
 
@@ -57,6 +58,45 @@ it('snapshots Responses input before loading saved history', async () => {
 });
 
 describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
+  it.each(['pre_flight', 'input'] as const)(
+    'rejects on abort during %s without checking another turn or dispatching',
+    async (stage) => {
+      const controller = new AbortController();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const fetch = vi.fn(async () => {
+        started.resolve();
+        await release.promise;
+        return Response.json({ results: [{ categories: {} }] });
+      });
+      const client = await GuardrailsOpenAI.create(
+        { version: 1, [stage]: input },
+        { apiKey: 'test-key', fetch, maxRetries: 0 }
+      );
+      const messages = [
+        { role: 'user' as const, content: 'first' },
+        { role: 'user' as const, content: 'second' },
+      ];
+      const options = { signal: controller.signal };
+      const request =
+        api === 'chat'
+          ? client.chat.completions.create({ model, messages }, options)
+          : client.responses.create({ model, input: messages }, options);
+      const outcome = request.catch((error) => error);
+      await started.promise;
+      try {
+        controller.abort();
+        const error = await Promise.race([outcome, setImmediate().then(() => 'pending')]);
+        expect(error).toBeInstanceOf(APIUserAbortError);
+        expect(error.cause).toBe(controller.signal.reason);
+      } finally {
+        release.resolve();
+      }
+      await setImmediate();
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  );
+
   it.each([true, false])(
     'does not dispatch while a blocking input check is pending or after it trips, stream=%s',
     async (stream) => {

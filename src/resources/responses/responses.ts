@@ -128,6 +128,7 @@ export class Responses {
       this.client,
       currentInput,
       suppressTripwire,
+      options?.signal,
       history
     );
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.

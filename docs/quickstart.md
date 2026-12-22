@@ -53,6 +53,8 @@ Guardrails use a **pipeline configuration** with 1 to 3 stages:
 
 For Chat Completions and Responses, preflight and input checks finish before model dispatch, including when streaming. An unsuppressed tripwire in either stage prevents the model call. Input checks now add to request latency. Put remote checks in `input` if they must receive masked text, since checks within a single stage can run concurrently.
 
+If you abort a request during preflight or input checks, the client stops waiting and skips subsequent turns and model dispatch. A remote check already in flight may still finish.
+
 Pass the body in the first argument to `create`. Use request options for timeouts, retries and cancellation. The client rejects request body overrides.
 
 ## Use as Drop-in Replacement

@@ -5,7 +5,7 @@
  * async and sync guardrails clients.
  */
 
-import type { AzureOpenAI, OpenAI } from 'openai';
+import { APIUserAbortError, type AzureOpenAI, type OpenAI } from 'openai';
 import { GuardrailExecutionError } from './exceptions';
 import { loadResponseHistory } from './resources/responses/history';
 import { type ConfiguredGuardrail, type GuardrailBundle, instantiateGuardrails } from './runtime';
@@ -599,6 +599,7 @@ export async function prepareRequest(
   client: GuardrailsBaseClient,
   input: string | Message[],
   suppressTripwire: boolean,
+  signal: OpenAI.RequestOptions['signal'],
   normalize: (data: string | Message[]) => NormalizedConversationEntry[] = (data) =>
     client.normalizeConversationHistory(data)
 ) {
@@ -618,15 +619,42 @@ export async function prepareRequest(
   // Preserve the single stage call for string or textless requests.
   turns.push({ text: latestText, index: latestIndex });
 
+  // A running check may not support cancellation. Stop waiting for it
+  // and never start another turn or send the model request after abort.
+  function checkTurn(stage: 'pre_flight' | 'input', text: string, conversation: unknown) {
+    const run = () =>
+      client.runStageGuardrails(
+        stage,
+        text,
+        conversation,
+        suppressTripwire,
+        client.raiseGuardrailErrors
+      );
+    if (!signal) return run();
+    return new Promise<GuardrailResult[]>((resolve, reject) => {
+      const abort = () => {
+        const error = new APIUserAbortError();
+        Object.defineProperty(error, 'cause', { value: signal.reason, configurable: true });
+        reject(error);
+      };
+      if (signal.aborted) {
+        abort();
+        return;
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      run()
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener('abort', abort));
+    });
+  }
+
   const preflightHistory = history();
   const preflightResults: GuardrailResult[] = [];
   for (const { text, index } of turns) {
-    const results = await client.runStageGuardrails(
+    const results = await checkTurn(
       'pre_flight',
       text,
-      index === latestIndex ? preflightHistory : earlierUserTurn,
-      suppressTripwire,
-      client.raiseGuardrailErrors
+      index === latestIndex ? preflightHistory : earlierUserTurn
     );
     preflightResults.push(...results);
     for (const result of results) {
@@ -671,12 +699,10 @@ export async function prepareRequest(
         : index >= 0
           ? ContentUtils.extractTextFromMessage(data[index])
           : '';
-    const results = await client.runStageGuardrails(
+    const results = await checkTurn(
       'input',
       text,
-      index === latestIndex ? normalizedConversation : earlierUserTurn,
-      suppressTripwire,
-      client.raiseGuardrailErrors
+      index === latestIndex ? normalizedConversation : earlierUserTurn
     );
     inputResults.push(...results);
   }
