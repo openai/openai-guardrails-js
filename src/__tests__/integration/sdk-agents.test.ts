@@ -372,6 +372,77 @@ describe('GuardrailAgent boundaries', () => {
     }
   });
 
+  it.each(['thrown', 'reported'])(
+    'prioritizes %s preflight failures in strict mode',
+    async (kind) => {
+      const name = 'Failure before rewrite';
+      const failure = new Error('Test service unavailable');
+      defaultSpecRegistry.register(
+        name,
+        (_context, text) => {
+          if (text === 'early') {
+            if (kind === 'thrown') throw failure;
+            return {
+              executionFailed: true,
+              originalException: failure,
+              tripwireTriggered: false,
+              info: { checked_text: 'changed' },
+            };
+          }
+          return { tripwireTriggered: false, info: { checked_text: 'redacted' } };
+        },
+        name
+      );
+      try {
+        const model = new ScriptedModel([]);
+        const config = { pre_flight: { guardrails: [{ name, config: {} }] } };
+        const input: AgentInputItem[] = [
+          { role: 'user', content: 'early' },
+          { role: 'user', content: 'private' },
+        ];
+        const strict = await createAgent(config, { model });
+        await expect(runner.run(strict, input)).rejects.toThrow(/Test service unavailable/);
+        const reporting = await createAgent(config, { model }, false);
+        await expect(runner.run(reporting, input)).rejects.toThrow(InputGuardrailTripwireTriggered);
+        expect(model.calls).toHaveLength(0);
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
+
+  it('reports an earlier execution failure even if later preflight text passes', async () => {
+    const name = 'Reported failure';
+    const failure = new Error('Test service unavailable');
+    defaultSpecRegistry.register(
+      name,
+      (_context, text) => ({
+        ...(text === 'offline' ? { executionFailed: true, originalException: failure } : {}),
+        tripwireTriggered: false,
+        info: {},
+      }),
+      name
+    );
+    try {
+      const model = new ScriptedModel([[assistantMessage('ok')]]);
+      const agent = await createAgent(
+        { pre_flight: { guardrails: [{ name, config: {} }] } },
+        { model },
+        false
+      );
+      const completed = await runner.run(agent, [
+        { role: 'user', content: 'offline' },
+        { role: 'user', content: 'ok' },
+      ]);
+      expect(completed.inputGuardrailResults).toMatchObject([
+        { output: { tripwireTriggered: false, outputInfo: { error: failure.message } } },
+      ]);
+      model.assertComplete();
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  });
+
   it('checks distinct custom preflight inputs without repeating built-in remote checks', async () => {
     const name = 'Record preflight';
     const seen: string[] = [];
@@ -782,6 +853,17 @@ describe('Prompt Injection Detection on Agents tools', () => {
     const model = new ScriptedModel([[call], [next]]);
     const execute = vi.fn(async () => result);
     const guarded = forecast(execute);
+    class Hook<T extends 'tool_input' | 'tool_output'> {
+      constructor(readonly type: T) {}
+      get name() {
+        return 'Review ' + this.type;
+      }
+      async run() {
+        return { behavior: { type: 'allow' as const } };
+      }
+    }
+    guarded.inputGuardrails = [new Hook('tool_input')];
+    guarded.outputGuardrails = [new Hook('tool_output')];
     guarded.needsApproval = async (_context, _args, id) => id === next.callId;
     const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
     const { context, evidence } = judge(false, false, true);

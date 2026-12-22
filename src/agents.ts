@@ -754,8 +754,8 @@ function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
 async function checkPreflightTexts(
   guardrail: ConfiguredGuardrail,
   texts: string[],
-  context: object = {},
-  raiseGuardrailErrors = true
+  context: object,
+  raiseGuardrailErrors: boolean
 ) {
   const pii = guardrail.definition.name === 'Contains PII';
   // Preserve the detector's empty-input error when no user text is available.
@@ -765,18 +765,22 @@ async function checkPreflightTexts(
   for (const text of nonempty.length ? nonempty : ['']) {
     try {
       const result = await guardrail.run(context, text);
+      if (raiseGuardrailErrors && result.executionFailed) {
+        throw result.originalException ?? new Error('Guardrail execution failed');
+      }
       if (
         (pii && (result.tripwireTriggered || result.info.pii_detected)) ||
         (typeof result.info?.checked_text === 'string' && result.info.checked_text !== text)
       ) {
         return blockedRewrite(guardrail);
       }
-      if (raiseGuardrailErrors && result.executionFailed) {
-        throw result.originalException ?? new Error('Guardrail execution failed');
-      }
       outputInfo = { ...result.info, input: text };
       if (result.tripwireTriggered) return { outputInfo, tripwireTriggered: true };
+      if (result.executionFailed) {
+        failure ??= { error: result.originalException ?? new Error('Guardrail execution failed') };
+      }
     } catch (error) {
+      if (raiseGuardrailErrors) throw error;
       // A failure in reporting mode must not hide a later required rewrite.
       failure ??= { error };
     }
@@ -965,11 +969,13 @@ function guardFunctionTools(
         return replacement.behavior.type === 'allow' ? result : replacement;
       }
       const inputs = (tool.inputGuardrails ?? []).map((hook) => ({
-        ...hook,
+        type: hook.type,
+        name: hook.name,
         run: async (data: ToolInputGuardrailData) => checkReplacement(data, await hook.run(data)),
       }));
       const outputs = (tool.outputGuardrails ?? []).map((hook) => ({
-        ...hook,
+        type: hook.type,
+        name: hook.name,
         run: async (data: ToolOutputGuardrailData) => checkReplacement(data, await hook.run(data)),
       }));
       const overrides = {
@@ -1048,7 +1054,12 @@ function createInputGuardrailsFromStage(
 
       try {
         if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-          return await checkPreflightTexts(guardrail, preflightUserTexts(input));
+          return await checkPreflightTexts(
+            guardrail,
+            preflightUserTexts(input),
+            {},
+            raiseGuardrailErrors
+          );
         }
 
         const guardContext = ensureGuardrailContext(context, agentContext);
