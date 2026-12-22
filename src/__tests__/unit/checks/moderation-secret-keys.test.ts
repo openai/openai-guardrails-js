@@ -758,6 +758,17 @@ describe('secret key guardrail', () => {
     expect(result.info.masked_text).toBe('<SECRET>');
   });
 
+  it('does not clear a cross-token assertion with an overlapping token-only alternative', async () => {
+    const config = SecretKeysConfig.parse({
+      custom_regex: ['^mylabel$|(?=label\\s+\\w+)|(?=label$)'],
+    });
+    const result = await secretKeysCheck({}, 'mylabel dummy', config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.error).toBeDefined();
+    expect(result.info.masked_text).toBe('<SECRET>');
+    expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('dummy');
+  });
+
   it('keeps the original repeated value inside a newly overlapping match', async () => {
     const config = SecretKeysConfig.parse({ custom_regex: ['abc|bcXYdef|(?<=abc)XY'] });
     const result = await secretKeysCheck({}, 'XY abcXYdef', config);

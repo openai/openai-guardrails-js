@@ -519,12 +519,17 @@ function markCustomMatches(
     for (const { 0: token, index } of text.matchAll(/\S+/g)) {
       let matched = false;
       for (const candidate of tokenVariants(token)) {
+        let next = 0;
         for (const match of matches(regex, candidate)) {
           matched = true;
           if (match[0]) {
             rememberMatchPart(match[0]);
-          } else if (candidate === token) {
-            // Only original offsets can resolve a full-text assertion.
+          }
+          // Overlaps can add secrets, but cannot relax the original
+          // assertion check. A different branch can match at a token end.
+          if (match.index < next) continue;
+          next = match.index + Math.max(1, match[0].length);
+          if (!match[0] && candidate === token) {
             zeroWidth.delete(index + match.index);
           }
         }
