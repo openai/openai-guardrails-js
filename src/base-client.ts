@@ -447,7 +447,6 @@ export abstract class GuardrailsBaseClient {
       const start = output && outputStarts.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
-      const historyText = needsConversationHistory ? fields.join('\n') : text;
       let ctx = this.context;
       if (needsConversationHistory && conversationHistory !== undefined) {
         const normalizedHistory = this.normalizeConversationHistory(conversationHistory);
@@ -488,18 +487,15 @@ export abstract class GuardrailsBaseClient {
       // Anchored checks need each individual field. Keep the configured
       // checks concurrent, but avoid unbounded parallel requests per tool.
       const results: GuardrailResult[] = [];
-      const ordinary = compatibleGuardrails.filter(
-        (guardrail) => !guardrail.definition.metadata?.usesConversationHistory
+      // History is additional context. Only a check that evaluates the
+      // full tool batch from that context can skip individual arguments.
+      const perField = compatibleGuardrails.filter(
+        (guardrail) => guardrail.definition.metadata?.checksToolBatch !== true
       );
       for (const [index, field] of fields.entries()) {
-        const checks = index === 0 ? compatibleGuardrails : ordinary;
+        const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
-        const promises = checks.map((guardrail) =>
-          run(
-            guardrail,
-            guardrail.definition.metadata?.usesConversationHistory ? historyText : field
-          )
-        );
+        const promises = checks.map((guardrail) => run(guardrail, field));
         for (const result of await Promise.allSettled(promises)) {
           if (result.status === 'fulfilled') results.push(result.value);
         }

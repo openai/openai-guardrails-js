@@ -621,5 +621,5 @@ defaultSpecRegistry.register(
   'text/plain',
   PromptInjectionDetectionConfig as z.ZodType<PromptInjectionDetectionConfig>,
   undefined,
-  { engine: 'LLM', usesConversationHistory: true }
+  { engine: 'LLM', usesConversationHistory: true, checksToolBatch: true }
 );

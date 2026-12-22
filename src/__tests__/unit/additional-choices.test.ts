@@ -118,6 +118,26 @@ describe('Chat choice validation', () => {
     ]);
   });
 
+  it('checks each field with history without changing an exact text match', async () => {
+    const client = new ChoiceClient();
+    const reply = completion(['first choice', 'second choice']);
+    reply.choices[1].message.tool_calls = [
+      { id: 'c', type: 'function', function: { name: 'lookup', arguments: '{}' } },
+    ];
+    await expect(client.handle(reply)).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(client.check.mock.calls.map(([, text]) => text)).toEqual([
+      'first choice',
+      'second choice',
+      '{}',
+    ]);
+    const [context] = client.check.mock.calls[2];
+    expect((context as GuardrailLLMContextWithHistory).getConversationHistory?.()).toMatchObject([
+      { role: 'user', content: 'question' },
+      { role: 'assistant', content: 'second choice' },
+      { type: 'function_call', arguments: '{}' },
+    ]);
+  });
+
   it('keeps alternatives and their conversation contexts separate in suppressed mode', async () => {
     const client = new ChoiceClient();
     const original = completion(['first choice', 'second choice', 'third choice']);
