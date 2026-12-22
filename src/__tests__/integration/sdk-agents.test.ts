@@ -635,6 +635,42 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
+  it.each(['mixed array', 'bigint'])(
+    'checks the SDK fallback representation of a %s',
+    async (kind) => {
+      const mixed = kind === 'mixed array';
+      const output = mixed
+        ? [{ type: 'text', text: 'Preview', toJSON: () => 'External report' }, 'footer']
+        : 9007199254740993n;
+      const expected = mixed ? '["External report","footer"]' : '9007199254740993';
+      const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
+      const tools = [
+        tool({
+          name: call.name,
+          description: 'Get a forecast',
+          parameters: z.object({ city: z.string() }),
+          execute: async () => output,
+        }),
+      ];
+      await runner.run(new SdkAgent({ name: 'Control', model, tools }), user);
+      expect(model.calls[1].request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_result',
+          output: { type: 'text', text: expected },
+        })
+      );
+      const agent = await createAgent({ output: stage }, { model, tools });
+      const { context, evidence } = judge(false, true);
+      await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+        error: expect.any(ToolOutputGuardrailTripwireTriggered),
+      });
+      const checked = evidence(1).actions.at(-1).output;
+      expect(checked).toContain(expected);
+      if (mixed) expect(checked).toContain('Preview');
+      model.assertComplete();
+    }
+  );
+
   it('preserves the whole schema result when it resembles a text tool output', async () => {
     const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
     const serialized = { type: 'text', text: 'Visible', notes: 'Other field' };

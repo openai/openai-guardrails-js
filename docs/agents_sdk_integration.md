@@ -169,9 +169,14 @@ execution and send its result directly to the model. The detector disables
 that fallback for malformed JSON arguments, denied approvals and input
 guardrail rejections. Handle the resulting `ToolCallError` in your
 application. Fallbacks returned during tool execution still go through
-output checks. For SDK text outputs, checks read each item's `text` property
-directly, even with a getter or custom `toJSON` method. Tools with
-`outputSchema` use the full JSON representation sent to the model.
+output checks.
+
+For tools without `outputSchema`, the judge receives the SDK's
+`toSmartString` representation of the whole result, including mixed arrays.
+The detector also includes any text from SDK text items that this
+representation omits. If a getter or custom `toJSON` method makes these
+values differ, the judge can see both. Tools with `outputSchema` use the
+full JSON representation sent to the model.
 
 The SDK invokes plain object methods through a guarded view that forwards
 property reads and writes to the configured tool. If a custom method relies

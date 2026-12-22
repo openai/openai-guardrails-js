@@ -742,11 +742,15 @@ async function checkPreflightPii(guardrail: ConfiguredGuardrail, texts: string[]
   return { tripwireTriggered: false, outputInfo };
 }
 
-function toolOutputText(output: unknown): string | null {
+function toolOutputText(output: unknown): string {
   if (typeof output === 'string') return output;
-  // SDK ToolOutputText can expose text via a prototype getter. The model
-  // adapter reads it directly, but JSON.stringify skips inherited fields.
-  function includeText(item: unknown) {
+  // Mixed arrays use the SDK's fallback string for the whole result. Fully
+  // structured outputs can also expose text absent from that representation.
+  const { toSmartString } =
+    require('@openai/agents/utils') as typeof import('@openai/agents/utils');
+  const rendered = toSmartString(output) ?? '';
+  const additional: string[] = [];
+  for (const item of Array.isArray(output) ? output : [output]) {
     if (
       item &&
       typeof item === 'object' &&
@@ -755,17 +759,10 @@ function toolOutputText(output: unknown): string | null {
       'text' in item
     ) {
       const text = item.text;
-      if (typeof text === 'string') {
-        const value = { ...item, type: 'text', text };
-        if ('toJSON' in value && typeof value.toJSON === 'function') delete value.toJSON;
-        return value;
-      }
+      if (typeof text === 'string' && !rendered.includes(text)) additional.push(text);
     }
-    return item;
   }
-  return (
-    JSON.stringify(Array.isArray(output) ? output.map(includeText) : includeText(output)) ?? null
-  );
+  return additional.length ? [rendered, ...additional].join('\n') : rendered;
 }
 
 function guardFunctionTools(

@@ -6,6 +6,6 @@ GuardrailAgent now blocks preflight inputs that require masking. Redact user tex
 
 Prompt Injection Detection checks each function call before execution and each result before reuse, including replacement messages from tool guardrails. For tools with `outputSchema`, handle malformed JSON arguments, denied approvals and input rejections as `ToolCallError` in your application. The detector disables unchecked pre-execution `errorFunction` fallbacks.
 
-The detector adds judge requests and requires a text user goal. Use the matching CommonJS Runner when resuming with new input, a fresh `RunContext` per run, and `RunState.fromStringWithContext()` to restore injected judge clients.
+The detector adds judge requests and requires a text user goal. For tools without `outputSchema`, the judge can see both the SDK's serialized result and text items omitted by serialization. Use the matching CommonJS Runner when resuming with new input, a fresh `RunContext` per run, and `RunState.fromStringWithContext()` to restore injected judge clients.
 
 With this detector enabled, configure tools on the agent. The agent overrides saved prompt tools and rejects `providerData` tool overrides. Wrap unsupported tools as local functions or protect them separately outside the guarded agent. Enabled handoffs stop the run. Use `Agent.asTool()` for guarded delegation.
