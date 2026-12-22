@@ -495,10 +495,12 @@ function markCustomMatches(
   let remaining = MAX_REPEAT_COMPARISONS;
   function* matches(regex: RegExp, input: string) {
     regex.lastIndex = 0;
+    let covered = 0;
     for (let match = regex.exec(input); match; match = regex.exec(input)) {
       remaining -= match[0].length;
       if (remaining < 0) throw new Error('Custom pattern scan limit exceeded');
-      yield match;
+      yield { match, overlap: match.index < covered };
+      covered = Math.max(covered, regex.lastIndex);
       regex.lastIndex = match.index + 1;
     }
   }
@@ -506,8 +508,11 @@ function markCustomMatches(
   for (const source of patterns) {
     const regex = new RegExp(source, 'g');
     const zeroWidth = new Set<number>();
-    for (const match of matches(regex, text)) {
+    for (const { match, overlap } of matches(regex, text)) {
       if (!match[0]) {
+        // At an overlapping start, a token assertion at the same offset
+        // could match a different alternative. There is no safe span.
+        if (overlap) return false;
         zeroWidth.add(match.index);
         continue;
       }
@@ -519,17 +524,12 @@ function markCustomMatches(
     for (const { 0: token, index } of text.matchAll(/\S+/g)) {
       let matched = false;
       for (const candidate of tokenVariants(token)) {
-        let next = 0;
-        for (const match of matches(regex, candidate)) {
+        for (const { match, overlap } of matches(regex, candidate)) {
           matched = true;
           if (match[0]) {
             rememberMatchPart(match[0]);
-          }
-          // Overlaps can add secrets, but cannot relax the original
-          // assertion check. A different branch can match at a token end.
-          if (match.index < next) continue;
-          next = match.index + Math.max(1, match[0].length);
-          if (!match[0] && candidate === token) {
+          } else if (!overlap && candidate === token) {
+            // Overlaps can add secrets but cannot relax the assertion check.
             zeroWidth.delete(index + match.index);
           }
         }

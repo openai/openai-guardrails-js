@@ -122,6 +122,25 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       expected: ['<EMAIL_ADDRESS>', '<EMAIL_ADDRESS>'],
     },
     {
+      description: 'an isolated folded email after a repeated label',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['USERZm9vQGV4 YW1wbGUub3Jn | USER\u2066Zm9vQGV4', 'YW1wbGUub3Jn\u2069'],
+      checked: '<EMAIL_ADDRESS_ENCODED> | USER\u2066<EMAIL_ADDRESS_ENCODED>\u2069',
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS> | USER\u2066<EMAIL_ADDRESS>', '<EMAIL_ADDRESS>\u2069'],
+    },
+    ...[
+      ['Note: \u2066Zm9vQGV4', 'YW1w\u2069bGUub3Jn!'],
+      ['Note: Zm9v\u2066QGV4', 'YW1wbGUub3Jn\u2069!'],
+    ].map((parts) => ({
+      description: 'a partially isolated folded email',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts,
+      checked: 'Note: <EMAIL_ADDRESS_ENCODED>!',
+      hidden: ['Zm9v', 'bGUub3Jn'],
+      expected: ['Note: <EMAIL_ADDRESS>', '<EMAIL_ADDRESS>!'],
+    })),
+    {
       description: 'street addresses',
       entities: [PIIEntity.LOCATION],
       parts: ['12 Main St\u200e', '13 Elm St'],

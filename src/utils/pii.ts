@@ -300,10 +300,13 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
 
   const accepted = selectSpans(normalized, spans);
   const mapped = sourceSpans(text, normalized, accepted);
-  const source = mapped ? text : normalized;
+  return renderMasks(mapped ? text : normalized, mapped ?? accepted);
+}
+
+function renderMasks(source: string, spans: ReplacementSpan[]) {
   const chunks: string[] = [];
   let cursor = 0;
-  for (const span of mapped ?? accepted) {
+  for (const span of spans) {
     chunks.push(source.slice(cursor, span.start), span.replacement);
     cursor = span.end;
   }
@@ -354,31 +357,49 @@ export function piiMatcher(
 // exposing extra data on the public detected_entities object.
 export const foldedPii = new WeakMap<object, Record<string, string>>();
 
-// Detection joins text parts with one space. Locate folded values on that
-// reading, then intersect each disjoint mask with the original parts in order.
-export function foldedPartMasks(parts: string[], mappings: Record<string, string>) {
-  const joined = parts.join(' ');
-  const spans = selectSpans(joined, piiMatcher(mappings)(joined));
+// Resolve offsets and paired direction controls on the same joined reading
+// used for detection, before clipping each mask to the original text parts.
+export function maskFoldedParts(
+  parts: string[],
+  mappings: Record<string, string>,
+  findMatches: ReturnType<typeof piiMatcher>
+) {
+  const original = parts.join(' ');
+  const readings = parts.map(normalizePii);
+  const joined = readings.join(' ');
+  const candidates = piiMatcher(mappings)(joined, original);
+  // Keep independent per-part matches and the labels between them.
+  for (const span of candidates) span.priority = 0;
+  let start = 0;
+  for (const [i, reading] of readings.entries()) {
+    for (const span of findMatches(reading, parts[i])) {
+      candidates.push({ ...span, start: start + span.start, end: start + span.end });
+    }
+    start += reading.length + 1;
+  }
+
+  const accepted = selectSpans(joined, candidates);
+  const mapped = sourceSpans(original, joined, accepted);
+  const spans = mapped ?? accepted;
   let offset = 0;
   let cursor = 0;
-  return parts.map((part) => {
+  return (mapped ? parts : readings).map((part) => {
     const local: ReplacementSpan[] = [];
     const end = offset + part.length;
     while (cursor < spans.length && spans[cursor].start < end) {
       const span = spans[cursor];
-      if (span.end > offset && part.length && (span.start < offset || span.end > end)) {
+      if (span.end > offset && part.length) {
         local.push({
+          ...span,
           start: Math.max(0, span.start - offset),
           end: Math.min(part.length, span.end - offset),
-          replacement: span.replacement,
-          priority: 0,
         });
       }
       if (span.end > end) break;
       cursor++;
     }
     offset = end + 1;
-    return local;
+    return renderMasks(part, local);
   });
 }
 

@@ -24,14 +24,7 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import {
-  foldedPartMasks,
-  foldedPii,
-  maskPii,
-  normalizePii,
-  piiMatcher,
-  type ReplacementSpan,
-} from './utils/pii';
+import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -235,14 +228,13 @@ export abstract class GuardrailsBaseClient {
     const originalStringData = typeof data === 'string' ? data : undefined;
     const findMatches = piiMatcher(piiMappings);
 
-    const maskText = (text: string, normalized?: string, extra?: ReplacementSpan[]): string => {
+    const maskText = (text: string): string => {
       if (typeof text !== 'string') {
         return text as unknown as string;
       }
 
-      normalized ??= normalizePii(text);
+      const normalized = normalizePii(text);
       const spans = findMatches(normalized, text);
-      if (extra) for (const span of extra) spans.push(span);
       if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
@@ -268,18 +260,20 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
-      const normalized = Object.keys(folded).length
-        ? currentContent
-            .filter(ContentUtils.isText)
-            .map((part) => normalizePii((part as TextContentPart).text ?? ''))
+      const masks = Object.keys(folded).length
+        ? maskFoldedParts(
+            currentContent
+              .filter(ContentUtils.isText)
+              .map((part) => (part as TextContentPart).text ?? ''),
+            folded,
+            findMatches
+          )
         : undefined;
-      const masks = normalized && foldedPartMasks(normalized, folded);
       let index = 0;
       modifiedContent = currentContent.map((part) => {
         if (ContentUtils.isText(part)) {
           const textPart = part as TextContentPart;
-          const text = maskText(textPart.text, normalized?.[index], masks?.[index]);
-          index++;
+          const text = masks ? masks[index++] : maskText(textPart.text);
           return { ...textPart, text };
         }
         return part;

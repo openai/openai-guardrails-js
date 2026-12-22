@@ -26,9 +26,9 @@ text.
   up to 1,024 UTF-16 code units each. Invalid or oversized configurations
   fail validation. Patterns run against the full input and individual
   whitespace-delimited tokens, so patterns such as `"label\\s+\\w+"` can
-  span words and anchored token patterns still work. A zero-width assertion
-  that matches only across tokens blocks the scan and masks the entire input
-  because it gives no range to redact.
+  span words and anchored token patterns still work. If a zero-width assertion
+  matches only across tokens or overlaps a full-text match, the check blocks
+  and masks the entire input because it cannot safely identify the range to redact.
 
 ## Implementation Notes
 
