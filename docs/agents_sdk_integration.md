@@ -123,7 +123,9 @@ should run only after preflight in the `input` stage. Avoid logging raw SDK
 errors, run state, or guardrail results because they can contain sensitive data.
 
 For structured agent outputs, checks receive the entire JSON object, including
-fields alongside `response` or `finalOutput`. Plain string outputs stay strings.
+fields alongside `response` or `finalOutput`. If the JSON contains escapes, text
+checks can run again on the decoded text. This may add a judge request for an
+LLM check. Plain string outputs stay strings.
 The SDK returns the original typed result after checks pass.
 
 ## Function tools
@@ -136,6 +138,12 @@ add two judge requests per tool invocation. The judge receives the user goal,
 recent context, tool name, arguments and result when available. Supply a text
 user goal or the tool call will be blocked. Parallel calls are checked
 individually, so a tripwire cannot undo an already executed sibling call.
+
+For approval resumes with `RunState.addInput()`, load the matching CommonJS
+Runner with `require('@openai/agents')`. This lets the detector use the goal
+the SDK actually admitted after input filtering. When a separate ESM Runner
+does not expose that history, a subsequent tool call is blocked. Image and
+file descriptors alone do not supply a text goal.
 
 Agents SDK 0.17 reports a tool tripwire as a `ToolCallError` whose `error`
 is a `ToolInputGuardrailTripwireTriggered` or `ToolOutputGuardrailTripwireTriggered`.

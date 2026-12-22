@@ -26,7 +26,7 @@ import {
   type PipelineConfig,
 } from './runtime';
 import type { GuardrailLLMContext, GuardrailResult } from './types';
-import { TEXT_CONTENT_TYPES } from './utils/content';
+import { decodeJsonEscapes, TEXT_CONTENT_TYPES } from './utils/content';
 import {
   mergeConversationWithItems,
   type NormalizedConversationEntry,
@@ -119,7 +119,7 @@ async function loadAgentConversation(): Promise<NormalizedConversationEntry[]> {
 
   const sessionItems = await fetchSessionItems(context.session);
   if (sessionItems.length > 0) {
-    const normalized = normalizeConversation(sessionItems);
+    const normalized = normalizeAgentInput(sessionItems);
     cacheConversation(normalized);
     return cloneEntries(normalized);
   }
@@ -204,7 +204,15 @@ function createConversationContext(
 }
 
 function normalizeAgentInput(input: unknown): NormalizedConversationEntry[] {
-  return normalizeConversation(input);
+  // A serialized image or file descriptor is not a textual user goal.
+  if (!Array.isArray(input)) return normalizeConversation(input);
+  return normalizeConversation(
+    input.map((item) =>
+      item?.role === 'user' && Array.isArray(item.content)
+        ? { ...item, content: extractTextFromContentParts(item.content) }
+        : item
+    )
+  );
 }
 
 function normalizeAgentOutput(outputText: string): NormalizedConversationEntry[] {
@@ -429,9 +437,7 @@ function extractTextFromAgentInput(input: unknown): string {
 function extractLatestUserText(history: NormalizedConversationEntry[]): string {
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const entry = history[i];
-    if (entry.role === 'user' && typeof entry.content === 'string' && entry.content.trim()) {
-      return entry.content;
-    }
+    if (entry.role === 'user') return entry.content?.trim() ?? '';
   }
   return '';
 }
@@ -485,7 +491,7 @@ function ensureAgentRunnerPatch(): void {
         typeof sessionCandidate === 'object' && sessionCandidate !== null
           ? (sessionCandidate as ConversationSession)
           : null;
-      const fallbackConversation = session ? [] : normalizeConversation(input);
+      const fallbackConversation = session ? [] : normalizeAgentInput(input);
       const normalizedFallback =
         fallbackConversation.length > 0 ? cloneEntries(fallbackConversation) : null;
 
@@ -614,8 +620,9 @@ async function checkPreflightPii(
           const parts = item.content
             .filter((part) => part.type === 'input_text')
             .map((part) => part.text);
-          // A boundary between adjacent text parts can also split an identifier.
-          return parts.length > 1 ? [parts.join(''), parts.join(' ')] : parts;
+          // The detector can preserve a zero-width word boundary before an
+          // identifier while ignoring a second boundary inside the same value.
+          return parts.length > 1 ? [parts.join('\u200b'), parts.join(' ')] : parts;
         });
   let outputInfo: Record<string, unknown> = {};
   for (const text of texts) {
@@ -641,8 +648,19 @@ function guardFunctionTools(
   // Scope history to the run, including when an ESM Runner uses a different
   // module instance and therefore does not share the CommonJS Runner patch.
   const histories = new WeakMap<object, NormalizedConversationEntry[]>();
+  // A different Runner module can reuse the SDK context on resume without
+  // emitting agent_start. Invalidate its earlier goal whenever input arrives.
+  // Pending input is only a proposal here and filters can still omit it.
+  agent.inputGuardrails.push({
+    name: 'Prompt Injection Detection: refresh user goal',
+    runInParallel: false,
+    execute: async ({ context }) => {
+      histories.delete(context);
+      return { tripwireTriggered: false, outputInfo: {} };
+    },
+  });
   agent.on('agent_start', (context, _agent, input) => {
-    histories.set(getConversationContext() ?? context, normalizeConversation(input));
+    histories.set(getConversationContext() ?? context, normalizeAgentInput(input));
   });
 
   async function run(
@@ -651,25 +669,36 @@ function guardFunctionTools(
     const { toolCall, context } = data;
     const runContext = getConversationContext();
     const key = runContext ?? context;
-    // An approved interruption can resume directly at a tool without agent_start.
-    const history = histories.get(key) ?? normalizeConversation(runContext?.resumedState?.history);
+    // Resumes can run an approved tool before admitting new input, then
+    // issue more calls without agent_start. Read only committed SDK history.
+    const resumed = runContext?.resumedState;
+    const history = resumed ? normalizeAgentInput(resumed.history) : (histories.get(key) ?? []);
     if (!extractLatestUserText(history)) {
       return {
         behavior: { type: 'throwException' },
-        outputInfo: { error: 'Prompt Injection Detection requires a user goal.' },
+        outputInfo: {
+          error:
+            !resumed && !histories.has(key)
+              ? 'Use the matching CommonJS Runner to resume a guarded tool run with new input.'
+              : 'Prompt Injection Detection requires a user goal.',
+        },
       };
     }
     const item: NormalizedConversationEntry = {
-      type: 'output' in data ? 'function_call_output' : 'function_call',
+      type: 'function_call',
       tool_name: toolCall.namespace ? `${toolCall.namespace}.${toolCall.name}` : toolCall.name,
       arguments: toolCall.arguments,
       call_id: toolCall.callId,
     };
+    // An in-flight call is absent from the SDK's committed history.
+    if (resumed || !('output' in data)) history.push(item);
     if ('output' in data) {
-      item.output = typeof data.output === 'string' ? data.output : JSON.stringify(data.output);
+      history.push({
+        ...item,
+        type: 'function_call_output',
+        output: typeof data.output === 'string' ? data.output : JSON.stringify(data.output),
+      });
     }
-    history.push(item);
-    histories.set(key, history);
     const guardContext = createConversationContext(
       ensureGuardrailContext(undefined, context),
       history
@@ -717,11 +746,6 @@ function createInputGuardrailsFromStage(
   context?: GuardrailLLMContext,
   raiseGuardrailErrors: boolean = false
 ): InputGuardrail[] {
-  // Optimization: Check if any guardrail in this stage needs conversation history
-  const needsConversationHistory = guardrails.some(
-    (g) => g.definition.metadata?.usesConversationHistory
-  );
-
   return guardrails.map((guardrail: ConfiguredGuardrail) => ({
     name: `${stageName}: ${guardrail.definition.name || 'Unknown Guardrail'}`,
     ...(stageName === 'pre_flight' ? { runInParallel: false } : {}),
@@ -739,8 +763,7 @@ function createInputGuardrailsFromStage(
         let ctxWithConversation: GuardrailLLMContext;
         let conversationHistory: NormalizedConversationEntry[];
 
-        // Only load conversation history if at least one guardrail in this stage needs it
-        if (needsConversationHistory) {
+        if (guardrail.definition.metadata?.usesConversationHistory) {
           conversationHistory = await ensureConversationIncludes(normalizedItems);
           ctxWithConversation = createConversationContext(guardContext, conversationHistory);
         } else {
@@ -794,11 +817,6 @@ function createOutputGuardrailsFromStage(
   context?: GuardrailLLMContext,
   raiseGuardrailErrors: boolean = false
 ): OutputGuardrail[] {
-  // Optimization: Check if any guardrail in this stage needs conversation history
-  const needsConversationHistory = guardrails.some(
-    (g) => g.definition.metadata?.usesConversationHistory
-  );
-
   return guardrails.map((guardrail: ConfiguredGuardrail) => ({
     name: `${stageName}: ${guardrail.definition.name || 'Unknown Guardrail'}`,
     execute: async (args: OutputGuardrailFunctionArgs) => {
@@ -811,15 +829,27 @@ function createOutputGuardrailsFromStage(
         const normalizedItems = normalizeAgentOutput(outputText);
         let ctxWithConversation: GuardrailLLMContext;
 
-        // Only load conversation history if at least one guardrail in this stage needs it
-        if (needsConversationHistory) {
+        if (guardrail.definition.metadata?.usesConversationHistory) {
           const conversationHistory = await ensureConversationIncludes(normalizedItems);
           ctxWithConversation = createConversationContext(guardContext, conversationHistory);
         } else {
           ctxWithConversation = guardContext;
         }
 
-        const result: GuardrailResult = await guardrail.run(ctxWithConversation, outputText);
+        let result: GuardrailResult = await guardrail.run(ctxWithConversation, outputText);
+
+        // JSON escapes can hide a word boundary, e.g. a newline becomes a
+        // literal "n" before the next word. Also check the text as consumed.
+        if (
+          typeof agentOutput !== 'string' &&
+          !result.tripwireTriggered &&
+          !result.executionFailed &&
+          !guardrail.definition.metadata?.checksToolBatch &&
+          outputText.includes('\\')
+        ) {
+          const decoded = await guardrail.run(ctxWithConversation, decodeJsonEscapes(outputText));
+          if (decoded.tripwireTriggered || decoded.executionFailed) result = decoded;
+        }
 
         if (raiseGuardrailErrors && result.executionFailed) {
           throw result.originalException;

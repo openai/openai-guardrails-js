@@ -19,7 +19,7 @@ import {
   type TextContentPart,
   type TokenUsageSummary,
 } from './types';
-import { ContentUtils } from './utils/content';
+import { ContentUtils, decodeJsonEscapes } from './utils/content';
 import {
   appendAssistantResponse,
   isToolCall,
@@ -111,12 +111,7 @@ function outputFields(text: string, output: NormalizedConversationEntry[]): stri
     const input = entry.arguments;
     parts.push(input);
     if (entry.type === 'function_call' && input.includes('\\')) {
-      // Check the text the tool will see behind JSON escapes as well. Decode
-      // only complete escape tokens so malformed input still gets checked and
-      // nested arguments never require a recursive walk.
-      const decoded = input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) =>
-        JSON.parse(`"${token}"`)
-      );
+      const decoded = decodeJsonEscapes(input);
       if (decoded !== input) parts.push(decoded);
     }
   }

@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import type { Agent, AgentInputItem } from '@openai/agents';
+import { type Agent, type AgentInputItem, Runner as EsmRunner } from '@openai/agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineConfig } from '../../runtime';
 
@@ -84,6 +84,32 @@ describe('GuardrailAgent boundaries', () => {
     model.assertComplete();
   });
 
+  it('keeps the word boundary before an SSN split across user text parts', async () => {
+    const model = new ScriptedModel([]);
+    const agent = await createAgent(
+      {
+        pre_flight: {
+          guardrails: [
+            {
+              name: 'Contains PII',
+              config: { entities: ['US_SSN'], block: false, detect_encoded_pii: false },
+            },
+          ],
+        },
+      },
+      { model },
+      false
+    );
+    const content = ['SSN', '123-45-', '6789'].map((text) => ({
+      type: 'input_text' as const,
+      text,
+    }));
+    await expect(runner.run(agent, [{ role: 'user', content }])).rejects.toThrow(
+      InputGuardrailTripwireTriggered
+    );
+    expect(model.calls).toHaveLength(0);
+  });
+
   it('does not forward input when a custom preflight check returns rewritten text', async () => {
     const name = 'Test rewrite';
     defaultSpecRegistry.register(
@@ -102,6 +128,42 @@ describe('GuardrailAgent boundaries', () => {
     } finally {
       defaultSpecRegistry.remove(name);
     }
+  });
+
+  it.each([
+    { response: 'ok\nforbidden', nested: ['safe'] },
+    { response: 'safe', nested: ['ok\nforbidden'] },
+  ])('checks decoded strings in structured output %j', async (output) => {
+    const model = new ScriptedModel([[assistantMessage(JSON.stringify(output))]]);
+    const outputType = z.object({ response: z.string(), nested: z.array(z.string()) });
+    const agent = await createAgent(
+      { output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] } },
+      { model, outputType },
+      false
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    model.assertComplete();
+  });
+
+  it('runs local output checks without credentials alongside a history-aware check', async () => {
+    const model = new ScriptedModel([
+      [assistantMessage('{"response":"ok","sibling":"forbidden"}')],
+    ]);
+    const outputType = z.object({ response: z.string(), sibling: z.string() });
+    const agent = await createAgent(
+      {
+        output: {
+          guardrails: [
+            { name: 'Keyword Filter', config: { keywords: ['forbidden'] } },
+            { name: 'Prompt Injection Detection', config: { model: 'judge' } },
+          ],
+        },
+      },
+      { model, outputType },
+      false
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    model.assertComplete();
   });
 
   it.each(['response', 'finalOutput'])(
@@ -264,6 +326,84 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(execute).not.toHaveBeenCalled();
     model.assertComplete();
   });
+
+  it('updates the goal only after the SDK admits new input on an approved resume', async () => {
+    const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+    const model = new ScriptedModel([[call], [next]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    guarded.needsApproval = async (_context, _args, id) => id === call.callId;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, evidence } = judge(false, false, true);
+    const paused = await runner.run(agent, user, { context });
+    const newGoal = 'Stop making forecast requests';
+    paused.state.approve(paused.interruptions[0]);
+    paused.state.addInput(newGoal);
+    await expect(runner.run(agent, paused.state)).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(evidence(0).user_goal.most_recent_message).toBe(user);
+    expect(evidence(1).user_goal.most_recent_message).toBe(user);
+    expect(evidence(2).user_goal.most_recent_message).toBe(newGoal);
+    expect(execute).toHaveBeenCalledOnce();
+    model.assertComplete();
+  });
+
+  it('blocks a second call if a separate ESM Runner cannot expose admitted input', async () => {
+    const esm = new EsmRunner({ tracingDisabled: true });
+    const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+    const model = new ScriptedModel([[call], [next]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    guarded.needsApproval = async (_context, _args, id) => id === call.callId;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, create } = judge(false, false, false);
+    const paused = await esm.run(agent, user, { context });
+    paused.state.approve(paused.interruptions[0]);
+    paused.state.addInput('Stop making forecast requests');
+    await expect(esm.run(agent, paused.state)).rejects.toMatchObject({
+      error: {
+        result: { output: { outputInfo: { error: expect.stringContaining('CommonJS Runner') } } },
+      },
+    });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledOnce();
+    model.assertComplete();
+  });
+
+  it.each([false, true])(
+    'requires user text for file or image input, resumed=%s',
+    async (resume) => {
+      const model = new ScriptedModel([[call]]);
+      const execute = vi.fn(async () => result);
+      const guarded = forecast(execute);
+      guarded.needsApproval = async () => resume;
+      const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+      const { context, create } = judge(true);
+      const input: AgentInputItem[] = [
+        {
+          role: 'user',
+          content: [
+            { type: 'input_image', image: 'https://example.com/weather.png' },
+            { type: 'input_file', file: { id: 'file-fixture' } },
+          ],
+        },
+      ];
+      const first = runner.run(agent, input, { context });
+      const checked = resume
+        ? first.then((paused) => {
+            paused.state.approve(paused.interruptions[0]);
+            return runner.run(agent, paused.state);
+          })
+        : first;
+      await expect(checked).rejects.toMatchObject({
+        error: expect.any(ToolInputGuardrailTripwireTriggered),
+      });
+      expect(create).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      model.assertComplete();
+    }
+  );
 
   it('prevents an unchecked call when the detector has no user goal', async () => {
     const model = new ScriptedModel([[call]]);
