@@ -429,6 +429,7 @@ export abstract class GuardrailsBaseClient {
       }
 
       const run = async (guardrail: ConfiguredGuardrail, field: string) => {
+        stream?.checkActive();
         try {
           const result = await guardrail.run(ctx, field);
           result.info = {
@@ -465,7 +466,6 @@ export abstract class GuardrailsBaseClient {
         (guardrail) => guardrail.definition.metadata?.checksToolBatch !== true
       );
       for (const [index, field] of fields.entries()) {
-        stream?.signal.throwIfAborted();
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
         const promises = checks.map((guardrail) => run(guardrail, field));

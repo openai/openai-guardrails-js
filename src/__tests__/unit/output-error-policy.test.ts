@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { APIUserAbortError, OpenAI } from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GuardrailsBaseClient, type GuardrailsResponse } from '../../base-client';
-import { GuardrailTripwireTriggered } from '../../exceptions';
+import { GuardrailExecutionError, GuardrailTripwireTriggered } from '../../exceptions';
 import { GuardrailRegistry } from '../../registry';
 import { Chat } from '../../resources/chat';
 import { Responses } from '../../resources/responses';
@@ -47,6 +47,23 @@ class OutputTestClient extends GuardrailsBaseClient {
 
 describe('output execution-error policy', () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([false, true])('rejects late synchronous validation, extra field=%s', async (extra) => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const check = vi.fn(() => {
+      // Synchronous work can cross the deadline before the timer callback runs.
+      now.mockReturnValue(300_001);
+      return { tripwireTriggered: false, info: {} };
+    });
+    const client = new OutputTestClient(check, false);
+    async function* chunks() {
+      yield { type: 'response.output_text.delta', delta: 'Hello' };
+      if (extra) yield { type: 'response.audio.transcript.delta', delta: 'Other' };
+    }
+    const iterator = StreamingMixin.streamWithGuardrailsSync(client, chunks(), [], [], [], true);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+    expect(check).toHaveBeenCalledOnce();
+  });
 
   for (const failureKind of [
     'throw',

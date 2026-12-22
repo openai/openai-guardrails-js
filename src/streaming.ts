@@ -21,7 +21,7 @@ async function validateStream(
   client: GuardrailsBaseClient,
   stream: ModelStream,
   history: NormalizedConversationEntry[],
-  signal: AbortSignal
+  checkActive: () => void
 ) {
   if (
     history.length > MAX_HISTORY_ITEMS ||
@@ -29,13 +29,12 @@ async function validateStream(
   ) {
     throw limitExceeded();
   }
-  const start = Date.now();
   const output = new StreamOutput();
   const events: string[] = [];
   let bytes = 0;
   for await (const event of stream) {
-    signal.throwIfAborted();
-    if (events.length >= MAX_CHUNKS || Date.now() - start >= MAX_DURATION_MS) throw limitExceeded();
+    checkActive();
+    if (events.length >= MAX_CHUNKS) throw limitExceeded();
     // Count every event, including metadata. Replay the exact JSON checked
     // even when an iterator reuses or mutates the same object across yields.
     const json = JSON.stringify(event);
@@ -44,14 +43,14 @@ async function validateStream(
     output.add(JSON.parse(json));
     events.push(json);
   }
-  signal.throwIfAborted();
+  checkActive();
   if (stream.controller?.signal.aborted) throw new APIUserAbortError();
   const choices = output.finish();
   const results = await Promise.all(
     choices.map(({ text, entries, textFields }) => {
       const conversation = history.concat(entries);
       outputStarts.set(conversation, history.length);
-      streamChecks.set(conversation, { signal, textFields });
+      streamChecks.set(conversation, { checkActive, textFields });
       return client.runStageGuardrails('output', text, conversation, true, false);
     })
   );
@@ -70,6 +69,12 @@ async function guardedOutput(
   signal?: AbortSignal | null
 ) {
   const controller = new AbortController();
+  // A synchronous check can keep the timeout callback from running.
+  const deadline = performance.now() + MAX_DURATION_MS;
+  const checkActive = () => {
+    controller.signal.throwIfAborted();
+    if (performance.now() >= deadline) throw limitExceeded();
+  };
   const abort = () => controller.abort(new APIUserAbortError());
   signal?.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(() => controller.abort(limitExceeded()), MAX_DURATION_MS);
@@ -80,11 +85,14 @@ async function guardedOutput(
         once: true,
       });
     });
-    return await Promise.race([
+    const validated = await Promise.race([
       cancelled,
-      validateStream(client, stream, history, controller.signal),
+      validateStream(client, stream, history, checkActive),
     ]);
+    checkActive();
+    return validated;
   } catch (error) {
+    controller.abort(error);
     stream.controller?.abort();
     throw error;
   } finally {

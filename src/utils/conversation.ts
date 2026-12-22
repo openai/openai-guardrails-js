@@ -24,7 +24,10 @@ function checkNesting(value: unknown, limit: number, depth = 0): void {
 // Keep output boundaries and streaming check metadata out of serialized evidence.
 // The check context also needs the boundary to identify the current tool batch.
 export const outputStarts = new WeakMap<object, number>();
-export const streamChecks = new WeakMap<object, { signal: AbortSignal; textFields: string[] }>();
+export const streamChecks = new WeakMap<
+  object,
+  { checkActive: () => void; textFields: string[] }
+>();
 
 export interface NormalizedConversationEntry {
   role?: string;
