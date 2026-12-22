@@ -19,6 +19,7 @@ import type {
   ToolInputGuardrailData,
   ToolOutputGuardrailData,
 } from '@openai/agents';
+import { z } from 'zod';
 import {
   type ConfiguredGuardrail,
   instantiateGuardrails,
@@ -465,14 +466,21 @@ function resolveInputText(input: unknown, history: NormalizedConversationEntry[]
   return extractLatestUserText(history);
 }
 
-function resolveOutputText(agentOutput: unknown): string {
+const jsonOutput = z.json();
+
+function resolveOutputText(agentOutput: unknown): string | undefined {
   if (typeof agentOutput === 'string') {
     return agentOutput;
   }
 
-  // The SDK passes the parsed output itself. "response" and "finalOutput"
-  // are ordinary schema fields, not wrappers around the rest of the result.
-  return JSON.stringify(agentOutput) ?? '';
+  // The SDK passes the transformed value. JSON.stringify alone can silently
+  // replace a sibling such as a Set with {} and hide its text from checks.
+  try {
+    if (!jsonOutput.safeParse(agentOutput).success) return undefined;
+    return JSON.stringify(agentOutput);
+  } catch {
+    return undefined;
+  }
 }
 
 let agentRunnerPatched = false;
@@ -644,11 +652,14 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
   agent.on('agent_start', (context, _agent, input) => {
     const key = getConversationContext() ?? context;
     const previous = checked.get(key);
+    // Incoming handoffs emit agent_start without running this agent's input
+    // guardrails. A first turn or a pending-input replay always runs them.
+    if (!previous) return;
     checked.delete(key);
     const texts = input && preflightUserTexts(input);
     if (
       !texts ||
-      texts.length !== previous?.length ||
+      texts.length !== previous.length ||
       texts.some((text, i) => text !== previous[i])
     ) {
       throw new Error(
@@ -675,18 +686,30 @@ function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
 }
 
 async function checkPreflightPii(guardrail: ConfiguredGuardrail, texts: string[]) {
+  // Preserve the detector's empty-input error when no user text is available.
+  const nonempty = texts.filter((text) => text.trim());
   let outputInfo: Record<string, unknown> = {};
-  for (const text of texts) {
-    if (!text.trim()) continue;
-    const result = await guardrail.run({}, text);
-    if (result.executionFailed) {
-      throw result.originalException ?? new Error('Preflight PII check failed');
+  let failure: { error: unknown } | undefined;
+  for (const text of nonempty.length ? nonempty : ['']) {
+    try {
+      const result = await guardrail.run({}, text);
+      if (
+        result.tripwireTriggered ||
+        result.info.pii_detected ||
+        (typeof result.info.checked_text === 'string' && result.info.checked_text !== text)
+      ) {
+        return blockedRewrite(guardrail);
+      }
+      if (result.executionFailed) {
+        throw result.originalException ?? new Error('Preflight PII check failed');
+      }
+      outputInfo = { ...result.info, input: text };
+    } catch (error) {
+      // A failure in reporting mode must not hide a later required rewrite.
+      failure ??= { error };
     }
-    if (result.tripwireTriggered || result.info.pii_detected || result.info.checked_text !== text) {
-      return blockedRewrite(guardrail);
-    }
-    outputInfo = { ...result.info, input: text };
   }
+  if (failure) throw failure.error;
   return { tripwireTriggered: false, outputInfo };
 }
 
@@ -724,7 +747,8 @@ function guardFunctionTools(
   });
 
   async function run(
-    data: ToolInputGuardrailData | ToolOutputGuardrailData
+    data: ToolInputGuardrailData | ToolOutputGuardrailData,
+    includeCall = !('output' in data)
   ): Promise<ToolGuardrailFunctionOutput> {
     const { toolCall, context } = data;
     const runContext = getConversationContext();
@@ -751,7 +775,7 @@ function guardFunctionTools(
       call_id: toolCall.callId,
     };
     // An in-flight call is absent from the SDK's committed history.
-    if (resumed || !('output' in data)) history.push(item);
+    if (resumed || includeCall) history.push(item);
     if ('output' in data) {
       history.push({
         ...item,
@@ -814,16 +838,35 @@ function guardFunctionTools(
     rejectToolOverrides();
     return candidates.map((candidate) => {
       const tool = requireFunctionTool(candidate);
-      const existing = (tool.outputGuardrails ?? []).map((hook) => ({
+      // rejectContent skips the remaining hooks. An input rejection also
+      // skips execution and all output hooks, so include the call itself.
+      async function checkReplacement(
+        data: ToolInputGuardrailData | ToolOutputGuardrailData,
+        result: ToolGuardrailFunctionOutput
+      ): Promise<ToolGuardrailFunctionOutput> {
+        if (result.behavior?.type !== 'rejectContent') return result;
+        const rejectedInput = !('output' in data);
+        if (rejectedInput && tool.outputSchema) {
+          // The SDK can replace this message via errorFunction after the
+          // last input hook. There is no hook for that final value.
+          return {
+            behavior: { type: 'throwException' },
+            outputInfo: {
+              error:
+                'Cannot inspect an input rejection for a tool with outputSchema. Use throwException instead.',
+            },
+          };
+        }
+        const replacement = await run({ ...data, output: result.behavior.message }, rejectedInput);
+        return replacement.behavior.type === 'allow' ? result : replacement;
+      }
+      const inputs = (tool.inputGuardrails ?? []).map((hook) => ({
         ...hook,
-        async run(data: ToolOutputGuardrailData) {
-          const result = await hook.run(data);
-          // rejectContent stops the SDK's guardrail loop. Check exactly the
-          // replacement the model would receive and preserve a safe rejection.
-          if (result.behavior?.type !== 'rejectContent') return result;
-          const replacement = await run({ ...data, output: result.behavior.message });
-          return replacement.behavior.type === 'allow' ? result : replacement;
-        },
+        run: async (data: ToolInputGuardrailData) => checkReplacement(data, await hook.run(data)),
+      }));
+      const outputs = (tool.outputGuardrails ?? []).map((hook) => ({
+        ...hook,
+        run: async (data: ToolOutputGuardrailData) => checkReplacement(data, await hook.run(data)),
       }));
       // Forward state to the original tool. The SDK keys input parsers and
       // approval policies by function identity. Class methods additionally
@@ -833,8 +876,8 @@ function guardFunctionTools(
         ...(prototype && prototype !== Object.prototype
           ? { needsApproval: tool.needsApproval.bind(tool), invoke: tool.invoke.bind(tool) }
           : {}),
-        inputGuardrails: [...(tool.inputGuardrails ?? []), input],
-        outputGuardrails: [...existing, output],
+        inputGuardrails: [...inputs, input],
+        outputGuardrails: [...outputs, output],
       };
       const view = { ...tool, ...overrides };
       const receiver = (key: PropertyKey) =>
@@ -875,11 +918,11 @@ function createInputGuardrailsFromStage(
     execute: async (args: InputGuardrailFunctionArgs) => {
       const { input, context: agentContext } = args;
 
-      if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
-        return checkPreflightPii(guardrail, preflightUserTexts(input));
-      }
-
       try {
+        if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
+          return await checkPreflightPii(guardrail, preflightUserTexts(input));
+        }
+
         const guardContext = ensureGuardrailContext(context, agentContext);
 
         const normalizedItems = normalizeAgentInput(input);
@@ -949,6 +992,16 @@ function createOutputGuardrailsFromStage(
         const guardContext = ensureGuardrailContext(context, agentContext);
 
         const outputText = resolveOutputText(agentOutput);
+        if (outputText === undefined) {
+          return {
+            tripwireTriggered: true,
+            outputInfo: {
+              guardrail_name: guardrail.definition.name,
+              error:
+                'GuardrailAgent output checks require a JSON value. Apply non-JSON transformations after the run.',
+            },
+          };
+        }
         const normalizedItems = normalizeAgentOutput(outputText);
         let ctxWithConversation: GuardrailLLMContext;
 

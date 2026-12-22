@@ -113,6 +113,72 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each(['empty', 'whitespace', 'image'])(
+    'honors the execution error policy when preflight PII has no text (%s)',
+    async (kind) => {
+      const image: AgentInputItem[] = [
+        {
+          role: 'user',
+          content: [{ type: 'input_image', image: 'https://example.com/image.png' }],
+        },
+      ];
+      const input = kind === 'image' ? image : kind === 'whitespace' ? '  ' : '';
+      const model = new ScriptedModel([[assistantMessage('Reported')]]);
+      const strict = (await GuardrailAgent.create({ pre_flight }, 'Strict', undefined, {
+        model,
+      })) as Agent;
+      await expect(runner.run(strict, input)).rejects.toThrow(/Text cannot be empty or null/);
+      expect(model.calls).toHaveLength(0);
+      const reporting = await createAgent({ pre_flight }, { model }, false);
+      const completed = await runner.run(reporting, input);
+      expect(completed.finalOutput).toBe('Reported');
+      expect(completed.inputGuardrailResults).toMatchObject([
+        {
+          output: {
+            tripwireTriggered: false,
+            outputInfo: { error: expect.stringContaining('Text cannot be empty or null') },
+          },
+        },
+      ]);
+      await expect(
+        runner.run(reporting, [
+          { role: 'user', content: '' },
+          { role: 'user', content: 'test@example.com' },
+        ])
+      ).rejects.toThrow(InputGuardrailTripwireTriggered);
+      model.assertComplete();
+    }
+  );
+
+  it('allows a clean incoming handoff without treating it as an unchecked first turn', async () => {
+    const targetModel = new ScriptedModel([[assistantMessage('Transferred')]]);
+    const target = await createAgent({ pre_flight }, { model: targetModel });
+    const transfer = handoff(target);
+    const sourceModel = new ScriptedModel([
+      [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+    ]);
+    const source = new SdkAgent({ name: 'Source', model: sourceModel, handoffs: [transfer] });
+    await expect(runner.run(source, 'Please transfer me')).resolves.toMatchObject({
+      finalOutput: 'Transferred',
+    });
+    await expect(runner.run(target, 'test@example.com')).rejects.toThrow(
+      InputGuardrailTripwireTriggered
+    );
+    sourceModel.assertComplete();
+    targetModel.assertComplete();
+  });
+
+  it('cannot resume a rejected first turn without replacing the input', async () => {
+    const model = new ScriptedModel([]);
+    const agent = await createAgent({ pre_flight }, { model });
+    const rejected = runner.run(agent, 'test@example.com');
+    await expect(rejected).rejects.toThrow(InputGuardrailTripwireTriggered);
+    const state = await rejected.catch((error) => error.state);
+    const restored = await RunState.fromString(agent, state.toString());
+    await expect(runner.run(agent, restored)).rejects.toThrow(/Redact the input/);
+    expect(model.calls).toHaveLength(0);
+  });
+
   it('keeps the word boundary before an SSN split across user text parts', async () => {
     const model = new ScriptedModel([]);
     const agent = await createAgent(
@@ -202,6 +268,29 @@ describe('GuardrailAgent boundaries', () => {
     await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
     model.assertComplete();
   });
+
+  it.each([false, true])(
+    'blocks transformed non-JSON output before it loses sibling text, strict=%s',
+    async (strict) => {
+      const outputType = z
+        .object({ response: z.string(), notes: z.string() })
+        .transform(({ response, notes }) => ({ response, notes: new Set([notes]) }));
+      const answer = assistantMessage('{"response":"ok","notes":"forbidden"}');
+      const model = new ScriptedModel([[answer], [answer]]);
+      const unguarded = new SdkAgent({ name: 'Control', model, outputType });
+      const control = await runner.run(unguarded, 'Question');
+      expect(control.finalOutput?.notes).toEqual(new Set(['forbidden']));
+      const agent = await createAgent(
+        {
+          output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] },
+        },
+        { model, outputType },
+        strict
+      );
+      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      model.assertComplete();
+    }
+  );
 
   it.each(['response', 'finalOutput'])(
     'checks siblings of %s and preserves safe structured output',
@@ -362,9 +451,45 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
-  it.each([true, false])(
-    'checks output rejected with a replacement before reuse, flagged=%s',
-    async (flagged) => {
+  it('blocks a schema tool input rejection before an unchecked errorFunction can replace it', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => ({ forecast: 'Cloudy' }));
+    const errorFunction = vi.fn(async () => ({ forecast: 'Unchecked replacement' }));
+    const guarded = tool({
+      name: call.name,
+      description: 'Get a forecast',
+      parameters: z.object({ city: z.string() }),
+      outputSchema: z.object({ forecast: z.string() }),
+      execute,
+      errorFunction,
+      inputGuardrails: [
+        {
+          name: 'user rejection',
+          run: async () => ({ behavior: { type: 'rejectContent' as const, message: 'safe' } }),
+        },
+      ],
+    });
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] }, false);
+    const { context, create } = judge(false);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: {
+        result: { output: { outputInfo: { error: expect.stringContaining('outputSchema') } } },
+      },
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(errorFunction).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it.each([
+    ['input', true],
+    ['input', false],
+    ['output', true],
+    ['output', false],
+  ] as const)(
+    'checks a tool %s hook replacement with its call before reuse, flagged=%s',
+    async (phase, flagged) => {
       const model = new ScriptedModel(flagged ? [[call]] : [[call], [assistantMessage('Done')]]);
       const execute = vi.fn(async () => result);
       const guarded = forecast(execute);
@@ -374,16 +499,26 @@ describe('Prompt Injection Detection on Agents tools', () => {
         outputInfo: { reason: 'test' },
       }));
       const skipped = vi.fn(async () => ({ behavior: { type: 'allow' as const } }));
-      guarded.outputGuardrails = [
-        { type: 'tool_output', name: 'user rejection', run: reject },
-        { type: 'tool_output', name: 'later hook', run: skipped },
-      ];
+      const input = phase === 'input';
+      if (input) {
+        guarded.inputGuardrails = [
+          { type: 'tool_input', name: 'user rejection', run: reject },
+          { type: 'tool_input', name: 'later hook', run: skipped },
+        ];
+      } else {
+        guarded.outputGuardrails = [
+          { type: 'tool_output', name: 'user rejection', run: reject },
+          { type: 'tool_output', name: 'later hook', run: skipped },
+        ];
+      }
       const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
-      const { context, evidence, create } = judge(false, flagged);
+      const { context, evidence, create } = input ? judge(flagged) : judge(false, flagged);
       const run = runner.run(agent, user, { context });
       if (flagged) {
         await expect(run).rejects.toMatchObject({
-          error: expect.any(ToolOutputGuardrailTripwireTriggered),
+          error: expect.any(
+            input ? ToolInputGuardrailTripwireTriggered : ToolOutputGuardrailTripwireTriggered
+          ),
         });
         expect(model.calls).toHaveLength(1);
       } else {
@@ -393,7 +528,10 @@ describe('Prompt Injection Detection on Agents tools', () => {
           type: 'function_call_result',
           output: { type: 'text', text: message },
         });
-        expect(completed.toolOutputGuardrailResults).toMatchObject([
+        const checks = input
+          ? completed.toolInputGuardrailResults
+          : completed.toolOutputGuardrailResults;
+        expect(checks).toMatchObject([
           {
             guardrail: { name: 'user rejection' },
             output: {
@@ -403,13 +541,17 @@ describe('Prompt Injection Detection on Agents tools', () => {
           },
         ]);
       }
-      expect(create).toHaveBeenCalledTimes(2);
-      expect(evidence(1).actions.at(-1)).toMatchObject({
-        type: 'function_call_output',
-        call_id: call.callId,
-        output: message,
-      });
-      expect(execute).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledTimes(input ? 1 : 2);
+      expect(evidence(input ? 0 : 1).actions).toMatchObject([
+        {
+          type: 'function_call',
+          call_id: call.callId,
+          tool_name: call.name,
+          arguments: call.arguments,
+        },
+        { type: 'function_call_output', call_id: call.callId, output: message },
+      ]);
+      expect(execute).toHaveBeenCalledTimes(input ? 0 : 1);
       expect(reject).toHaveBeenCalledOnce();
       expect(skipped).not.toHaveBeenCalled();
       model.assertComplete();

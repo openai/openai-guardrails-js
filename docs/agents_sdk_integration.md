@@ -108,7 +108,9 @@ const agent = await GuardrailAgent.create(
 ## Input and output checks
 
 Use `pre_flight` for checks that must finish before the agent calls its model.
-The SDK can run the `input` stage in parallel with that request.
+The SDK can run the `input` stage in parallel with that request. Put preflight
+checks on the entry agent. The SDK skips the receiving agent's input
+guardrails when handing off a running conversation.
 
 **Redact sensitive user text before calling the Runner.** Agents SDK input
 guardrails cannot replace the submitted messages. If preflight detects PII
@@ -121,6 +123,10 @@ preflight checks stops if the first turn's user text differs from the text
 submitted for preflight. For automatic preflight masking, use the
 [Chat Completions or Responses wrappers](/ref/checks/pii/).
 
+If no user text is available, the PII check raises an execution error by
+default. Setting `raiseGuardrailErrors` to `false` reports the error and
+allows the run to continue. Detected PII still stops dispatch in this mode.
+
 Other preflight checks can see the original input. Keep remote checks that
 should run only after preflight in the `input` stage. Avoid logging raw SDK
 errors, run state, or guardrail results because they can contain sensitive data.
@@ -128,8 +134,10 @@ errors, run state, or guardrail results because they can contain sensitive data.
 For structured agent outputs, checks receive the entire JSON object, including
 fields alongside `response` or `finalOutput`. If the JSON contains escapes, text
 checks can run again on the decoded text. This may add a judge request for an
-LLM check. Plain string outputs stay strings.
-The SDK returns the original typed result after checks pass.
+LLM check. Plain string outputs stay strings. The SDK returns the original
+typed result after checks pass. Keep schema transforms JSON-compatible.
+If a transform produces a non-JSON value such as a `Set`, output checks stop
+the run even in reporting mode. Convert to those types after the run.
 
 ## Function tools
 
@@ -142,11 +150,16 @@ recent context, tool name, arguments and result when available. Supply a text
 user goal or the tool call will be blocked. Parallel calls are checked
 individually, so a tripwire cannot undo an already executed sibling call.
 
-If an existing output guardrail returns `rejectContent`, the detector checks
-the replacement message before the model sees it. A safe replacement keeps
-the original rejection and skips later output hooks. A flagged replacement
-stops the run. Supplied and restored SDK transcripts preserve function call
-IDs, namespaces and results in the detector's recent context.
+If a tool input or output guardrail returns `rejectContent`, the detector
+checks the call and replacement message before the model sees it. A safe
+replacement keeps the original rejection and skips later hooks. A flagged
+replacement stops the run. Supplied and restored SDK transcripts preserve
+function call IDs, namespaces and results in the detector's recent context.
+
+For tools with `outputSchema`, the SDK can replace an input rejection message
+via `errorFunction` after all guardrails have finished. The detector stops
+these input rejections before the callback runs. Return `throwException` from
+the input guardrail to stop the run directly.
 
 The SDK invokes plain object methods through a guarded view that forwards
 property reads and writes to the configured tool. If a custom method relies
