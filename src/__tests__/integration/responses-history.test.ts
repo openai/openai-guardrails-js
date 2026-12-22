@@ -102,17 +102,15 @@ describe('Responses history', () => {
 
   it('preserves the selected conversation, request headers and order on success', async () => {
     const { client, dispatch, fetch } = await setup(() => page([]));
-    await client
-      .withOptions({ project: 'my-project' })
-      .responses.create(
-        { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
-        {
-          timeout: 3000,
-          headers: { 'X-Client-Request-Id': 'trace' },
-          query: {},
-          fetchOptions: { redirect: 'error' },
-        }
-      );
+    await client.withOptions({ project: 'my-project' }).responses.create(
+      { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
+      {
+        timeout: 3000,
+        headers: { 'X-Client-Request-Id': 'trace' },
+        query: {},
+        fetchOptions: { redirect: 'error' },
+      }
+    );
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(fetch.mock.calls.map(([, request]) => request.redirect)).toEqual(['error', 'error']);
     expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe('trace');
@@ -132,8 +130,33 @@ describe('Responses history', () => {
     expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe(
       value === null ? null : 'initial'
     );
-    expect(fetch.mock.calls[1][1].cache).toBe('no-store');
+    expect(fetch.mock.calls.map(([, request]) => request.cache)).toEqual(['no-store', 'no-store']);
   });
+
+  it('checks saved results when the SDK input is omitted', async () => {
+    const { client, dispatch, judge } = await setup(() => page([goal, call, result]));
+    await expect(
+      client.responses.create({ model: 'test', conversation: 'conv' })
+    ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([{ conversation: 'conv' }, { previous_response_id: 'resp1' }])(
+    'preserves omitted SDK input on successful continuation %j',
+    async (handle) => {
+      const { client, dispatch, fetch } = await setup((url) =>
+        url.pathname.endsWith('/responses/resp1') ? json({ id: 'resp1', output: [] }) : page([goal])
+      );
+      await client.responses.create({ model: 'test', ...handle });
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(dispatch.mock.calls[0][0]).toMatchObject(handle);
+      expect(dispatch.mock.calls[0][0]).not.toHaveProperty('input');
+      for (const [, request] of fetch.mock.calls) {
+        if (request.method === 'GET') expect(request.cache).toBe('no-store');
+      }
+    }
+  );
 
   it.each(['', '  '])('checks saved tool results after blank input %j', async (input) => {
     const { client, dispatch, judge } = await setup(() => page([goal, call, result]));

@@ -18,7 +18,7 @@ const item = z
 // Only text parts can supply a goal. In particular, an image-only user entry
 // must neither become the goal nor hide the preceding tool result.
 export function textHistory(
-  items: string | ReadonlyArray<{ role?: string | undefined; content?: unknown }>
+  items: string | ReadonlyArray<{ role?: string | undefined; content?: unknown }> = []
 ) {
   if (typeof items === 'string') return items.trim() ? items : [];
   return items.flatMap((entry) => {
@@ -98,9 +98,10 @@ async function collect(
 
   const request = {
     timeout: Math.min(options.timeout ?? client.timeout, MAX_DURATION_MS),
-    ...(options.fetchOptions?.redirect === 'error' && {
-      fetchOptions: { redirect: 'error' as const },
-    }),
+    fetchOptions: {
+      cache: 'no-store' as const,
+      ...(options.fetchOptions?.redirect === 'error' && { redirect: 'error' as const }),
+    },
     maxRetries: 0,
     signal,
   };
