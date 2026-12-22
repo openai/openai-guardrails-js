@@ -5,6 +5,7 @@
  * basic JSON validation, and helper type guards used by guardrail output handling.
  */
 
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
   ensureStrictJsonSchema,
@@ -275,6 +276,13 @@ describe('schema utilities', () => {
       { items: 'string' },
     ])('rejects invalid or unsupported schemas even on unused branches %j', (schema) => {
       expect(() => validateJson('{}', schema)).toThrow('Invalid or unsupported JSON schema');
+    });
+
+    it('validates plain schemas across realms but rejects class instances', () => {
+      const schema = runInNewContext('({ properties: { name: { type: "string" } } })');
+      expect(validateJson('{"name":"Ada"}', schema)).toEqual({ name: 'Ada' });
+      expect(() => validateJson('{"name":1}', schema)).toThrow('Expected string');
+      expect(() => validateJson('{}', { items: new Date() })).toThrow('plain JSON schema object');
     });
 
     it('does not re-enumerate object choices for each array item', () => {

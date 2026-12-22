@@ -212,7 +212,12 @@ function checkSchemaJson(value: unknown, depth = 0, deepest = new WeakMap<object
     for (const item of value) checkSchemaJson(item, depth + 1, deepest);
   } else if (isDict(value)) {
     const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
+    // A plain object from another realm has a different Object.prototype.
+    if (
+      prototype !== null &&
+      (Object.getPrototypeOf(prototype) !== null ||
+        !Object.getOwnPropertyDescriptor(prototype, 'isPrototypeOf'))
+    ) {
       throw new TypeError('Expected a plain JSON schema object');
     }
     for (const child of Object.values(value)) checkSchemaJson(child, depth + 1, deepest);
