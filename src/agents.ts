@@ -501,6 +501,10 @@ function resolveOutputText(agentOutput: unknown): string | undefined {
       // Zod skips __proto__ in records. Read that field from the snapshot
       // since the replacer's value may already be the result of toJSON().
       if (key === '__proto__') jsonOutput.parse(this[key]);
+      // Array serialization drops named fields such as RegExp match.input.
+      if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
+        throw new TypeError('Expected a JSON array without additional properties');
+      }
       return value;
     });
   } catch {
@@ -715,7 +719,9 @@ function preflightUserTexts(input: InputGuardrailFunctionArgs['input']) {
           .map((part) => part.text);
         // The detector can preserve a zero-width word boundary before an
         // identifier while ignoring a second boundary inside the same value.
-        return parts.length > 1 ? [parts.join('\u200b'), parts.join(' ')] : parts;
+        return parts.length > 1 && parts.some((text) => text.trim())
+          ? [parts.join('\u200b'), parts.join(' ')]
+          : parts;
       });
 }
 

@@ -144,8 +144,9 @@ LLM check. Plain string outputs stay strings. The SDK returns the original
 typed result after checks pass. Checks read the enumerable JSON fields of
 the transformed result before any custom `toJSON` methods can hide them.
 Keep schema transforms JSON-compatible.
-If a transform produces a non-JSON value such as a `Set`, output checks stop
-the run even in reporting mode. Convert to those types after the run.
+If a transform produces a `Set` or an array with extra named fields, JSON
+can drop data. Output checks stop the run even in reporting mode. Convert to
+those types after the run.
 
 ## Function tools
 

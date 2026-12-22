@@ -212,7 +212,7 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
-  it.each(['empty', 'whitespace', 'image'])(
+  it.each(['empty', 'whitespace', 'image', 'blank parts'] as const)(
     'honors the execution error policy when preflight PII has no text (%s)',
     async (kind) => {
       const image: AgentInputItem[] = [
@@ -221,7 +221,21 @@ describe('GuardrailAgent boundaries', () => {
           content: [{ type: 'input_image', image: 'https://example.com/image.png' }],
         },
       ];
-      const input = kind === 'image' ? image : kind === 'whitespace' ? '  ' : '';
+      const inputs: Record<typeof kind, string | AgentInputItem[]> = {
+        empty: '',
+        whitespace: '  ',
+        image,
+        'blank parts': [
+          {
+            role: 'user',
+            content: [
+              { type: 'input_text', text: '' },
+              { type: 'input_text', text: '  ' },
+            ],
+          },
+        ],
+      };
+      const input = inputs[kind];
       const model = new ScriptedModel([[assistantMessage('Reported')]]);
       const strict = (await GuardrailAgent.create({ pre_flight }, 'Strict', undefined, {
         model,
@@ -390,6 +404,26 @@ describe('GuardrailAgent boundaries', () => {
       model.assertComplete();
     }
   );
+
+  it('blocks transformed arrays with text that JSON serialization omits', async () => {
+    const outputType = z
+      .object({ response: z.string(), notes: z.string() })
+      .transform(({ response, notes }) => ({ response, match: /^ok/.exec(notes) }));
+    const answer = assistantMessage('{"response":"ok","notes":"ok forbidden"}');
+    const model = new ScriptedModel([[answer], [answer]]);
+    const control = await runner.run(
+      new SdkAgent({ name: 'Control', model, outputType }),
+      'Question'
+    );
+    expect(control.finalOutput?.match?.input).toBe('ok forbidden');
+    const agent = await createAgent(
+      { output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] } },
+      { model, outputType },
+      false
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    model.assertComplete();
+  });
 
   it.each([false, true])(
     'blocks a Set under an own __proto__ output key, nested=%s',
