@@ -934,17 +934,17 @@ function guardFunctionTools(
         ...hook,
         run: async (data: ToolOutputGuardrailData) => checkReplacement(data, await hook.run(data)),
       }));
-      // Forward state to the original tool. The SDK keys input parsers and
-      // approval policies by function identity. Class methods additionally
-      // need the original receiver to access private fields.
-      const prototype = Object.getPrototypeOf(tool);
+      // Preserve SDK parser and approval registrations keyed by function
+      // identity, even for tools assigned to a class instance. Only bind
+      // inherited methods that need the original receiver for private fields.
+      const inherited = (key: 'invoke' | 'needsApproval') =>
+        !Object.getOwnPropertyDescriptor(tool, key);
       const overrides = {
         // Schema fallbacks for malformed JSON and denied approvals bypass
         // both hooks. Keep invoke's own guarded execution fallback intact.
         ...(tool.outputSchema ? { errorFunction: null } : {}),
-        ...(prototype && prototype !== Object.prototype
-          ? { needsApproval: tool.needsApproval.bind(tool), invoke: tool.invoke.bind(tool) }
-          : {}),
+        ...(inherited('needsApproval') ? { needsApproval: tool.needsApproval.bind(tool) } : {}),
+        ...(inherited('invoke') ? { invoke: tool.invoke.bind(tool) } : {}),
         inputGuardrails: [...inputs, input],
         outputGuardrails: [...outputs, output],
       };

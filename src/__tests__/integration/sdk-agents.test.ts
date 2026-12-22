@@ -1017,6 +1017,52 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
+  it.each(['own', 'inherited'])(
+    'keeps SDK input transforms for an assigned tool with an %s approval method',
+    async (method) => {
+      const model = new ScriptedModel([
+        [functionCall('command', { action: ' delete ' }, { callId: 'command-1' })],
+        [assistantMessage('Done')],
+      ]);
+      const check = vi.fn(
+        async (_context: unknown, input: { action: string }) => input.action === 'delete'
+      );
+      const execute = vi.fn(async (input: { action: string }) => input.action);
+      const registered = tool({
+        name: 'command',
+        description: 'Run a command',
+        // A root transform selects the SDK's Standard Schema approval path.
+        parameters: z
+          .object({ action: z.string() })
+          .transform(({ action }) => ({ action: action.trim() })),
+        needsApproval: check,
+        execute,
+      });
+      class Command {
+        #check = check;
+        async needsApproval(context: unknown, input: { action: string }) {
+          return this.#check(context, input);
+        }
+      }
+      const { needsApproval, ...rest } = registered;
+      const assigned = Object.assign(new Command(), method === 'own' ? registered : rest);
+      const agent = await createAgent({ output: stage }, { model, tools: [assigned] });
+      const { context } = judge(false, false);
+      const paused = await runner.run(agent, user, { context });
+      expect(check.mock.calls[0][1]).toEqual({ action: 'delete' });
+      expect(paused.interruptions).toHaveLength(1);
+      expect(execute).not.toHaveBeenCalled();
+      const [view] = await agent.getAllTools(new RunContext(context));
+      expect(view).toHaveProperty('invoke', registered.invoke);
+      if (method === 'own') expect(view).toHaveProperty('needsApproval', needsApproval);
+      paused.state.approve(paused.interruptions[0]);
+      await runner.run(agent, paused.state);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0][0]).toEqual({ action: 'delete' });
+      model.assertComplete();
+    }
+  );
+
   it('keeps class methods and their receiver through approval and execution', async () => {
     const model = new ScriptedModel([[call], [assistantMessage('Done')]]);
     const execute = vi.fn(async () => result);

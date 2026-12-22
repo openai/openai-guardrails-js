@@ -179,10 +179,17 @@ both versions. This also covers text exposed by a getter or hidden by a
 custom `toJSON` method. Tools with `outputSchema` use the full JSON
 representation sent to the model.
 
-The SDK invokes plain object methods through a guarded view that forwards
-property reads and writes to the configured tool. If a custom method relies
-on exact object identity, such as a `WeakMap` keyed by `this`, bind the
-method to the original object before adding the tool to the agent.
+The guarded view forwards property reads and writes to the configured tool.
+It binds inherited `invoke` and `needsApproval` methods to the instance and
+preserves directly assigned functions and their SDK parser registrations.
+If a custom function assigned directly to the tool
+relies on exact object identity, such as a `WeakMap` keyed by `this`, bind
+that function to the original object before adding the tool to the agent.
+
+Agents SDK 0.17.2 passes transformed arguments to `needsApproval` for
+Standard Schema tools. With a native Zod object, the callback receives the
+parsed JSON before field transforms. If your approval policy depends on a
+transform such as `.trim()`, apply it in the callback too.
 
 For approval resumes with `RunState.addInput()`, load the matching CommonJS
 Runner with `require('@openai/agents')`. This lets the detector use the goal
