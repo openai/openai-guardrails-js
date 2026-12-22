@@ -152,8 +152,15 @@ Keep independent authorization and approval checks on privileged tools.
 Tools without function guardrail hooks, including hosted tools, are rejected
 when this detector is configured. Wrap them as local function tools where
 possible, or run them separately with their own protections. These checks
-apply to the agent returned by `GuardrailAgent.create`. Configure handoff
-targets and other agents separately.
+apply to the agent returned by `GuardrailAgent.create`. Use that agent with
+`RunState.fromString()` to restore an approval. For a second agent, call the
+factory again. The SDK's `agent.clone()` does not copy the tool hooks.
+
+The SDK invokes handoffs outside function guardrails. With Prompt Injection
+Detection configured, an enabled handoff stops the run before the model call.
+Disabled handoffs can remain configured. For delegation through a guarded
+function call, add `target.asTool({ toolName: 'delegate', toolDescription: 'Ask the specialist' })`
+to `tools`. Configure checks inside the target agent separately.
 
 ## Next Steps
 

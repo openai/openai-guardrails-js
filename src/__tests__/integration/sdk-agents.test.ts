@@ -7,10 +7,14 @@ import type { PipelineConfig } from '../../runtime';
 const require = createRequire(import.meta.url);
 const { GuardrailAgent, defaultSpecRegistry } = require('../../..') as typeof import('../../index');
 const {
+  Agent: SdkAgent,
+  handoff,
   InputGuardrailTripwireTriggered,
   MemorySession,
   OutputGuardrailTripwireTriggered,
+  RunContext,
   Runner,
+  RunState,
   tool,
   ToolInputGuardrailTripwireTriggered,
   ToolOutputGuardrailTripwireTriggered,
@@ -39,6 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe('GuardrailAgent boundaries', () => {
@@ -420,6 +425,95 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(create).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     model.assertComplete();
+  });
+
+  it('restores nested agent approvals and checks the resumed invocation', async () => {
+    // The serialized RunContext cannot retain a mock client's methods.
+    vi.stubEnv('OPENAI_API_KEY', 'test-key');
+    const fetch = vi.fn(async () =>
+      Response.json({
+        choices: [{ message: { content: '{"flagged":false,"confidence":1}' } }],
+      })
+    );
+    vi.stubGlobal('fetch', fetch);
+    const execute = vi.fn(async () => result);
+    const pending = forecast(execute);
+    pending.needsApproval = async () => true;
+    const childModel = new ScriptedModel([[call], [assistantMessage('Cloudy')]]);
+    const child = new SdkAgent({ name: 'Weather', model: childModel, tools: [pending] });
+    const helper = child.asTool({ toolName: 'weather', toolDescription: 'Get weather' });
+    const model = new ScriptedModel([
+      [functionCall('weather', { input: user }, { callId: 'outer' })],
+      [assistantMessage('Done')],
+    ]);
+    const agent = await createAgent({ output: stage }, { model, tools: [helper] });
+    const paused = await runner.run(agent, user);
+    expect(execute).not.toHaveBeenCalled();
+    const restored = await RunState.fromString(agent, paused.state.toString());
+    const approvals = restored.getInterruptions();
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].agent).toBe(child);
+    expect(agent.tools[0]).toBe(helper);
+    restored.approve(approvals[0]);
+    const completed = await runner.run(agent, restored);
+    expect(completed.finalOutput).toBe('Done');
+    expect(execute).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(4);
+    model.assertComplete();
+    childModel.assertComplete();
+  });
+
+  it('guards a dynamically added tool after restoring its pending approval', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const pending = forecast(execute);
+    pending.needsApproval = async () => true;
+    const agent = await createAgent({ output: stage }, { model });
+    agent.tools.push(pending);
+    const paused = await runner.run(agent, user);
+    const { context, create } = judge(true);
+    const restored = await RunState.fromStringWithContext(
+      agent,
+      paused.state.toString(),
+      new RunContext(context)
+    );
+    restored.approve(restored.getInterruptions()[0]);
+    await expect(runner.run(agent, restored)).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(create).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('blocks enabled handoffs before dispatch while leaving disabled and unguarded handoffs alone', async () => {
+    let enabled = false;
+    const onHandoff = vi.fn();
+    const targetModel = new ScriptedModel([[assistantMessage('Transferred')]]);
+    const target = new SdkAgent({ name: 'Weather', model: targetModel });
+    const transfer = handoff(target, { isEnabled: () => enabled, onHandoff });
+    const model = new ScriptedModel([
+      [assistantMessage('No handoff')],
+      [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+    ]);
+    const options = { model, handoffs: [transfer] };
+    const agent = await createAgent({ output: stage }, options, false);
+    const { context, create } = judge();
+    await expect(runner.run(agent, user, { context })).resolves.toMatchObject({
+      finalOutput: 'No handoff',
+    });
+    enabled = true;
+    await expect(runner.run(agent, user, { context })).rejects.toThrow(/enabled handoffs/);
+    expect(model.calls).toHaveLength(1);
+    expect(create).not.toHaveBeenCalled();
+    expect(onHandoff).not.toHaveBeenCalled();
+    const unguarded = await createAgent({}, options);
+    await expect(runner.run(unguarded, user)).resolves.toMatchObject({
+      finalOutput: 'Transferred',
+    });
+    expect(onHandoff).toHaveBeenCalledOnce();
+    model.assertComplete();
+    targetModel.assertComplete();
   });
 
   it('checks dynamically discovered local MCP functions', async () => {

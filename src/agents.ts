@@ -718,26 +718,41 @@ function guardFunctionTools(
   const name = 'Prompt Injection Detection';
   const input = { type: 'tool_input', name, run } as const;
   const output = { type: 'tool_output', name, run } as const;
-  function protect(tool: Tool): Tool {
+  function requireFunctionTool(tool: Tool) {
     if (tool.type !== 'function') {
       throw new Error(
         `GuardrailAgent requires function tools for ${name}. Unsupported tool type: ${tool.type}`
       );
     }
-    if (tool.inputGuardrails?.includes(input) && tool.outputGuardrails?.includes(output))
-      return tool;
-    return {
-      ...tool,
-      inputGuardrails: [...(tool.inputGuardrails ?? []), input],
-      outputGuardrails: [...(tool.outputGuardrails ?? []), output],
-    };
+    return tool;
   }
 
-  // Do not mutate tools shared with other agents. Also guard local MCP
-  // functions and any tools added to the agent after construction.
-  agent.tools = agent.tools.map(protect);
+  // Agent.asTool() identities let the SDK resolve a nested approval back to
+  // its source agent. Keep the configured tools intact and copy only the
+  // execution list, including dynamic tools and tools restored by RunState.
+  for (const tool of agent.tools) requireFunctionTool(tool);
   const getAllTools = agent.getAllTools.bind(agent);
-  agent.getAllTools = async (...args) => (await getAllTools(...args)).map(protect);
+  agent.getAllTools = async (...args) =>
+    (await getAllTools(...args)).map((candidate) => {
+      const tool = requireFunctionTool(candidate);
+      return {
+        ...tool,
+        inputGuardrails: [...(tool.inputGuardrails ?? []), input],
+        outputGuardrails: [...(tool.outputGuardrails ?? []), output],
+      };
+    });
+
+  // The SDK dispatches handoffs separately, without function guardrails.
+  const getEnabledHandoffs = agent.getEnabledHandoffs.bind(agent);
+  agent.getEnabledHandoffs = async (...args) => {
+    const handoffs = await getEnabledHandoffs(...args);
+    if (handoffs.length) {
+      throw new Error(
+        `GuardrailAgent does not support enabled handoffs with ${name}. Use Agent.asTool() instead.`
+      );
+    }
+    return handoffs;
+  };
 }
 
 function createInputGuardrailsFromStage(
