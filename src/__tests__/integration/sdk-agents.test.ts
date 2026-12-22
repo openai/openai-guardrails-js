@@ -236,6 +236,41 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each([{ previousResponseId: 'resp_fixture' }, { conversationId: 'conv_fixture' }])(
+    'rechecks the full original input on managed retries with compaction %j',
+    async (options) => {
+      const model = new ScriptedModel([
+        { type: 'error', error: new ModelTimeoutError({ timeoutMs: 100 }) },
+        [assistantMessage('Done')],
+      ]);
+      const agent = await createAgent({ pre_flight }, { model });
+      const input: AgentInputItem[] = [
+        { role: 'user', content: 'Look for flights' },
+        { type: 'compaction', encrypted_content: 'encrypted-history' },
+        { role: 'user', content: 'To Berlin' },
+      ];
+      const request = runner.run(agent, input, options);
+      await expect(request).rejects.toThrow(ModelTimeoutError);
+      const state = await request.catch((error) => error.state);
+      state.addInput('Only nonstop');
+      await expect(runner.run(agent, state)).resolves.toMatchObject({ finalOutput: 'Done' });
+      expect(model.calls[1].request.input).toMatchObject([
+        ...input,
+        { role: 'user', content: 'Only nonstop' },
+      ]);
+      const blocked = runner.run(
+        agent,
+        [{ role: 'user', content: 'test@example.com' }, ...input.slice(1)],
+        options
+      );
+      await expect(blocked).rejects.toThrow(InputGuardrailTripwireTriggered);
+      const rejected = await blocked.catch((error) => error.state);
+      rejected.addInput('Continue');
+      await expect(runner.run(agent, rejected)).rejects.toThrow(InputGuardrailTripwireTriggered);
+      model.assertComplete();
+    }
+  );
+
   it('rechecks a rejected first turn when pending input passes the built-in filter', async () => {
     const model = new ScriptedModel([[assistantMessage('Unexpected')]]);
     const agent = await createAgent(

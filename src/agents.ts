@@ -14,6 +14,7 @@ import type {
   InputGuardrailFunctionArgs,
   OutputGuardrail,
   OutputGuardrailFunctionArgs,
+  RunResult,
   Tool,
   ToolGuardrailFunctionOutput,
   ToolInputGuardrailData,
@@ -43,7 +44,7 @@ type ConversationSession = {
 interface AgentConversationContext {
   session: ConversationSession | null;
   ownsContext: (context: unknown) => boolean;
-  resumedState?: { history: AgentInputItem[]; pendingInput: AgentInputItem[] };
+  resumedRun?: InstanceType<typeof RunResult>;
   fallbackConversation: NormalizedConversationEntry[] | null;
   cachedConversation: NormalizedConversationEntry[] | null;
 }
@@ -546,7 +547,7 @@ function ensureAgentRunnerPatch(): void {
   try {
     const agentsCore = require('@openai/agents');
     const { Runner } = agentsCore ?? {};
-    const { RunState, RunContext } = agentsCore as typeof import('@openai/agents');
+    const { RunState, RunContext, RunResult } = agentsCore as typeof import('@openai/agents');
 
     if (!Runner || typeof Runner.prototype?.run !== 'function') {
       agentRunnerPatched = true;
@@ -570,13 +571,12 @@ function ensureAgentRunnerPatch(): void {
       const normalizedFallback =
         fallbackConversation.length > 0 ? cloneEntries(fallbackConversation) : null;
 
+      const resumedRun = input instanceof RunState ? new RunResult(input) : undefined;
       const context: AgentConversationContext = {
         session,
-        // RunState.usage is the public reference to its RunContext usage.
         ownsContext: (candidate) =>
-          candidate instanceof RunContext &&
-          (!(input instanceof RunState) || candidate.usage === input.usage),
-        ...(input instanceof RunState ? { resumedState: input } : {}),
+          resumedRun ? candidate === resumedRun.runContext : candidate instanceof RunContext,
+        ...(resumedRun ? { resumedRun } : {}),
         fallbackConversation: normalizedFallback,
         cachedConversation: normalizedFallback,
       };
@@ -730,10 +730,13 @@ function blockedRewrite(guardrail: ConfiguredGuardrail) {
 // After a first model timeout the SDK checks only newly staged messages
 // but can dispatch the original turn too. Recheck both before admission.
 function preflightInput(args: InputGuardrailFunctionArgs) {
-  const state = getConversationContext(args.context)?.resumedState;
-  return state?.pendingInput.length && Array.isArray(args.input)
-    ? [...state.history, ...args.input]
-    : args.input;
+  const run = getConversationContext(args.context)?.resumedRun;
+  if (!run || !Array.isArray(args.input) || !run.state.pendingInput.length) return args.input;
+  // Before any response the server can resend the full input. The public
+  // history view trims messages before compaction, even for managed runs.
+  const prior = run.rawResponses.length ? run.history : run.input;
+  const original = typeof prior === 'string' ? [{ role: 'user' as const, content: prior }] : prior;
+  return [...original, ...args.input];
 }
 
 // All blocking preflight checks receive the same input. Capture it once and
@@ -937,7 +940,7 @@ function guardFunctionTools(
     const key = runContext ?? context;
     // Resumes can run an approved tool before admitting new input, then
     // issue more calls without agent_start. Read only committed SDK history.
-    const resumed = runContext?.resumedState;
+    const resumed = runContext?.resumedRun;
     const history = resumed ? normalizeAgentInput(resumed.history) : (histories.get(key) ?? []);
     if (!extractLatestUserText(history)) {
       return {
