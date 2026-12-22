@@ -10,6 +10,17 @@ const MAX_CHOICES = 16;
 const MAX_CALLS = 128;
 const MAX_TEXT_PARTS = 128;
 const MAX_RESPONSE_ITEMS = 500;
+const UNSUPPORTED_ACTIONS = [
+  'local_shell_call',
+  'shell_call',
+  'apply_patch_call',
+  'computer_call',
+  'tool_call',
+];
+
+function unsupportedAction(): never {
+  throw new GuardrailExecutionError('Unsupported client action in guarded Responses stream');
+}
 
 function invalid(): never {
   throw new GuardrailExecutionError('Inconsistent or malformed streaming output');
@@ -36,6 +47,8 @@ class Field {
   value = '';
   private complete = false;
 
+  constructor(readonly refusal = false) {}
+
   add(value: string, snapshot = false) {
     if (typeof value !== 'string') invalid();
     if (snapshot) {
@@ -54,6 +67,16 @@ class Tool {
   id: string | undefined;
   name: string | undefined;
   readonly input = new Field();
+  private namespace: string | null | undefined;
+
+  // Argument deltas do not specify the namespace. Item snapshots must
+  // agree, including whether this is an unqualified tool.
+  setNamespace(value?: string) {
+    if (value != null && (typeof value !== 'string' || !value.trim())) invalid();
+    const namespace = value ?? null;
+    if (this.namespace !== undefined && this.namespace !== namespace) invalid();
+    this.namespace = namespace;
+  }
 
   identify(type: ToolType | undefined, name?: string, id?: string) {
     if (this.type && type && this.type !== type) invalid();
@@ -68,12 +91,13 @@ class Tool {
       type: this.type ?? 'function_call',
       ...(this.id && { call_id: this.id }),
       ...(this.name && { tool_name: this.name }),
+      ...(this.namespace && { tool_namespace: this.namespace }),
       arguments: this.input.value,
     };
   }
 }
 
-type Message = Map<number, Field>;
+type Message = { parts: Map<number, Field>; complete: boolean };
 
 class Choice {
   readonly items = new Map<number, Message | Tool>();
@@ -81,23 +105,30 @@ class Choice {
   private refusal: boolean | undefined;
   private textPartCount = 0;
 
+  message(index: number): Message {
+    const message = this.items.get(index) ?? { parts: new Map<number, Field>(), complete: false };
+    if (message instanceof Tool) invalid();
+    this.items.set(index, message);
+    return message;
+  }
+
   textPart(index: number, part: number, value: string, refusal = false, snapshot = false) {
     // Combining a refusal with prose could hide an exact match on either field.
     if (value) {
       if (this.refusal !== undefined && this.refusal !== refusal) invalid();
       this.refusal = refusal;
     }
-    const message = this.items.get(index) ?? new Map<number, Field>();
-    if (message instanceof Tool) invalid();
-    this.items.set(index, message);
-    let field = message.get(part);
+    const message = this.message(index);
+    let field = message.parts.get(part);
     if (!field) {
+      if (message.complete) invalid();
       if (++this.textPartCount > MAX_TEXT_PARTS) {
         throw new GuardrailExecutionError('Streaming text part limit exceeded');
       }
-      field = new Field();
-      message.set(part, field);
+      field = new Field(refusal);
+      message.parts.set(part, field);
     }
+    if (index >= 0 && field.refusal !== refusal) invalid();
     field.add(value, snapshot);
   }
 
@@ -116,7 +147,10 @@ class Choice {
       } else {
         // A whole-word or anchored match can disappear when distinct
         // parts or messages (e.g. commentary and final answer) are joined.
-        const parts = ordered(item).map(([, part]) => part.value);
+        const parts = ordered(item.parts).map(([index, part], i) => {
+          if (index !== i) invalid();
+          return part.value;
+        });
         const content = parts.join('');
         textFields.add(content);
         for (const part of parts) textFields.add(part);
@@ -133,6 +167,8 @@ class Choice {
 export class StreamOutput {
   private readonly choices = new Map<number, Choice>();
   private readonly itemIds = new Map<number, string>();
+  private readonly itemTypes = new Map<number, string>();
+  private outputLength: number | undefined;
   private callCount = 0;
   private responseText: string | undefined;
   private deltaText = '';
@@ -206,7 +242,7 @@ export class StreamOutput {
   ) {
     if (part.type === 'reasoning_text') return;
     const text = part.type === 'refusal' ? part.refusal : part.text;
-    if (text || done) choice.textPart(index, partIndex, text, part.type === 'refusal', true);
+    choice.textPart(index, partIndex, text, part.type === 'refusal', done || !!text);
   }
 
   private item(
@@ -216,12 +252,36 @@ export class StreamOutput {
     done: boolean
   ) {
     const key = this.itemIndex(index, item.id);
+    if (this.itemTypes.has(key) && this.itemTypes.get(key) !== item.type) invalid();
+    this.itemTypes.set(key, item.type);
     if (item.type === 'message') {
-      for (const [i, part] of item.content.entries()) this.part(choice, key, i, part, done);
+      const message = choice.message(key);
+      if (!Array.isArray(item.content)) invalid();
+      // Empty added items are placeholders. Once a message carries text,
+      // snapshots must agree on the full set of parts, including empty ones.
+      const complete =
+        done ||
+        message.complete ||
+        item.content.some((part) => (part.type === 'output_text' ? part.text : part.refusal));
+      for (const [i, part] of item.content.entries()) {
+        if (part.type !== 'output_text' && part.type !== 'refusal') invalid();
+        this.part(choice, key, i, part, complete);
+      }
+      if (complete) {
+        if (message.parts.size !== item.content.length) invalid();
+        message.complete = true;
+      }
     } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-      const input = this.tool(choice, key).identify(item.type, item.name, item.call_id);
+      const tool = this.tool(choice, key);
+      tool.setNamespace(item.namespace);
+      const input = tool.identify(item.type, item.name, item.call_id);
       const value = item.type === 'function_call' ? item.arguments : item.input;
       if (value || done) input.add(value, true);
+    } else if (
+      UNSUPPORTED_ACTIONS.includes(item.type) ||
+      (item.type === 'tool_search_call' && item.execution !== 'server')
+    ) {
+      unsupportedAction();
     }
   }
 
@@ -247,6 +307,16 @@ export class StreamOutput {
         ? this.itemIndex(event.output_index, 'item_id' in event ? event.item_id : undefined)
         : 0;
     const part = 'content_index' in event ? position(event.content_index) : 0;
+
+    // A command or patch delta can arrive without an output item.
+    if (
+      UNSUPPORTED_ACTIONS.some(
+        (action) =>
+          event.type.startsWith(`response.${action}_`) ||
+          event.type.startsWith(`response.${action}.`)
+      )
+    )
+      unsupportedAction();
 
     switch (event.type) {
       case 'response.output_text.delta':
@@ -282,9 +352,18 @@ export class StreamOutput {
         break;
       default:
         if ('response' in event) {
-          for (const [i, item] of (event.response.output ?? []).entries()) {
-            this.item(choice, i, item, true);
+          const items = event.response.output ?? [];
+          if (!Array.isArray(items)) invalid();
+          if (
+            items.length > 0 ||
+            event.type === 'response.completed' ||
+            event.type === 'response.incomplete' ||
+            event.type === 'response.failed'
+          ) {
+            if (this.outputLength !== undefined && this.outputLength !== items.length) invalid();
+            this.outputLength = items.length;
           }
+          for (const [i, item] of items.entries()) this.item(choice, i, item, true);
           this.responseText = identity(this.responseText, event.response.output_text);
         }
     }
@@ -293,6 +372,11 @@ export class StreamOutput {
   finish() {
     if (new Set(this.itemIds.values()).size !== this.itemIds.size) invalid();
     if (!this.choices.size) this.choice(0);
+    for (const [index, item] of this.choices.get(0)?.items ?? []) {
+      if (this.outputLength !== undefined && index >= this.outputLength) invalid();
+      const type = this.itemTypes.get(index);
+      if (type && type !== (item instanceof Tool ? item.type : 'message')) invalid();
+    }
     const choices = ordered(this.choices).map(([index, choice]) => ({ index, ...choice.finish() }));
     const first = choices[0];
     if (this.responseText && first && !first.text) {

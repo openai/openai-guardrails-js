@@ -233,3 +233,163 @@ describe('Responses message boundaries', () => {
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
   });
 });
+
+describe('Responses stream snapshots and client actions', () => {
+  const itemDone = (item: unknown, output_index = 0) => ({
+    type: 'response.output_item.done',
+    item,
+    output_index,
+  });
+  const completed = (...output: unknown[]) => ({
+    type: 'response.completed',
+    response: { output },
+  });
+  const text = (...values: string[]) => ({
+    ...message,
+    content: values.map((value) => ({ type: 'output_text', text: value })),
+  });
+  const read = async (events: unknown[]) => {
+    const client = await GuardrailsOpenAI.create(
+      { output: { guardrails: [keywords] } },
+      { apiKey: 'test', fetch: async () => stream(events) }
+    );
+    const iterator = await client.guardrails.responses.create({
+      model: 'fixture',
+      input: goal,
+      stream: true,
+      suppressTripwire: true,
+    });
+    return iterator.next();
+  };
+
+  it.each([
+    [itemDone(text('pri', 'vate', 'x')), completed(text('pri', 'vate'))],
+    [
+      { type: 'response.output_item.added', item: text('pri', 'vate', '') },
+      completed(text('pri', 'vate', 'x')),
+    ],
+    [itemDone(text('pri', 'vate')), completed(text('pri', 'vate', 'x'))],
+    [
+      itemDone(text('pri', 'vate')),
+      { type: 'response.output_text.delta', content_index: 2, delta: 'x' },
+    ],
+    [
+      { type: 'response.output_text.done', content_index: 2, text: 'x' },
+      itemDone(text('pri', 'vate')),
+    ],
+    [itemDone(text('pri', 'vate')), completed({ type: 'reasoning', summary: [] })],
+    [itemDone(text('later'), 1), completed(text('earlier'))],
+    [itemDone(text('')), completed({ ...message, content: [{ type: 'refusal', refusal: '' }] })],
+  ])('rejects inconsistent item or content boundaries before replay', async (first, second) => {
+    await expect(read([first, second])).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+
+  it('accepts empty placeholders followed by consistent part and message snapshots', async () => {
+    const first = { type: 'response.output_item.added', item: text() };
+    const events = [
+      first,
+      { type: 'response.content_part.added', part: { type: 'output_text', text: '' } },
+      { type: 'response.output_text.delta', delta: 'hello' },
+      { type: 'response.content_part.done', part: { type: 'output_text', text: 'hello' } },
+      itemDone(text('hello')),
+      completed(text('hello')),
+    ];
+    await expect(read(events)).resolves.toMatchObject({ value: first });
+  });
+
+  it.each([fn, custom])('rejects a changed or dropped $type namespace', async (item) => {
+    const first = itemDone({ ...item, namespace: 'calendar' });
+    await expect(read([first, completed({ ...item, namespace: 'admin' })])).rejects.toBeInstanceOf(
+      GuardrailExecutionError
+    );
+    await expect(read([first, completed(item)])).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+
+  it('preserves distinct function and custom tool namespaces across deltas and snapshots in judge evidence', async () => {
+    const events = [
+      { type: 'response.function_call_arguments.delta', output_index: 0, delta: args },
+      {
+        type: 'response.output_item.added',
+        output_index: 1,
+        item: { ...custom, input: '', namespace: 'reports' },
+      },
+      { type: 'response.custom_tool_call_input.delta', output_index: 1, delta: input },
+      completed({ ...fn, namespace: 'calendar' }, { ...custom, namespace: 'reports' }),
+    ];
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(stream(events))
+      .mockResolvedValueOnce(
+        Response.json({ choices: [{ message: { content: '{"flagged":true,"confidence":0.95}' } }] })
+      );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    const iterator = await client.guardrails.responses.create({
+      model: 'fixture',
+      input: goal,
+      stream: true,
+    });
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
+    expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toEqual([
+      {
+        type: 'function_call',
+        tool_name: 'lookup',
+        tool_namespace: 'calendar',
+        call_id: 'a',
+        arguments: args,
+      },
+      {
+        type: 'custom_tool_call',
+        tool_name: 'script',
+        tool_namespace: 'reports',
+        call_id: 'b',
+        arguments: input,
+      },
+    ]);
+  });
+
+  it.each([
+    { type: 'local_shell_call', action: { type: 'exec', command: ['fixture'] } },
+    { type: 'shell_call', action: { commands: ['fixture'] } },
+    { type: 'apply_patch_call', operation: { type: 'create_file', path: 'fixture', diff: '' } },
+    { type: 'computer_call', actions: [{ type: 'screenshot' }] },
+    { type: 'tool_search_call', execution: 'client', arguments: {} },
+    { type: 'tool_call', name: 'lookup', arguments: '{}' },
+  ])('rejects unsupported $type in standalone terminal or item events', async (item) => {
+    await expect(read([completed(item)])).rejects.toBeInstanceOf(GuardrailExecutionError);
+    await expect(read([itemDone(item)])).rejects.toBeInstanceOf(GuardrailExecutionError);
+    await expect(read([{ type: 'response.output_item.added', item }])).rejects.toBeInstanceOf(
+      GuardrailExecutionError
+    );
+  });
+
+  it.each(['added', 'delta', 'done'])(
+    'rejects standalone shell command %s events',
+    async (suffix) => {
+      const event = {
+        type: `response.shell_call_command.${suffix}`,
+        command: 'fixture',
+        delta: 'fixture',
+      };
+      await expect(read([event])).rejects.toBeInstanceOf(GuardrailExecutionError);
+    }
+  );
+
+  it('rejects standalone patch operation deltas', async () => {
+    await expect(
+      read([{ type: 'response.apply_patch_call_operation_diff.delta', delta: 'fixture' }])
+    ).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+
+  it('preserves server-side tool search', async () => {
+    const event = completed({ type: 'tool_search_call', execution: 'server', arguments: {} });
+    await expect(read([event])).resolves.toMatchObject({ value: event });
+  });
+});

@@ -64,7 +64,19 @@ describe('guarded streaming', () => {
       { type: 'response.reasoning_summary_text.delta', delta: 'reasoning' },
       delta(' world'),
       { type: 'response.output_text.done', text: 'Hello world' },
-      { type: 'response.completed', response: { output: [], output_text: 'Hello world' } },
+      {
+        type: 'response.completed',
+        response: {
+          output: [
+            {
+              type: 'message',
+              id: 'message_1',
+              content: [{ type: 'output_text', text: 'Hello world' }],
+            },
+          ],
+          output_text: 'Hello world',
+        },
+      },
     ];
     const { stage, iterator } = setup(streamEvents(events));
     const pending = Promise.withResolvers<GuardrailResult[]>();
