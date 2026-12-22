@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - id: release
         shell: bash
         run: |
@@ -40,7 +41,13 @@ jobs:
           status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@openai%2fguardrails/$version")
           case "$status" in
             200) echo 'mode=skip' >> "$GITHUB_OUTPUT" ;;
-            404) echo 'mode=publish' >> "$GITHUB_OUTPUT" ;;
+            404)
+              if git show-ref --verify --quiet "refs/tags/v$version"; then
+                echo "Release tag already exists for an unpublished version" >&2
+                exit 1
+              fi
+              echo 'mode=publish' >> "$GITHUB_OUTPUT"
+              ;;
             *) echo "Unexpected npm status $status" >&2; exit 1 ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -186,7 +193,10 @@ jobs:
         run: |
           awk -v heading="## $VERSION" '/^## / {show = ($0 == heading); next} show' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md"
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          # Creating a ref fails if another actor has already claimed the tag.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" --silent
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
       - name: Revoke installation token
         if: always() && steps.release-token.outputs.token != ''
         env:

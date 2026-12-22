@@ -58,7 +58,9 @@ Only protected `main` pushes and manual runs on that branch can release.
 A clean planning job checks the protected commit for pending changesets before
 any dependency runs. Pending changesets select the normal version PR. Otherwise,
 a pre-1.0 version with a matching changelog heading can publish only if npm
-reports that version missing. Unexpected registry responses fail the run.
+reports that version missing and the release tag is absent. Unexpected registry
+responses fail the run. Tag creation after publication also fails if the name was
+claimed in the meantime. Verify the published commit before recovering metadata.
 
 Builds, installation, tests, lint, and packing run on a separate runner with
 read-only repository access and no release environment or OIDC token. The

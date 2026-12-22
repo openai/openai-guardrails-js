@@ -26,7 +26,10 @@ describe('release boundaries', () => {
     ]) {
       expect(plan.steps[1].run).toContain(check);
     }
-    expect(plan.steps[1].run).toContain("404) echo 'mode=publish'");
+    expect(plan.steps[0].with['fetch-depth']).toBe(0);
+    expect(plan.steps[1].run).toMatch(
+      /404\)[\s\S]*git show-ref --verify --quiet "refs\/tags\/v\$version"[\s\S]*exit 1[\s\S]*mode=publish/
+    );
     expect(plan.steps[1].run).toContain("200) echo 'mode=skip'");
     expect(workflow).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|create-github-app-token/);
     for (const [, action] of workflow.matchAll(/uses: (\S+)/g)) {
@@ -108,7 +111,9 @@ describe('release boundaries', () => {
     expect(version.with['version-script']).toBe('npm run version-packages');
     expect(version.with['publish-script']).toBeUndefined();
     expect(tag.if).toBe("needs.publish.result == 'success'");
-    expect(tag.run).toContain('gh release create "v$VERSION" --target "$GITHUB_SHA"');
+    expect(tag.run).toContain('gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs"');
+    expect(tag.run).toContain('-f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"');
+    expect(tag.run).toContain('gh release create "v$VERSION" --verify-tag');
     expect(revoke.if).toContain('always()');
     expect(revoke.run).toBe('gh api --method DELETE /installation/token');
   });
