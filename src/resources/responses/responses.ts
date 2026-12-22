@@ -2,7 +2,14 @@
  * Responses API with guardrails.
  */
 import type { OpenAI } from 'openai';
-import type { GuardrailsBaseClient, GuardrailsResponse, StageGuardrails } from '../../base-client';
+import {
+  type GuardrailsBaseClient,
+  type GuardrailsResponse,
+  guardedRequestOptions,
+  prepareRequest,
+  type StageGuardrails,
+  snapshotInput,
+} from '../../base-client';
 import { GuardrailExecutionError } from '../../exceptions';
 import type { Message } from '../../types';
 import { mergeConversationWithItems } from '../../utils/conversation';
@@ -18,7 +25,7 @@ export class Responses {
   /**
    * Create response with guardrails.
    *
-   * Runs preflight first, then executes input guardrails concurrently with the LLM call.
+   * Waits for preflight and input guardrails before sending the request.
    */
   // Overload: streaming
   create(
@@ -69,15 +76,7 @@ export class Responses {
           check.definition.metadata?.usesConversationHistory
       )
     );
-    if (needsHistory && options) options = { ...options };
-    if (
-      needsHistory &&
-      (options?.body !== undefined || options?.fetchOptions?.body !== undefined)
-    ) {
-      throw new GuardrailExecutionError(
-        'Cannot override the body of a history-aware Responses request'
-      );
-    }
+    options = guardedRequestOptions(options);
     const { conversation } = kwargs;
     const previous =
       kwargs.previous_response_id ?? (kwargs as { previousResponseId?: string }).previousResponseId;
@@ -95,56 +94,49 @@ export class Responses {
       kwargs.conversation = { id: conversationId ?? '' };
     }
     if (needsHistory && source && options) options = historyRequestOptions(options);
+    const currentInput = snapshotInput(input);
     const priorHistory =
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
-    const currentTurn = this.client.normalizeConversationHistory(
-      needsHistory && source ? textHistory(input) : input
-    );
-    const normalizedConversation =
-      priorHistory.length > 0 ? mergeConversationWithItems(priorHistory, currentTurn) : currentTurn;
+    const history = (data: string | Message[]) => {
+      const currentTurn = this.client.normalizeConversationHistory(
+        needsHistory && source ? textHistory(data) : data
+      );
+      const normalizedConversation =
+        priorHistory.length > 0
+          ? mergeConversationWithItems(priorHistory, currentTurn)
+          : currentTurn;
 
-    if (
-      needsHistory &&
-      source &&
-      normalizedConversation.some(
-        (entry) =>
-          entry.role === 'tool' ||
-          entry.type === 'tool_result' ||
-          entry.type?.endsWith('_output') ||
-          entry.type?.endsWith('_call')
-      ) &&
-      !normalizedConversation.some((entry) => entry.role === 'user' && entry.content?.trim())
-    ) {
-      throw new GuardrailExecutionError('Missing user goal for Responses tool continuation');
-    }
+      if (
+        needsHistory &&
+        source &&
+        normalizedConversation.some(
+          (entry) =>
+            entry.role === 'tool' ||
+            entry.type === 'tool_result' ||
+            entry.type?.endsWith('_output') ||
+            entry.type?.endsWith('_call')
+        ) &&
+        !normalizedConversation.some((entry) => entry.role === 'user' && entry.content?.trim())
+      ) {
+        throw new GuardrailExecutionError('Missing user goal for Responses tool continuation');
+      }
 
-    // Determine latest user message text when a list of messages is provided
-    let latestMessage: string;
-    if (Array.isArray(input)) {
-      [latestMessage] = this.client.extractLatestUserTextMessage(input);
-    } else {
-      latestMessage = input;
-    }
+      return normalizedConversation;
+    };
 
-    // Preflight first (run checks on the latest user message text, with full conversation)
-    const preflightResults = await this.client.runStageGuardrails(
-      'pre_flight',
-      latestMessage,
-      normalizedConversation,
+    const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
+      this.client,
+      currentInput,
       suppressTripwire,
-      this.client.raiseGuardrailErrors
+      options?.signal,
+      history
     );
-
-    // Apply pre-flight modifications (PII masking, etc.)
-    const modifiedInput = this.client.applyPreflightModifications(input, preflightResults);
-
-    // Input guardrails and LLM call concurrently
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.
     const resourceClient = (this.client as any)._resourceClient;
 
     // Build API call parameters
     const apiParams: Record<string, unknown> = {
-      input: modifiedInput,
+      input: data,
       model,
       stream,
       tools,
@@ -156,16 +148,7 @@ export class Responses {
       apiParams.safety_identifier = SAFETY_IDENTIFIER;
     }
 
-    const [inputResults, llmResponse] = await Promise.all([
-      this.client.runStageGuardrails(
-        'input',
-        latestMessage,
-        normalizedConversation,
-        suppressTripwire,
-        this.client.raiseGuardrailErrors
-      ),
-      resourceClient.responses.create(apiParams, options),
-    ]);
+    const llmResponse = await resourceClient.responses.create(apiParams, options);
 
     // Handle streaming vs non-streaming
     if (stream) {

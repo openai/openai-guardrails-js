@@ -72,7 +72,9 @@ The guardrail uses Unicode NFKC normalization and checks text both with and with
 
 With `detect_encoded_pii` enabled, the check also looks for PII inside hexadecimal, Base64 and percent-encoded text. It recognizes partially escaped addresses such as `alice%40example.org` and Base64 split by whitespace. Detection is heuristic because ordinary words can also be valid Base64. Keep encoded values separate from surrounding prose when possible.
 
-If a detected Base64 value spans several text parts of the same message, Chat Completions and Responses preflight masking replaces the affected text in each part. Nontext parts stay in place.
+Chat Completions and Responses apply preflight masking to every user message with text in the request. When a detected value spans several text parts of one message, masking replaces the affected text in each part. Nontext parts stay in place. The prepared messages go to input checks, the model and subsequent history-aware checks. Preflight checks see the original text, including earlier user messages for history-aware checks. Put remote checks in the input stage if they require masked data.
+
+An execution failure while masking user text or an incomplete encoded analysis prevents dispatch, even with `raiseGuardrailErrors: false` or `suppressTripwire: true`. The original request and `detected_entities` can still contain sensitive values. Avoid logging or storing them.
 
 Each encoded candidate has a **10,000-byte decoded limit**. A larger candidate triggers a tripwire in either mode, even if no plaintext PII was found. The result retains plaintext findings and includes `encoded_analysis_incomplete: true` and an `error` message. Treat that result as incomplete even if `pii_detected` is false.
 
@@ -134,12 +136,12 @@ When `detect_encoded_pii: true`, the guardrail also detects and masks encoded PI
 }
 ```
 
-Note: Encoded PII is masked with `<ENTITY_TYPE_ENCODED>` to distinguish it from plain text PII.
+The standalone check distinguishes encoded values with `<ENTITY_TYPE_ENCODED>`. For string inputs or messages with string content, Chat Completions and Responses preflight results return the actual prepared text in `checked_text`. It uses `<ENTITY_TYPE>` for both plain and encoded values and masks repeated occurrences of detected literals even inside larger tokens.
 
 ### Field Descriptions
 
 - **`detected_entities`**: Detected entities and their values (includes both plain and encoded forms when `detect_encoded_pii` is enabled)
 - **`entity_types_checked`**: List of entity types that were configured for detection
-- **`checked_text`**: Text with PII masked. Plain PII uses `<ENTITY_TYPE>`, encoded PII uses `<ENTITY_TYPE_ENCODED>`
+- **`checked_text`**: Masked text. For multipart messages this is the detector’s joined text and can differ from the prepared parts. Avoid logging or replaying this field for multipart messages.
 - **`block_mode`**: Whether the check was configured to block or mask
 - **`pii_detected`**: Boolean indicating if any PII was found (plain or encoded)

@@ -378,22 +378,14 @@ export function piiMatcher(
   return compilePiiMatcher(mappings).find;
 }
 
-// Keep folded encodings distinct from ordinary multiword entities without
-// exposing extra data on the public detected_entities object.
-export const foldedPii = new WeakMap<object, Record<string, string>>();
-
 // Resolve offsets and paired direction controls on the same joined reading
 // used for detection, before clipping each mask to the original text parts.
-export function maskFoldedParts(
-  parts: string[],
-  mappings: Record<string, string>,
-  findMatches: ReturnType<typeof piiMatcher>
-) {
+export function maskPiiParts(parts: string[], findMatches: ReturnType<typeof piiMatcher>) {
   const original = parts.join(' ');
   const readings = parts.map(normalizePii);
   const joined = readings.join(' ');
-  const candidates = piiMatcher(mappings)(joined, original);
-  // Keep independent per-part matches and the labels between them.
+  const candidates = findMatches(joined, original);
+  // Prefer independent per-part masks while covering the tails of split matches.
   for (const span of candidates) span.priority = 0;
   let start = 0;
   for (const [i, reading] of readings.entries()) {

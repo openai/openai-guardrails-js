@@ -19,16 +19,11 @@
  */
 
 import * as readline from 'node:readline';
-import {
-  type GuardrailResult,
-  GuardrailsOpenAI,
-  type GuardrailsResponse,
-  GuardrailTripwireTriggered,
-} from '../../src';
+import { type GuardrailResult, GuardrailsOpenAI, GuardrailTripwireTriggered } from '../../src';
 
 type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 
-const PIPELINE_CONFIG = {
+export const PIPELINE_CONFIG = {
   version: 1,
   pre_flight: {
     version: 1,
@@ -88,15 +83,13 @@ function formatEntitySummary(entities: Record<string, string[]> | undefined): st
   return parts.length ? parts.join(', ') : 'None';
 }
 
-function logPiiMasking(result: GuardrailResult, originalInput: string): void {
+function logPiiMasking(result: GuardrailResult): void {
   const info = result.info ?? {};
-  const masked = typeof info.checked_text === 'string' ? info.checked_text : originalInput;
   const detected = info.detected_entities as Record<string, string[]> | undefined;
   const stage = info.stage_name ?? 'pre_flight';
 
   console.log(`\n🪪  PII detected and masked (${stage} stage)`);
-  console.log('Original :', originalInput);
-  console.log('Sanitized:', masked);
+  console.log('Sanitized:', info.checked_text);
   console.log('Entities :', formatEntitySummary(detected));
 }
 
@@ -108,46 +101,32 @@ function logPiiInOutput(result: GuardrailResult): void {
   console.log('Entities :', formatEntitySummary(detected));
 }
 
-function inspectGuardrailResults(response: GuardrailsResponse, originalInput: string): void {
-  const results = response.guardrail_results;
-
-  if (results.preflight.length > 0) {
-    for (const result of results.preflight) {
-      const info = result.info ?? {};
-      if (info.guardrail_name === 'Contains PII' && info.pii_detected) {
-        logPiiMasking(result, originalInput);
-      }
-    }
-  }
-
-  if (results.output.length > 0) {
-    for (const result of results.output) {
-      const info = result.info ?? {};
-      if (info.guardrail_name === 'Contains PII' && result.tripwireTriggered) {
-        logPiiInOutput(result);
-      }
-    }
-  }
-}
-
-async function processInput(
+export async function processInput(
   client: GuardrailsOpenAI,
   userInput: string,
   conversation: ChatMessage[]
 ): Promise<void> {
   const messages = [...conversation, { role: 'user' as const, content: userInput }];
 
-  const response = await client.chat.completions.create({
+  const response = await client.guardrails.chat.completions.create({
     model: 'gpt-6.2-sol',
     messages,
   });
 
-  inspectGuardrailResults(response, userInput);
+  // This pipeline has one preflight PII result per user turn, in request order.
+  const latest = response.guardrail_results.preflight.at(-1);
+  if (
+    latest?.info.guardrail_name !== 'Contains PII' ||
+    typeof latest.info.checked_text !== 'string'
+  ) {
+    throw new Error('Missing sanitized input. Conversation history was not updated.');
+  }
+  if (latest.info.pii_detected) logPiiMasking(latest);
 
   const assistantMessage = response.choices[0]?.message?.content ?? '';
   console.log('\n🤖 Assistant:', assistantMessage.trim());
 
-  conversation.push({ role: 'user', content: userInput });
+  conversation.push({ role: 'user', content: latest.info.checked_text });
   conversation.push({ role: 'assistant', content: assistantMessage });
 }
 
@@ -189,7 +168,9 @@ async function main(): Promise<void> {
         console.log(
           `\n🛑 Guardrail triggered in ${stage} stage: ${info.guardrail_name ?? 'Unknown guardrail'}`
         );
-        console.log(JSON.stringify(error.guardrailResult, null, 2));
+        if (stage === 'output' && info.guardrail_name === 'Contains PII') {
+          logPiiInOutput(error.guardrailResult);
+        }
       } else {
         console.error(
           '\n❌ Error processing request:',
@@ -207,7 +188,9 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch((error) => {
-  console.error('Fatal error:', error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('Fatal error:', error);
+    process.exit(1);
+  });
+}

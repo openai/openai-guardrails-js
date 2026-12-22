@@ -5,7 +5,8 @@
  * async and sync guardrails clients.
  */
 
-import type { AzureOpenAI, OpenAI } from 'openai';
+import { APIUserAbortError, type AzureOpenAI, type OpenAI } from 'openai';
+import { GuardrailExecutionError } from './exceptions';
 import { loadResponseHistory } from './resources/responses/history';
 import { type ConfiguredGuardrail, type GuardrailBundle, instantiateGuardrails } from './runtime';
 import {
@@ -27,7 +28,7 @@ import {
   outputStarts,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
+import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
 export type OpenAIResponseType =
@@ -188,12 +189,10 @@ export abstract class GuardrailsBaseClient {
     }
 
     const piiMappings: Record<string, string> = {};
-    const folded: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
-        Object.assign(folded, foldedPii.get(detected));
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
             piiMappings[entity] = `<${entityType}>`;
@@ -244,12 +243,11 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
-      const masks = Object.keys(folded).length
-        ? maskFoldedParts(
+      const masks = Object.keys(piiMappings).some((entity) => entity.includes(' '))
+        ? maskPiiParts(
             currentContent
               .filter(ContentUtils.isText)
               .map((part) => (part as TextContentPart).text ?? ''),
-            folded,
             findMatches
           )
         : undefined;
@@ -374,11 +372,20 @@ export abstract class GuardrailsBaseClient {
     try {
       const detectedContentType = 'text/plain';
 
-      const compatibleGuardrails = this.guardrails[stageName].filter((guardrail) =>
+      // Conversation-aware checks see every turn together on the latest call.
+      const guardrails =
+        conversationHistory === earlierUserTurn
+          ? this.guardrails[stageName].filter(
+              (guardrail) => !guardrail.definition.metadata?.usesConversationHistory
+            )
+          : this.guardrails[stageName];
+      if (!guardrails.length) return [];
+
+      const compatibleGuardrails = guardrails.filter((guardrail) =>
         this.shouldRunGuardrail(guardrail, detectedContentType)
       );
 
-      const skippedGuardrails = this.guardrails[stageName].filter(
+      const skippedGuardrails = guardrails.filter(
         (guardrail) => !this.shouldRunGuardrail(guardrail, detectedContentType)
       );
 
@@ -575,4 +582,142 @@ export abstract class GuardrailsBaseClient {
       outputResults
     );
   }
+}
+
+// The ordinary stage API also accepts undefined history. Keep the earlier-turn
+// selection private to the create adapters so those calls retain their meaning.
+const earlierUserTurn = Symbol('earlier user turn');
+
+// Own the JSON that the SDK will send before any history reads or checks.
+// Tool arguments and tool results can be nested inside the message array.
+export function snapshotInput(input: string | Message[]): string | Message[] {
+  return Array.isArray(input) ? JSON.parse(JSON.stringify(input)) : input;
+}
+
+/** Prepare the exact request and history used by both guarded create methods. */
+export async function prepareRequest(
+  client: GuardrailsBaseClient,
+  input: string | Message[],
+  suppressTripwire: boolean,
+  signal: OpenAI.RequestOptions['signal'],
+  normalize: (data: string | Message[]) => NormalizedConversationEntry[] = (data) =>
+    client.normalizeConversationHistory(data)
+) {
+  let data = input;
+  const history = () => normalize(data);
+  const [latestText, latestIndex] = Array.isArray(data)
+    ? client.extractLatestUserTextMessage(data)
+    : ([data, -1] as const);
+  const turns: { text: string; index: number }[] = [];
+  if (Array.isArray(data)) {
+    for (let index = 0; index < latestIndex; index++) {
+      if (data[index].role !== 'user') continue;
+      const text = ContentUtils.extractTextFromMessage(data[index]);
+      if (text) turns.push({ text, index });
+    }
+  }
+  // Preserve the single stage call for string or textless requests.
+  turns.push({ text: latestText, index: latestIndex });
+
+  // A running check may not support cancellation. Stop waiting for it
+  // and never start another turn or send the model request after abort.
+  function checkTurn(stage: 'pre_flight' | 'input', text: string, conversation: unknown) {
+    const run = () =>
+      client.runStageGuardrails(
+        stage,
+        text,
+        conversation,
+        suppressTripwire,
+        client.raiseGuardrailErrors
+      );
+    if (!signal) return run();
+    return new Promise<GuardrailResult[]>((resolve, reject) => {
+      const abort = () => {
+        const error = new APIUserAbortError();
+        Object.defineProperty(error, 'cause', { value: signal.reason, configurable: true });
+        reject(error);
+      };
+      if (signal.aborted) {
+        abort();
+        return;
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      run()
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener('abort', abort));
+    });
+  }
+
+  const preflightHistory = history();
+  const preflightResults: GuardrailResult[] = [];
+  for (const { text, index } of turns) {
+    const results = await checkTurn(
+      'pre_flight',
+      text,
+      index === latestIndex ? preflightHistory : earlierUserTurn
+    );
+    preflightResults.push(...results);
+    for (const result of results) {
+      if (
+        text &&
+        result.info?.guardrail_name === 'Contains PII' &&
+        (result.executionFailed || result.info.encoded_analysis_incomplete)
+      ) {
+        throw result.originalException ?? new GuardrailExecutionError('PII masking failed');
+      }
+    }
+    // Apply only this turn's mappings. checked_text and literal matches are
+    // scoped to the message on which the check ran.
+    if (typeof data === 'string') {
+      data = client.applyPreflightModifications(data, results) as string;
+    } else if (index >= 0) {
+      const modified = client.applyPreflightModifications([data[index]], results) as Message[];
+      data[index] = modified[0];
+    }
+
+    // The client also masks repeated literals outside their original
+    // detection context. Keep string results safe to replay as history.
+    const prepared = typeof data === 'string' ? data : data?.[index]?.content;
+    if (typeof prepared === 'string') {
+      for (const result of results) {
+        if (
+          result.info?.guardrail_name === 'Contains PII' &&
+          typeof result.info.checked_text === 'string'
+        ) {
+          result.info.checked_text = prepared;
+        }
+      }
+    }
+  }
+
+  const normalizedConversation = history();
+  const inputResults: GuardrailResult[] = [];
+  for (const { index } of turns) {
+    const text =
+      typeof data === 'string'
+        ? data
+        : index >= 0
+          ? ContentUtils.extractTextFromMessage(data[index])
+          : '';
+    const results = await checkTurn(
+      'input',
+      text,
+      index === latestIndex ? normalizedConversation : earlierUserTurn
+    );
+    inputResults.push(...results);
+  }
+  return { data, normalizedConversation, preflightResults, inputResults };
+}
+
+/** SDK request options are spread after the body and could replace the checked input. */
+export function guardedRequestOptions(
+  options?: OpenAI.RequestOptions
+): OpenAI.RequestOptions | undefined {
+  if (!options) return undefined;
+  const { body, fetchOptions, ...rest } = options;
+  const { body: fetchBody, ...transport } = fetchOptions ?? {};
+  if (body !== undefined || fetchBody !== undefined) {
+    throw new GuardrailExecutionError('Pass the request body in the create parameters');
+  }
+  return fetchOptions ? { ...rest, fetchOptions: transport } : rest;
 }
