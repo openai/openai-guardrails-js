@@ -121,6 +121,11 @@ preflight checks run once per distinct user text in the supplied input,
 including session history or pending messages on resume. This can add calls
 if a custom check uses a remote service. To continue after a rejection,
 redact the affected messages and start a new run with clean history.
+Use a fresh `RunContext` per run. A separate ESM Runner cannot distinguish
+overlapping preflight checks that share a context. It rejects a second check
+while a previous check is still waiting for the agent to start. An approval
+resume can skip the start event. Use the matching CommonJS Runner for
+repeated resumes with new input.
 `RunState.addInput()` leaves the rejected message in place. Preflight
 allows the exact user text originally checked or the exact text after the
 last SDK compaction item. Runs using `previousResponseId` or `conversationId`

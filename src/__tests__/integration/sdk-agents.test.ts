@@ -212,6 +212,41 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it('keeps a pending replay check when ESM runs share a RunContext', async () => {
+    const sdk = new EsmRunner({ tracingDisabled: true });
+    const context = new EsmRunContext({});
+    const model = new ScriptedModel([[assistantMessage('Clean')], [assistantMessage('Replayed')]]);
+    const agent = await createAgent({ pre_flight }, { model }, false);
+    const rejected = sdk.run(agent, 'test@example.com', { context });
+    await expect(rejected).rejects.toThrow(/Redact the input/);
+    const state = await rejected.catch((error) => error.state);
+    state.addInput('Continue');
+
+    // Hold the retry between preflight and agent_start while another run starts.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const guard = agent.inputGuardrails[0];
+    const execute = guard.execute;
+    const checked = new Promise<void>((resolve) => {
+      vi.spyOn(guard, 'execute').mockImplementationOnce(async (args) => {
+        const result = await execute(args);
+        resolve();
+        await gate;
+        return result;
+      });
+    });
+    const replay = sdk.run(agent, state);
+    await checked;
+    const overlap = sdk.run(agent, 'Clean', { context });
+    await Promise.allSettled([overlap]);
+    release();
+    await expect(replay).rejects.toThrow(/Redact the input/);
+    await expect(overlap).rejects.toThrow(/fresh RunContext/);
+    expect(model.calls).toHaveLength(0);
+  });
+
   it.each(['empty', 'whitespace', 'image', 'blank parts'] as const)(
     'honors the execution error policy when preflight PII has no text (%s)',
     async (kind) => {
@@ -856,7 +891,7 @@ describe('Prompt Injection Detection on Agents tools', () => {
     class Hook<T extends 'tool_input' | 'tool_output'> {
       constructor(readonly type: T) {}
       get name() {
-        return 'Review ' + this.type;
+        return `Review ${this.type}`;
       }
       async run() {
         return { behavior: { type: 'allow' as const } };

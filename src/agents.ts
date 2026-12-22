@@ -700,7 +700,14 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
       if (boundary >= 0) expected.push(preflightUserTexts(args.input.slice(boundary + 1)));
     }
     const result = await execute(args);
-    if (!result.tripwireTriggered) checked.set(getConversationContext() ?? args.context, expected);
+    if (result.tripwireTriggered) return result;
+    // A separate ESM Runner can reuse the same context across runs. Never
+    // let a second preflight replace a check still awaiting agent_start.
+    const key = getConversationContext() ?? args.context;
+    if (checked.has(key)) {
+      throw new Error('GuardrailAgent preflight is still pending. Use a fresh RunContext per run.');
+    }
+    checked.set(key, expected);
     return result;
   };
   agent.on('agent_start', (context, _agent, input) => {
@@ -709,7 +716,6 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
     // Incoming handoffs emit agent_start without running this agent's input
     // guardrails. A first turn or a pending-input replay always runs them.
     if (!previous) return;
-    checked.delete(key);
     const texts = input && preflightUserTexts(input);
     if (
       !texts ||
@@ -722,6 +728,7 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
         'GuardrailAgent cannot replay unchecked user text. Redact the input and start a new run.'
       );
     }
+    checked.delete(key);
   });
 }
 
