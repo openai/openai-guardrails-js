@@ -281,7 +281,7 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(results[0].tripwireTriggered).toBe(true);
     });
 
-    it('rethrows execution errors when raiseGuardrailErrors=true', async () => {
+    it('uses the client error policy unless overridden for the stage', async () => {
       client.setGuardrails({
         pre_flight: [
           createGuardrail('Faulty', async () => {
@@ -292,9 +292,40 @@ describe('GuardrailsBaseClient helpers', () => {
         output: [],
       });
 
+      await expect(client.runStageGuardrails('pre_flight', 'payload')).rejects.toThrow('boom');
+      const failed = [{ ...baseResult, executionFailed: true }];
+      await expect(
+        client.runStageGuardrails('pre_flight', 'payload', undefined, false, false)
+      ).resolves.toMatchObject(failed);
+      client.raiseGuardrailErrors = false;
+      await expect(client.runStageGuardrails('pre_flight', 'payload')).resolves.toMatchObject(
+        failed
+      );
       await expect(
         client.runStageGuardrails('pre_flight', 'payload', undefined, false, true)
       ).rejects.toThrow('boom');
+    });
+
+    it('does not drop a failed check if recording its error also fails', async () => {
+      const failure = new Error('could not record error');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {
+        throw failure;
+      });
+      client.setGuardrails({
+        pre_flight: [],
+        input: [
+          createGuardrail(
+            'Faulty',
+            vi.fn().mockRejectedValue(new Error('boom'))
+          ) as StageGuardrails['input'][number],
+        ],
+        output: [],
+      });
+      try {
+        await expect(client.runStageGuardrails('input', 'payload')).rejects.toBe(failure);
+      } finally {
+        log.mockRestore();
+      }
     });
 
     it('creates a conversation-aware context for prompt injection detection guardrails', async () => {

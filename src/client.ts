@@ -59,8 +59,8 @@ export class GuardrailsOpenAI extends OpenAI {
    *
    * @param config Pipeline configuration (file path, object, or JSON string)
    * @param options Optional OpenAI client options
-   * @param raiseGuardrailErrors If true, raise exceptions when guardrails fail to execute.
-   *   If false (default), treat guardrail execution errors as safe and continue.
+   * @param raiseGuardrailErrors Raise guardrail execution errors by default.
+   *   Pass false to continue with failed checks reported in guardrail results.
    *   Note: Tripwires (guardrail violations) are handled separately and not affected
    *   by this parameter.
    * @returns Promise resolving to configured GuardrailsOpenAI instance
@@ -68,7 +68,7 @@ export class GuardrailsOpenAI extends OpenAI {
   static async create(
     config: string | PipelineConfig,
     options?: ConstructorParameters<typeof OpenAI>[0],
-    raiseGuardrailErrors: boolean = false
+    raiseGuardrailErrors: boolean = true
   ): Promise<GuardrailsOpenAI> {
     // Create and initialize the guardrails client
     const guardrailsClient = new GuardrailsBaseClientImpl();
@@ -157,8 +157,8 @@ export class GuardrailsAzureOpenAI extends AzureOpenAI {
    *
    * @param config Pipeline configuration (file path, object, or JSON string)
    * @param azureOptions Azure OpenAI client options
-   * @param raiseGuardrailErrors If true, raise exceptions when guardrails fail to execute.
-   *   If false (default), treat guardrail execution errors as safe and continue.
+   * @param raiseGuardrailErrors Raise guardrail execution errors by default.
+   *   Pass false to continue with failed checks reported in guardrail results.
    *   Note: Tripwires (guardrail violations) are handled separately and not affected
    *   by this parameter.
    * @returns Promise resolving to configured GuardrailsAzureOpenAI instance
@@ -166,7 +166,7 @@ export class GuardrailsAzureOpenAI extends AzureOpenAI {
   static async create(
     config: string | PipelineConfig,
     azureOptions: ConstructorParameters<typeof AzureOpenAI>[0],
-    raiseGuardrailErrors: boolean = false
+    raiseGuardrailErrors: boolean = true
   ): Promise<GuardrailsAzureOpenAI> {
     // Create and initialize the guardrails client
     const guardrailsClient = new GuardrailsBaseClientImplAzure();

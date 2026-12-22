@@ -118,16 +118,8 @@ export const LLMErrorOutput = LLMOutput.extend({
 export type LLMErrorOutput = z.infer<typeof LLMErrorOutput>;
 
 /**
- * Create a standardized error result for LLM-based guardrails.
- *
- * This helper provides a consistent way to handle errors across all LLM-based checks,
- * ensuring uniform error reporting and preventing tripwire triggers on execution failures.
- * Sets executionFailed=true to enable raiseGuardrailErrors handling.
- *
- * @param guardrailName - Name of the guardrail that encountered the error.
- * @param analysis - LLMErrorOutput containing error information.
- * @param additionalInfo - Optional additional information to include in the result.
- * @returns GuardrailResult with tripwireTriggered=false, executionFailed=true, and error information.
+ * Preserve a provider's positive filter decision as a tripwire. Other LLM
+ * errors indicate an unavailable decision and follow the execution error policy.
  */
 export function createErrorResult(
   guardrailName: string,
@@ -135,18 +127,22 @@ export function createErrorResult(
   additionalInfo: Record<string, unknown> = {},
   tokenUsage?: TokenUsage
 ): GuardrailResult {
+  const info = {
+    guardrail_name: guardrailName,
+    flagged: analysis.flagged,
+    confidence: analysis.confidence,
+    ...analysis.info,
+    ...additionalInfo,
+    ...(tokenUsage ? { token_usage: tokenUsageToDict(tokenUsage) } : {}),
+  };
+  if (analysis.flagged && analysis.info?.third_party_filter === true) {
+    return { tripwireTriggered: true, info };
+  }
   return {
     tripwireTriggered: false,
     executionFailed: true,
     originalException: new Error(String(analysis.info?.error_message || 'LLM execution failed')),
-    info: {
-      guardrail_name: guardrailName,
-      flagged: analysis.flagged,
-      confidence: analysis.confidence,
-      ...analysis.info,
-      ...additionalInfo,
-      ...(tokenUsage ? { token_usage: tokenUsageToDict(tokenUsage) } : {}),
-    },
+    info,
   };
 }
 
@@ -382,11 +378,27 @@ function safeErrorMessage(error: unknown): string {
   return 'Unknown LLM error';
 }
 
+function providerFilterDecision(message: string): LLMErrorOutput {
+  return {
+    flagged: true,
+    confidence: 1,
+    info: { third_party_filter: true, error_message: message },
+  };
+}
+
 function classifyLLMError(error: unknown): {
-  kind: 'syntax' | 'schema' | 'other';
+  kind: 'content_filter' | 'syntax' | 'schema' | 'other';
   issues?: unknown;
 } {
   try {
+    // The SDK exposes provider codes on APIError. Keep support for providers
+    // that reject with a string, without matching arbitrary Error messages.
+    if (
+      (typeof error === 'string' && /\bcontent_filter\b/.test(error)) ||
+      (typeof error === 'object' && error && 'code' in error && error.code === 'content_filter')
+    ) {
+      return { kind: 'content_filter' };
+    }
     if (error instanceof SyntaxError || (error as Error)?.constructor?.name === 'SyntaxError') {
       return { kind: 'syntax' };
     }
@@ -501,7 +513,11 @@ export async function runLLM<TOutput extends ZodTypeAny>(
 
     // Extract token usage immediately after API call so it's available even if parsing fails
     tokenUsage = extractTokenUsage(response);
-    const result = response.choices[0]?.message?.content;
+    const choice = response.choices[0];
+    if (choice?.finish_reason === 'content_filter') {
+      return [providerFilterDecision('content_filter'), tokenUsage];
+    }
+    const result = choice?.message?.content;
     if (!result) {
       return [
         LLMErrorOutput.parse({
@@ -522,25 +538,11 @@ export async function runLLM<TOutput extends ZodTypeAny>(
     const errorMessage = safeErrorMessage(error);
     logLLMError('error', 'LLM guardrail failed for prompt:', systemPrompt, errorMessage);
 
-    // Check if this is a content filter error - Azure OpenAI
-    if (error && typeof error === 'string' && error.includes('content_filter')) {
-      logLLMError('warn', 'Content filter triggered by provider:', error);
-      return [
-        LLMErrorOutput.parse({
-          flagged: true,
-          confidence: 1.0,
-          info: {
-            third_party_filter: true,
-            error_message: errorMessage,
-          },
-        }),
-        noUsage,
-      ];
+    const classification = classifyLLMError(error);
+    if (classification.kind === 'content_filter') {
+      return [providerFilterDecision(errorMessage), noUsage];
     }
 
-    const classification = classifyLLMError(error);
-
-    // Fail-open on JSON parsing errors (malformed or non-JSON responses)
     // Use tokenUsage here since API call succeeded but response parsing failed
     if (classification.kind === 'syntax') {
       logLLMError('warn', 'LLM returned non-JSON or malformed JSON.', errorMessage);
@@ -556,8 +558,7 @@ export async function runLLM<TOutput extends ZodTypeAny>(
       ];
     }
 
-    // Fail-open on schema validation errors (e.g., wrong types like confidence as string)
-    // Use tokenUsage here since API call succeeded but schema validation failed
+    // Schema validation can also fail after usage has been recorded.
     if (classification.kind === 'schema') {
       logLLMError('warn', 'LLM response validation failed.', errorMessage);
       return [

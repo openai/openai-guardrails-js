@@ -42,6 +42,11 @@ describe('LLM Base', () => {
       { name: 'provider string', make: () => 'unavailable', message: 'unavailable' },
       { name: 'ordinary Error', make: () => new Error('failure'), message: 'Error: failure' },
       {
+        name: 'unavailable filter service',
+        make: () => new Error('content_filter unavailable'),
+        message: 'Error: content_filter unavailable',
+      },
+      {
         name: 'failed string and JSON conversion',
         make: () => ({ toString: inaccessible, toJSON: inaccessible }),
         message: 'Unknown LLM error',
@@ -550,7 +555,7 @@ describe('LLM Base', () => {
       });
     });
 
-    it('should fail open on schema validation error and not trigger tripwire', async () => {
+    it('reports a schema validation error as an execution failure', async () => {
       const guardrail = createLLMCheckFn(
         'Schema Fail Closed Guardrail',
         'Ensures schema violations are blocked',
@@ -565,7 +570,7 @@ describe('LLM Base', () => {
                 choices: [
                   {
                     message: {
-                      // confidence is string -> Zod should fail; guardrail should fail-open
+                      // confidence is a string and should fail validation
                       content: JSON.stringify({ flagged: true, confidence: '1.0' }),
                     },
                   },
@@ -599,7 +604,7 @@ describe('LLM Base', () => {
       });
     });
 
-    it('should fail open on malformed JSON and not trigger tripwire', async () => {
+    it('reports malformed JSON as an execution failure', async () => {
       const guardrail = createLLMCheckFn(
         'Malformed JSON Guardrail',
         'Ensures malformed JSON is blocked',

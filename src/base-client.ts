@@ -131,7 +131,7 @@ export abstract class GuardrailsBaseClient {
   protected guardrails!: StageGuardrails;
   protected context!: GuardrailLLMContext;
   protected _resourceClient!: OpenAI;
-  public raiseGuardrailErrors = false;
+  public raiseGuardrailErrors = true;
 
   /**
    * Extract the latest user text message and its original conversation index for text guardrails.
@@ -363,7 +363,7 @@ export abstract class GuardrailsBaseClient {
     text: string,
     conversationHistory?: unknown,
     suppressTripwire: boolean = false,
-    raiseGuardrailErrors: boolean = false
+    raiseGuardrailErrors: boolean = this.raiseGuardrailErrors
   ): Promise<GuardrailResult[]> {
     if (!this.guardrails?.[stageName] || this.guardrails[stageName].length === 0) {
       return [];
@@ -465,9 +465,9 @@ export abstract class GuardrailsBaseClient {
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
         const promises = checks.map((guardrail) => run(guardrail, field));
-        for (const result of await Promise.allSettled(promises)) {
-          if (result.status === 'fulfilled') results.push(result.value);
-        }
+        // run converts check errors into results. Never discard a rejection
+        // if even constructing that failure result throws.
+        results.push(...(await Promise.all(promises)));
       }
 
       const failure = getGuardrailFailure(results, suppressTripwire, raiseGuardrailErrors);
