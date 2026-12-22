@@ -672,6 +672,65 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it('keeps transformed string tripwire details out of delegated errors', async () => {
+    const outputType = z
+      .object({ response: z.string(), notes: z.string() })
+      .transform(({ notes }) => notes);
+    const childModel = new ScriptedModel([
+      [assistantMessage('{"response":"ok","notes":"forbidden"}')],
+    ]);
+    const child = await createAgent(
+      { output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] } },
+      { model: childModel, outputType }
+    );
+    const model = new ScriptedModel([
+      [functionCall('helper', { input: 'Question' }, { callId: 'call' })],
+      [assistantMessage('Done')],
+    ]);
+    const parent = new SdkAgent({
+      name: 'Parent',
+      model,
+      tools: [child.asTool({ toolName: 'helper' })],
+    });
+    await runner.run(parent, 'Question');
+    const input = JSON.stringify(model.calls[1].request.input);
+    expect(input).toContain('Output guardrail triggered');
+    expect(input).not.toContain('forbidden');
+    model.assertComplete();
+    childModel.assertComplete();
+  });
+
+  it.each([false, true])('keeps the approval getter receiver, guarded=%s', async (guarded) => {
+    const outputType = z.object({ response: z.string() });
+    const childModel = new ScriptedModel([]);
+    const child = await createAgent(
+      guarded
+        ? {
+            output: {
+              guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }],
+            },
+          }
+        : {},
+      { model: childModel, outputType }
+    );
+    class Options {
+      toolName = 'helper';
+      get needsApproval() {
+        return restricted.has(this);
+      }
+    }
+    const options = new Options();
+    const restricted = new WeakSet([options]);
+    const model = new ScriptedModel([
+      [functionCall('helper', { input: 'Question' }, { callId: 'call' })],
+      [assistantMessage('Unexpected')],
+    ]);
+    const parent = new SdkAgent({ name: 'Parent', model, tools: [child.asTool(options)] });
+    const paused = await runner.run(parent, 'Question');
+    expect(paused.interruptions).toHaveLength(1);
+    expect(childModel.calls).toHaveLength(0);
+  });
+
   it('runs local output checks without credentials alongside a history-aware check', async () => {
     const model = new ScriptedModel([
       [assistantMessage('{"response":"ok","sibling":"forbidden"}')],

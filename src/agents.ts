@@ -663,16 +663,20 @@ export class GuardrailAgent {
         // schema stripped before output checks ran. Keep explicit extractors.
         agent.asTool = new Proxy(agent.asTool, {
           apply(asTool, receiver, [options]) {
-            if (
-              receiver.outputType === 'text' ||
-              typeof options.customOutputExtractor === 'function'
-            ) {
-              return Reflect.apply(asTool, receiver, [options]);
-            }
-            // Preserve inherited and non-enumerable settings such as needsApproval.
-            const guarded = Object.create(options, {
-              customOutputExtractor: { value: checkedToolOutput },
-            });
+            if (receiver.outputType === 'text') return Reflect.apply(asTool, receiver, [options]);
+            // The SDK reads the options by name. Keep the original receiver
+            // for getters such as needsApproval, even on frozen options.
+            const guarded = new Proxy(
+              {},
+              {
+                get(_target, key) {
+                  const value = Reflect.get(options, key);
+                  return key === 'customOutputExtractor' && typeof value !== 'function'
+                    ? checkedToolOutput
+                    : value;
+                },
+              }
+            );
             return Reflect.apply(asTool, receiver, [guarded]);
           },
         });
@@ -1264,9 +1268,12 @@ function createOutputGuardrailsFromStage(
           throw result.originalException ?? new Error('Guardrail execution failed');
         }
 
-        // The SDK embeds outputInfo verbatim in its tripwire message. Do
-        // not expose newly checked sibling fields or matches through errors.
-        if (typeof agentOutput !== 'string' && result.tripwireTriggered) {
+        // The SDK embeds outputInfo in errors that can reach a parent tool.
+        // A structured schema may transform a sibling into a single string.
+        if (
+          result.tripwireTriggered &&
+          (typeof agentOutput !== 'string' || args.agent?.outputType !== 'text')
+        ) {
           return {
             outputInfo: { guardrail_name: guardrail.definition.name },
             tripwireTriggered: true,

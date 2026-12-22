@@ -38,6 +38,7 @@ vi.mock('@openai/agents', () => ({
     return {
       name: config.name,
       on: vi.fn(),
+      asTool: vi.fn(),
       instructions: config.instructions,
       inputGuardrails: config.inputGuardrails || [],
       outputGuardrails: config.outputGuardrails || [],
