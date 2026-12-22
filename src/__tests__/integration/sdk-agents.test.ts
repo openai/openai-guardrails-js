@@ -1895,6 +1895,61 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(requests).toMatchObject([{ prompt: { id: prompt.promptId }, tools: [] }]);
   });
 
+  const addedTools = {
+    type: 'additional_tools',
+    role: 'developer',
+    tools: [{ type: 'web_search' }],
+  };
+  const incomingTools: AgentInputItem[] = [
+    { type: 'unknown', providerData: addedTools },
+    { type: 'tool_search_output', tools: addedTools.tools, execution: 'server' },
+    { type: 'unknown', providerData: { type: 'tool_search_output', tools: addedTools.tools } },
+  ];
+
+  it.each(incomingTools)('blocks tools loaded by an input item %#', async (item) => {
+    const { model, requests } = recordedModel('responses');
+    const input: AgentInputItem[] = [{ role: 'user', content: user }, item];
+    await runner.run(new SdkAgent({ name: 'Control', model }), input);
+    expect(requests[0]).toMatchObject({
+      input: [input[0], { tools: addedTools.tools }],
+    });
+    const agent = await createAgent({ output: stage }, { model }, false);
+    await expect(runner.run(agent, input)).rejects.toThrow(/tools in input/);
+    const session = new MemorySession({ initialItems: [item] });
+    await expect(runner.run(agent, user, { session })).rejects.toThrow(/tools in input/);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('blocks pending tool definitions on resume before sending another request', async () => {
+    const model = new ScriptedModel([[call], [assistantMessage('Unexpected')]]);
+    const guarded = forecast(async () => result);
+    guarded.needsApproval = async () => true;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context } = judge(false, false);
+    const paused = await runner.run(agent, user, { context });
+    paused.state.approve(paused.interruptions[0]);
+    paused.state.addInput([incomingTools[0]]);
+    await expect(runner.run(agent, paused.state)).rejects.toThrow(/tools in input/);
+    expect(model.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['chat', { web_search_options: {} }],
+    ['chat', { messages: [{ role: 'user', content: 'Other goal' }] }],
+    ['responses', { input: [addedTools] }],
+    ['responses', { extra_body: { input: [addedTools] } }],
+    ['responses', { extraBody: { input: [addedTools] } }],
+  ] as const)('blocks %s search and input overrides %#', async (api, providerData) => {
+    const { model, requests } = recordedModel(api);
+    const modelSettings = { providerData };
+    await runner.run(new SdkAgent({ name: 'Control', model, modelSettings }), user);
+    expect(requests[0]).toMatchObject(api === 'chat' ? providerData : { input: [addedTools] });
+    const agent = await createAgent({ output: stage }, { model });
+    agent.modelSettings = modelSettings;
+    await expect(runner.run(agent, user)).rejects.toThrow(/providerData/);
+    expect(requests).toHaveLength(1);
+  });
+
   it.each(['providerData', 'extra_body', 'extraBody'])(
     'blocks %s tool overrides',
     async (field) => {

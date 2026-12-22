@@ -831,6 +831,20 @@ function guardFunctionTools(
   checks: ConfiguredGuardrail[],
   raiseGuardrailErrors: boolean
 ) {
+  // Responses accepts tool definitions in the transcript even when the
+  // agent explicitly supplies an empty tool list. These bypass local hooks.
+  function rejectInputTools(items: InputGuardrailFunctionArgs['input'] | undefined) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      const type = item.type === 'unknown' ? item.providerData?.type : item.type;
+      if (type === 'additional_tools' || type === 'tool_search_output') {
+        throw new Error(
+          'GuardrailAgent cannot guard tools in input. Configure agent tools directly.'
+        );
+      }
+    }
+  }
+
   // agent_start carries the SDK-prepared input, including session items.
   // Scope history to the run, including when an ESM Runner uses a different
   // module instance and therefore does not share the CommonJS Runner patch.
@@ -841,12 +855,15 @@ function guardFunctionTools(
   agent.inputGuardrails.push({
     name: 'Prompt Injection Detection: refresh user goal',
     runInParallel: false,
-    execute: async ({ context }) => {
+    execute: async ({ context, input }) => {
+      // Pending input on resume does not always emit agent_start.
+      rejectInputTools(input);
       if (!getConversationContext() && histories.has(context)) histories.set(context, null);
       return { tripwireTriggered: false, outputInfo: {} };
     },
   });
   agent.on('agent_start', (context, _agent, input) => {
+    rejectInputTools(input);
     // A reused ESM RunContext can belong to two runs, including a suspended
     // approval. Never replace a previous run's goal with the new run's input.
     const run = getConversationContext();
@@ -931,17 +948,21 @@ function guardFunctionTools(
   function rejectToolOverrides() {
     const data = agent.modelSettings.providerData;
     for (const body of [data, data?.extra_body, data?.extraBody]) {
-      if (body && typeof body === 'object' && 'tools' in body) {
+      if (
+        body &&
+        typeof body === 'object' &&
+        ('tools' in body || 'web_search_options' in body || 'input' in body || 'messages' in body)
+      ) {
         throw new Error(
-          `GuardrailAgent cannot guard tools supplied by modelSettings.providerData. Configure agent tools directly for ${name}.`
+          `GuardrailAgent cannot guard tools or input supplied by modelSettings.providerData. Configure agent tools directly for ${name}.`
         );
       }
     }
   }
 
-  // Agent.asTool() identities let the SDK resolve a nested approval back to
-  // its source agent. Keep the configured tools intact and copy only the
-  // execution list, including dynamic tools and tools restored by RunState.
+  // Keep the configured tools intact so the SDK can locate nested agents
+  // when restoring state. Execution views do not inherit the SDK's private
+  // source-agent registration, so deferred child approvals are unsupported.
   for (const tool of agent.tools) requireFunctionTool(tool);
   rejectToolOverrides();
   const getAllTools = agent.getAllTools.bind(agent);

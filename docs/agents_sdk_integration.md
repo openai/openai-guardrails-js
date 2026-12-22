@@ -236,10 +236,21 @@ Tools without function guardrail hooks, including hosted tools, are rejected
 when this detector is configured. Wrap them as local function tools where
 possible, or run them separately with their own protections. The agent
 explicitly supplies its tool list, including an empty list, to override tools
-in saved prompts. Configure tools on the agent. The detector rejects tool
-overrides in `modelSettings.providerData`, including `extra_body` and
-`extraBody`. Independent Runner settings, request filters and custom models
-run outside these checks. Keep them trusted and avoid adding tools there.
+in saved prompts. Configure tools on the agent. The detector rejects
+`additional_tools` and `tool_search_output` items in submitted input, session
+history and pending messages. Supply messages through the Runner. The
+detector rejects `tools`, `web_search_options`, `input` and `messages` in
+`modelSettings.providerData`, including `extra_body` and `extraBody`.
+Independent Runner settings, request filters, custom models and server-side
+history run outside these checks. Keep them trusted and avoid adding tools there.
+
+For `Agent.asTool()` delegation, configure protections on the child too. If a
+child function requires approval, leave `deferLoading` off. The SDK registers
+the original tool privately. Its guarded execution wrapper cannot carry that
+registration, so restoring a deferred child approval by bare function name
+can fail with an ambiguous call ID. Validate child model timeouts before
+running sibling tools. The SDK can otherwise discover an invalid timeout only
+after a sibling has started.
 
 Use the agent returned by `GuardrailAgent.create` to restore an approval.
 For a second agent, call the factory again. The SDK's `agent.clone()` does
