@@ -13,45 +13,192 @@ concurrency:
 permissions: {}
 
 jobs:
-  publish:
+  # Decide from the protected commit, independently of dependency/build code.
+  plan:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: publish
     permissions:
-      contents: read # Checkout only; Changesets uses the App token below
-      id-token: write # Required for npm trusted publishing
+      contents: read
+    outputs:
+      mode: ${{ steps.release.outputs.mode }}
+      version: ${{ steps.release.outputs.version }}
+      manifest: ${{ steps.release.outputs.manifest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
           fetch-depth: 0
+      - id: release
+        shell: bash
+        run: |
+          if [[ -n "$(find .changeset -name '*.md' ! -name README.md -o -name changes.json)" ]]; then
+            echo 'mode=version' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(jq -er 'select(.name == "@openai/guardrails" and .publishConfig == {"access":"public"} and (has("tag") | not)) | .version' package.json)
+          [[ "$version" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq "## $version" CHANGELOG.md
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@openai%2fguardrails/$version")
+          case "$status" in
+            200) echo 'mode=skip' >> "$GITHUB_OUTPUT" ;;
+            404)
+              if git show-ref --verify --quiet "refs/tags/v$version"; then
+                echo "Release tag already exists for an unpublished version" >&2
+                exit 1
+              fi
+              echo 'mode=publish' >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "Unexpected npm status $status" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "manifest=$(sha256sum package.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
+  validate:
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-
+          package-manager-cache: false
       - run: npm ci
-      - run: npm run build --if-present
+      - run: npm run build
       - run: npm run test -- --run
       - run: npm run lint
-      # Mint only after validation; never persist App credentials in checkout.
-      - name: Create release App token
-        id: release-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+      - if: needs.plan.outputs.mode == 'publish'
+        run: |
+          npm pack --ignore-scripts
+          mv openai-guardrails-*.tgz package.tgz
+      - id: upload
+        if: needs.plan.outputs.mode == 'publish'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          client-id: ${{ vars.OPENAI_SDKS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.OPENAI_SDKS_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
-          skip-token-revoke: false
-      - name: Create release PR or publish
+          name: npm-package-${{ github.run_attempt }}
+          path: package.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [plan, validate]
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    environment: publish
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      # No repository checkout, dependency installation, cache or lifecycle scripts.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify the validated package from this run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.validate.outputs.artifact }}
+          DIGEST: ${{ needs.validate.outputs.digest }}
+          MANIFEST: ${{ needs.plan.outputs.manifest }}
+        run: |
+          [[ "$ARTIFACT" =~ ^[0-9]+$ && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          path="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+          gh api "$path" | jq -e --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            '.workflow_run.head_sha == $sha and (.workflow_run.id | tostring) == $run' >/dev/null
+          gh api "$path/zip" > package.zip
+          echo "$DIGEST  package.zip" | sha256sum --check
+          [[ "$(unzip -Z1 package.zip)" == package.tgz ]]
+          unzip -p package.zip package.tgz > package.tgz
+          # Use npm's own archive parser. Its extractor strips the first directory,
+          # so another root or duplicate entry could replace a checked manifest.
+          node --input-type=module - "$(realpath "$(command -v npm)")" <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { createRequire } from 'node:module';
+          const npm = createRequire(process.argv[2]);
+          const tar = createRequire(npm.resolve('pacote'))('tar');
+          const paths = new Set();
+          const manifest = createHash('sha256');
+          await tar.t({
+            file: 'package.tgz',
+            strict: true,
+            onentry(entry) {
+              const path = entry.path;
+              const allowed = ['package/package.json', 'package/LICENSE', 'package/README.md'];
+              if (entry.type !== 'File' || paths.has(path) ||
+                  !(allowed.includes(path) || path.startsWith('package/dist/')) ||
+                  path.split('/').some(part => !/^[a-zA-Z0-9_@+-][a-zA-Z0-9._@+-]*$/.test(part))) {
+                throw new Error('Unexpected package archive entry');
+              }
+              paths.add(path);
+              if (path === 'package/package.json') entry.on('data', chunk => manifest.update(chunk));
+            },
+          });
+          if (!paths.has('package/package.json') || manifest.digest('hex') !== process.env.MANIFEST) {
+            throw new Error('Package manifest differs from the protected commit');
+          }
+          NODE
+      - name: Publish with npm trusted publishing
+        run: npm publish ./package.tgz --ignore-scripts --provenance --access public --registry=https://registry.npmjs.org
+
+  github-release:
+    needs: [plan, validate, publish]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.plan.result == 'success' &&
+      needs.validate.result == 'success' &&
+      (needs.plan.outputs.mode == 'version' || needs.publish.result == 'success')
+    runs-on: ubuntu-latest
+    environment: publish
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - if: needs.plan.outputs.mode == 'version'
+        run: npm ci --ignore-scripts
+      - name: Create repository-scoped App token
+        id: release-token
+        env:
+          CLIENT_ID: ${{ vars.OPENAI_SDKS_APP_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.OPENAI_SDKS_APP_PRIVATE_KEY }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: node scripts/release-token.mjs
+      - name: Create or update version PR
+        if: needs.plan.outputs.mode == 'version'
         uses: changesets/action@8488615a623b1b9c987934bb89eae8af6a946ac1 # v2.1.1
         with:
           github-token: ${{ steps.release-token.outputs.token }}
           version-script: npm run version-packages
-          publish-script: npm run release
           pr-title: 'chore: release @openai/guardrails'
           commit-message: 'chore: release @openai/guardrails'
+      - name: Tag the published commit and create its GitHub Release
+        if: needs.publish.result == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          awk -v heading="## $VERSION" '/^## / {show = ($0 == heading); next} show' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          # Creating a ref fails if another actor has already claimed the tag.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" --silent
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Revoke installation token
+        if: always() && steps.release-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+        run: gh api --method DELETE /installation/token

@@ -54,21 +54,29 @@ Use `npm run changeset -- status` to preview pending releases. Do not manually b
 
 ### Publishing trust boundary
 
-Protected `main` is the publishing trust boundary. Code merged into `main` is
-trusted to use npm OIDC publishing authority, including during dependency
-installation, builds, and tests. The job's `GITHUB_TOKEN` has only `contents: read`
-for checkout and `id-token: write` for npm trusted publishing. The App token is
-minted after installation, build, tests, and lint pass, immediately before
-Changesets. The private key is passed only to the token action. Checkout does not
-persist credentials, and Changesets uses its default GitHub API mode for commits
-and tags, without installing App credentials in Git configuration.
+Only protected `main` pushes and manual runs on that branch can release.
+A clean planning job checks the protected commit for pending changesets before
+any dependency runs. Pending changesets select the normal version PR. Otherwise,
+a pre-1.0 version with a matching changelog heading can publish only if npm
+reports that version missing and the release tag is absent. Unexpected registry
+responses fail the run. Tag creation after publication also fails if the name was
+claimed in the meantime. Verify the published commit before recovering metadata.
 
-Changesets passes the App token to its version and publish subprocesses as
-`GITHUB_TOKEN`; their scripts, dependencies, and npm lifecycle hooks are part of
-the trusted-main release boundary. Step ordering reduces token exposure but does
-not isolate these processes from other code running in the same job. npm OIDC
-authority remains available on main runs that prepare a version PR and manual
-reruns on `main`.
+Builds, installation, tests, lint, and packing run on a separate runner with
+read-only repository access and no release environment or OIDC token. The
+publish job has no checkout, install, package cache, or App credentials. It can
+read the same run's immutable artifact and request an npm OIDC token. It
+verifies the run, commit, archive digest and allowed file paths. The tarball
+must contain the exact package manifest checked by the planning job, including
+the package name, version and publish configuration. Publishing disables scripts. The build
+still determines the package contents. Protect build dependencies and review
+them as part of the release.
+
+The GitHub job runs separately without OIDC. For version PRs it installs the
+locked dependencies with lifecycle scripts disabled, then runs Changesets.
+The version script and its dependencies can access the scoped App token. For
+a successful publication the GitHub CLI creates a tag at the published commit
+and a GitHub Release using that version's changelog section.
 
 The Changesets version PR controls the normal version/changelog release process;
 it is not a separate credential-approval gate. The `publish` environment allows
@@ -93,15 +101,12 @@ so it does not need that `GITHUB_TOKEN` permission.
 The `publish` environment holds the `OPENAI_SDKS_APP_CLIENT_ID` variable and
 `OPENAI_SDKS_APP_PRIVATE_KEY` secret for the installed `openai-sdks` App. Verify
 credential presence using environment metadata only; never retrieve or print
-private key material. The full-SHA-pinned `actions/create-github-app-token` action
-requests a token for only the current repository, with `contents: write` and
-`pull_requests: write`. The token expires after one hour and the action attempts
-revocation in its post-job cleanup, including after failures. Do not disable that
+private key material. The workflow uses Node built-ins and the GitHub REST API in
+`scripts/release-token.mjs` for the App installation exchange. Only this step
+receives the private key. It requests contents write for this repository only,
+adding pull request write only for the version PR path. The workflow masks
+the short-lived token and attempts revocation even on failure. Do not disable
 cleanup or substitute a long-lived token.
-
-Changesets uses this App token for version PRs, Git tags, and GitHub Releases;
-npm publishing continues to use OIDC. Publishing happens in the same workflow as
-tag creation. Changesets is the only release automation in this repository.
 
 ### App migration rollout
 
@@ -123,7 +128,7 @@ if a rollback is necessary, review it as a workflow change and account for the
 different PR workflow-trigger behavior of `GITHUB_TOKEN`.
 
 The **Publish Package** workflow can be manually rerun on `main` after a failure.
-Changesets skips versions already published to npm. If npm publishing succeeded
+The plan skips versions already published to npm. If npm publishing succeeded
 but tag or GitHub Release creation failed, inspect the original run and restore
 only the missing tag/release at that run's commit; do not bump or republish the
 version to recover GitHub metadata.
@@ -144,5 +149,5 @@ Pushing a tag no longer triggers npm publishing. Publishing and tag creation now
 happen together after merging the version PR, preventing a second tag-triggered
 publish of the same version.
 
-The release workflow uses Changesets CLI 3.x with the compatible Changesets action
+The version PR uses Changesets CLI 3.x with the compatible Changesets action
 2.x on Node 24.
