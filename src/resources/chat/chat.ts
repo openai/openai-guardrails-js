@@ -8,6 +8,7 @@ import {
   type GuardrailsResponse,
   guardedRequestOptions,
   prepareRequest,
+  snapshotInput,
 } from '../../base-client';
 import type { Message } from '../../types';
 import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../../utils/safety-identifier';
@@ -73,7 +74,7 @@ export class ChatCompletions {
 
     const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
       this.client,
-      messages,
+      snapshotInput(messages),
       suppressTripwire
     );
 

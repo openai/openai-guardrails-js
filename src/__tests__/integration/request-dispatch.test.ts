@@ -30,6 +30,32 @@ function completion(content: string) {
   });
 }
 
+it('snapshots Responses input before loading saved history', async () => {
+  const part = { type: 'input_text' as const, text: 'initial' };
+  const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'GET') {
+      part.text = 'later';
+      return Response.json({ data: [], has_more: false });
+    }
+    return Response.json({ output: [] });
+  });
+  const client = await GuardrailsOpenAI.create(
+    {
+      version: 1,
+      input: { guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }] },
+    },
+    { apiKey: 'test-key', fetch, maxRetries: 0 }
+  );
+  await client.responses.create({
+    model,
+    conversation: 'conv',
+    input: [{ role: 'user', content: [part] }],
+  });
+  expect(part.text).toBe('later');
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(String(fetch.mock.calls[1][1]?.body)).input[0].content[0].text).toBe('initial');
+});
+
 describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
   it.each([true, false])(
     'does not dispatch while a blocking input check is pending or after it trips, stream=%s',
@@ -204,6 +230,42 @@ describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
     expect(response.guardrail_results.totalTokenUsage.total_tokens).toBe(14);
   });
 
+  it('keeps nested tool data unchanged across a pending input check', async () => {
+    const user = { role: 'user' as const, content: 'Look up a train' };
+    const fn = { name: 'schedule', arguments: '{"route":"original"}' };
+    const call = { id: 'call_1', type: 'function' as const, function: fn };
+    const assistant = { role: 'assistant' as const, content: null, tool_calls: [call] };
+    const part = { type: 'input_text' as const, text: 'original result' };
+    const result = { type: 'function_call_output' as const, call_id: call.id, output: [part] };
+    const expected = structuredClone(api === 'chat' ? [user, assistant] : [user, result]);
+    const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.model === 'judge') {
+        fn.arguments = '{"route":"changed"}';
+        part.text = 'changed result';
+        return completion(JSON.stringify({ flagged: false, confidence: 1 }));
+      }
+      return api === 'chat' ? completion('ok') : Response.json({ output: [] });
+    });
+    const client = await GuardrailsOpenAI.create(
+      {
+        version: 1,
+        input: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test-key', fetch, maxRetries: 0 }
+    );
+    if (api === 'chat')
+      await client.chat.completions.create({ model, messages: [user, assistant] });
+    else await client.responses.create({ model, input: [user, result] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [check, request] = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(check.model).toBe('judge');
+    expect(check.messages[1].content).toContain('original');
+    expect(request[api === 'chat' ? 'messages' : 'input']).toEqual(expected);
+  });
+
   it('preserves suppressed decisions while checking a snapshot of the request', async () => {
     const messages = [{ role: 'user', content: [{ type: 'text', text: 'first@example.org' }] }];
     const fetch = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
@@ -271,23 +333,25 @@ describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('rejects options that would replace the validated request body', async () => {
-    const fetch = vi.fn();
-    const client = await GuardrailsOpenAI.create(
-      { version: 1, input },
-      { apiKey: 'test-key', fetch }
-    );
-    const options = { body: { input: 'unvalidated' } };
-    const pending =
-      api === 'chat'
-        ? client.chat.completions.create(
-            { model, messages: [{ role: 'user', content: 'safe' }] },
-            options
-          )
-        : client.responses.create({ model, input: 'safe' }, options);
-    await expect(pending).rejects.toThrow('request body');
-    expect(fetch).not.toHaveBeenCalled();
-  });
+  it.each([{ body: { input: 'unvalidated' } }, { fetchOptions: { body: 'unvalidated' } }])(
+    'rejects options that would replace the validated request body',
+    async (options) => {
+      const fetch = vi.fn();
+      const client = await GuardrailsOpenAI.create(
+        { version: 1, input },
+        { apiKey: 'test-key', fetch }
+      );
+      const pending =
+        api === 'chat'
+          ? client.chat.completions.create(
+              { model, messages: [{ role: 'user', content: 'safe' }] },
+              options
+            )
+          : client.responses.create({ model, input: 'safe' }, options);
+      await expect(pending).rejects.toThrow('request body');
+      expect(fetch).not.toHaveBeenCalled();
+    }
+  );
 });
 
 it('logs and replays only the dispatched text in the PII masking example', async () => {

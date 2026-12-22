@@ -588,6 +588,12 @@ export abstract class GuardrailsBaseClient {
 // selection private to the create adapters so those calls retain their meaning.
 const earlierUserTurn = Symbol('earlier user turn');
 
+// Own the JSON that the SDK will send before any history reads or checks.
+// Tool arguments and tool results can be nested inside the message array.
+export function snapshotInput(input: string | Message[]): string | Message[] {
+  return Array.isArray(input) ? JSON.parse(JSON.stringify(input)) : input;
+}
+
 /** Prepare the exact request and history used by both guarded create methods. */
 export async function prepareRequest(
   client: GuardrailsBaseClient,
@@ -596,16 +602,7 @@ export async function prepareRequest(
   normalize: (data: string | Message[]) => NormalizedConversationEntry[] = (data) =>
     client.normalizeConversationHistory(data)
 ) {
-  // Own the message and content arrays across async checks. A caller may
-  // continue updating its conversation while this request is in flight.
-  let data = Array.isArray(input)
-    ? input.map((message) => ({
-        ...message,
-        ...(Array.isArray(message.content)
-          ? { content: message.content.map((part) => ({ ...part })) }
-          : {}),
-      }))
-    : input;
+  let data = input;
   const history = () => normalize(data);
   const [latestText, latestIndex] = Array.isArray(data)
     ? client.extractLatestUserTextMessage(data)
@@ -692,8 +689,9 @@ export function guardedRequestOptions(
 ): OpenAI.RequestOptions | undefined {
   if (!options) return undefined;
   const { body, fetchOptions, ...rest } = options;
-  if (body !== undefined || fetchOptions?.body !== undefined) {
+  const { body: fetchBody, ...transport } = fetchOptions ?? {};
+  if (body !== undefined || fetchBody !== undefined) {
     throw new GuardrailExecutionError('Pass the request body in the create parameters');
   }
-  return fetchOptions ? { ...rest, fetchOptions: { ...fetchOptions } } : rest;
+  return fetchOptions ? { ...rest, fetchOptions: transport } : rest;
 }

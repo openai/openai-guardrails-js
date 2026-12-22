@@ -8,6 +8,7 @@ import {
   guardedRequestOptions,
   prepareRequest,
   type StageGuardrails,
+  snapshotInput,
 } from '../../base-client';
 import { GuardrailExecutionError } from '../../exceptions';
 import type { Message } from '../../types';
@@ -93,6 +94,7 @@ export class Responses {
       kwargs.conversation = { id: conversationId ?? '' };
     }
     if (needsHistory && source && options) options = historyRequestOptions(options);
+    const currentInput = snapshotInput(input);
     const priorHistory =
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
     const history = (data: string | Message[]) => {
@@ -124,7 +126,7 @@ export class Responses {
 
     const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
       this.client,
-      input,
+      currentInput,
       suppressTripwire,
       history
     );
