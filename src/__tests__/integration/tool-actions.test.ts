@@ -38,7 +38,7 @@ function fixture(api: 'chat' | 'responses', text: string | null, finalInput = la
       { type: 'reasoning', summary: [] },
       { type: 'custom_tool_call', call_id: 'b', name: 'script', input: middle },
       { type: 'function_call', call_id: 'c', name: 'finish', arguments: finalInput },
-      ...(text
+      ...(text !== null
         ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }]
         : []),
     ],
@@ -102,6 +102,14 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     );
     const results = response.guardrail_results.output.map((result) => result.tripwireTriggered);
     const expected = [true, false, true, false];
+    expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
+  });
+
+  it('keeps the empty assistant text check alongside nonempty tool arguments', async () => {
+    const fetch = vi.fn(async () => Response.json(fixture(api, '', '{}')));
+    const response = await check(fetch, 'Secret Keys', { custom_regex: ['^$'] }, true);
+    const results = response.guardrail_results.output.map((result) => result.tripwireTriggered);
+    const expected = [true, false, false, false];
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 

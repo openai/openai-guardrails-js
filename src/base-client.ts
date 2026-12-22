@@ -141,7 +141,8 @@ export interface StageGuardrails {
 }
 
 function outputFields(text: string, output: NormalizedConversationEntry[]): string[] {
-  const parts = text ? [text] : [];
+  // Preserve the assistant text check even when the message is empty.
+  const parts = [text];
   for (const entry of output) {
     if (!isToolCall(entry) || entry.arguments == null) continue;
     const input = entry.arguments;
@@ -156,7 +157,7 @@ function outputFields(text: string, output: NormalizedConversationEntry[]): stri
       if (decoded !== input) parts.push(decoded);
     }
   }
-  return parts.length ? parts : [text];
+  return parts;
 }
 
 /**
