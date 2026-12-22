@@ -140,7 +140,7 @@ while (true) {
 
 The SDK now raises execution errors by default (`raiseGuardrailErrors = true`). A check can fail to run if its provider is unavailable or returns malformed JSON. Handle these errors when awaiting a request and when consuming a stream.
 
-- Chat Completions and Responses stop before model dispatch on preflight or input errors. Output errors reject a non-streaming request or interrupt a stream. Earlier chunks may already have reached the caller.
+- Chat Completions and Responses stop before model dispatch on preflight or input errors. Output errors reject a non-streaming request or stop a protected stream before its first event.
 - `GuardrailAgent` propagates execution errors. Use `pre_flight` for checks that must finish before model dispatch. The Agents SDK can run `input` checks in parallel with the model.
 - `runGuardrails` raises execution errors and returns tripwire decisions for inspection. `checkPlainText` raises on either outcome.
 

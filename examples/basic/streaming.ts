@@ -6,8 +6,7 @@
 import * as readline from 'node:readline';
 import { GuardrailsOpenAI, GuardrailTripwireTriggered, totalGuardrailTokenUsage } from '../../src';
 
-// Define your pipeline configuration
-// Pipeline configuration with preflight PII masking and input guardrails
+// Check the request before dispatch and filter URLs before displaying output.
 const PIPELINE_CONFIG = {
   version: 1,
   pre_flight: {
@@ -78,18 +77,20 @@ async function processInput(
       stream: true,
     });
 
-    // Stream the assistant's output
-    let outputText = 'Assistant output: ';
-    console.log(outputText);
+    console.log('Assistant output: ');
 
     let responseIdToReturn: string | null = null;
     let lastChunk: unknown = null;
 
     for await (const chunk of stream) {
       lastChunk = chunk;
-      // Access streaming response exactly like native OpenAI API
-      if ('delta' in chunk && chunk.delta && typeof chunk.delta === 'string') {
-        outputText += chunk.delta;
+      // Other deltas can contain tool arguments, reasoning or encoded media.
+      if (
+        'type' in chunk &&
+        chunk.type === 'response.output_text.delta' &&
+        'delta' in chunk &&
+        typeof chunk.delta === 'string'
+      ) {
         process.stdout.write(chunk.delta);
       }
 
@@ -155,11 +156,11 @@ async function main(): Promise<void> {
         responseId = await processInput(guardrailsClient, prompt, responseId || undefined);
       } catch (error) {
         if (error instanceof GuardrailTripwireTriggered) {
+          // Guardrail details can contain the exact text or URL that was blocked.
           const stageName = error.guardrailResult.info?.stage_name || 'unknown';
           const guardrailName = error.guardrailResult.info?.guardrail_name || 'unknown';
 
           console.log(`🛑 Guardrail '${guardrailName}' triggered in stage '${stageName}'!`);
-          console.log('Guardrail Result:', error.guardrailResult);
           // On guardrail trip, just continue to next prompt
           continue;
         }
@@ -170,10 +171,13 @@ async function main(): Promise<void> {
     if (error instanceof Error && error.message.includes('SIGINT')) {
       console.log('👋 Goodbye!');
     } else {
-      console.error('Unexpected error:', error);
+      console.error('The request failed. Check your guardrail and provider configuration.');
     }
   }
 }
 
 // Run the main function
-main().catch(console.error);
+main().catch(() => {
+  console.error('Could not initialize the guardrails client.');
+  process.exitCode = 1;
+});

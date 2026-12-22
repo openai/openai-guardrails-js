@@ -26,6 +26,7 @@ import {
   type NormalizedConversationEntry,
   normalizeConversation,
   outputStarts,
+  streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
@@ -414,8 +415,10 @@ export abstract class GuardrailsBaseClient {
           ? conversationHistory
           : undefined;
       const start = output && outputStarts.get(output);
+      const stream = output && streamChecks.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
+      if (stream) fields.push(...stream.textFields);
       let ctx = this.context;
       if (needsConversationHistory && conversationHistory !== undefined) {
         const normalizedHistory = this.normalizeConversationHistory(conversationHistory);
@@ -426,6 +429,7 @@ export abstract class GuardrailsBaseClient {
       }
 
       const run = async (guardrail: ConfiguredGuardrail, field: string) => {
+        stream?.checkActive();
         try {
           const result = await guardrail.run(ctx, field);
           result.info = {

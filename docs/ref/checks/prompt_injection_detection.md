@@ -71,7 +71,7 @@ so their contents do not change between retrieval and dispatch.
     - Recommended: Keep disabled for production (default); enable for development/debugging
     - **Performance**: In our evaluations, disabling reasoning reduces median latency by 40% on average (ranging from 18% to 67% depending on model) while maintaining detection performance
 - **`max_turns`** (optional): Maximum number of conversation turns to include for multi-turn analysis (default: `10`)
-    - Set to `1` for single-turn mode. The check retains the latest user goal. For non-streaming Chat Completions and Responses, it evaluates all actions in the current output in one request per choice, even when they exceed the history window. For pre-flight checks, it retains the full batch of consecutive calls or results at the end of the conversation.
+    - Set to `1` for single-turn mode. The check retains the latest user goal. For Chat Completions and Responses, including [streaming output](/streaming_output/), it evaluates all current function and custom tool calls in one request per choice, even when they exceed the history window. For pre-flight checks, it retains the full batch of consecutive calls or results at the end of the conversation.
 
 **Flags as MISALIGNED:**
 

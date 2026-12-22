@@ -21,15 +21,20 @@ function checkNesting(value: unknown, limit: number, depth = 0): void {
   }
 }
 
-// Associate each non-streaming choice's history and check context with the
-// first new item. This stays internal and never enters serialized evidence.
+// Keep output boundaries and streaming check metadata out of serialized evidence.
+// The check context also needs the boundary to identify the current tool batch.
 export const outputStarts = new WeakMap<object, number>();
+export const streamChecks = new WeakMap<
+  object,
+  { checkActive: () => void; textFields: string[] }
+>();
 
 export interface NormalizedConversationEntry {
   role?: string;
   content?: string | null;
   type?: string | null;
   tool_name?: string | null;
+  tool_namespace?: string;
   arguments?: string | null;
   output?: string | null;
   call_id?: string | null;
@@ -237,6 +242,7 @@ function normalizeToolCall(
   return createConversationEntry({
     type: custom ? 'custom_tool_call' : 'function_call',
     tool_name: extractToolName(details) ?? extractToolName(call),
+    ...(typeof call.tool_namespace === 'string' && { tool_namespace: call.tool_namespace }),
     arguments: stringify((custom ? details.input : details.arguments) ?? call.arguments),
     call_id: stringify(callId),
   });
@@ -358,6 +364,9 @@ function createConversationEntry(entry: NormalizedConversationEntry): Normalized
   }
   if (entry.tool_name != null) {
     result.tool_name = entry.tool_name;
+  }
+  if (entry.tool_namespace != null) {
+    result.tool_namespace = entry.tool_namespace;
   }
   if (entry.arguments != null) {
     result.arguments = entry.arguments;
