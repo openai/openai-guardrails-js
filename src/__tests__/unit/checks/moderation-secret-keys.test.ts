@@ -741,6 +741,23 @@ describe('secret key guardrail', () => {
     expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('dummy');
   });
 
+  it.each([
+    ['before foo=foo=dummy and dummy after', 'before <SECRET> and <SECRET> after'],
+    ['dummy before foo=foo=dummy', '<SECRET> before <SECRET>'],
+  ])('masks a repeated value nested in a custom match in %s', async (text, expected) => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['(?<=foo=)\\S+'] });
+    const result = await secretKeysCheck({}, text, config);
+    expect(result.info.masked_text).toBe(expected);
+    expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('dummy');
+  });
+
+  it('blocks an unmaskable assertion overlapping an earlier custom match', async () => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['label label|(?=label\\s+\\w+)'] });
+    const result = await secretKeysCheck({}, 'label label dummy', config);
+    expect(result.info.error).toBeDefined();
+    expect(result.info.masked_text).toBe('<SECRET>');
+  });
+
   it('keeps the original repeated value inside a newly overlapping match', async () => {
     const config = SecretKeysConfig.parse({ custom_regex: ['abc|bcXYdef|(?<=abc)XY'] });
     const result = await secretKeysCheck({}, 'XY abcXYdef', config);
@@ -1020,7 +1037,7 @@ describe('secret key guardrail', () => {
 
   it('blocks when long overlapping custom matches exceed the scan budget', async () => {
     const config = SecretKeysConfig.parse({ custom_regex: ['a+'] });
-    const result = await secretKeysCheck({}, 'a'.repeat(5000) + ' after', config);
+    const result = await secretKeysCheck({}, `${'a'.repeat(5000)} after`, config);
     expect(result.tripwireTriggered).toBe(true);
     expect(result.info.error).toBeDefined();
     expect(result.info.masked_text).toBe('<SECRET>');

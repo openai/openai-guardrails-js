@@ -490,24 +490,16 @@ function markCustomMatches(
   }
 
   // A match can consume the next credential's label. Restart after its
-  // first character and keep overlaps that extend the covered range.
+  // first character. Even a contained match may recur without its label.
   // Bound repeated work even for greedy expressions under the VM deadline.
   let remaining = MAX_REPEAT_COMPARISONS;
   function* matches(regex: RegExp, input: string) {
     regex.lastIndex = 0;
-    let covered = 0;
-    let next = 0;
     for (let match = regex.exec(input); match; match = regex.exec(input)) {
-      const end = regex.lastIndex;
       remaining -= match[0].length;
       if (remaining < 0) throw new Error('Custom pattern scan limit exceeded');
-      // Keep every ordinary global match, even if a new overlap contains
-      // it. Its value may recur without the matching context elsewhere.
-      const ordinary = match.index >= next;
-      if (ordinary) next = match.index + Math.max(1, match[0].length);
-      if (ordinary || end > covered) yield match;
-      covered = Math.max(end, covered);
-      regex.lastIndex = covered === input.length ? next : match.index + 1;
+      yield match;
+      regex.lastIndex = match.index + 1;
     }
   }
 
