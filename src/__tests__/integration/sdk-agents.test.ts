@@ -978,6 +978,13 @@ describe('Prompt Injection Detection on Agents tools', () => {
     shared.outputGuardrails = [{ type: 'tool_output', name: 'user output', run }];
     const agent = await createAgent({ output: stage }, { model, tools: [shared] });
     const { context, create, evidence } = judge(false, false, false, false);
+    const [view] = await agent.getAllTools(new RunContext(context));
+    for (const key of ['inputGuardrails', 'outputGuardrails']) {
+      expect(Reflect.set(view, key, [])).toBe(false);
+      expect(Reflect.defineProperty(view, key, { value: [] })).toBe(false);
+      expect(Reflect.deleteProperty(view, key)).toBe(false);
+      expect(Object.isFrozen(Reflect.get(view, key))).toBe(true);
+    }
     await expect(runner.run(agent, user, { context })).resolves.toMatchObject({
       finalOutput: 'Done',
     });
@@ -1015,6 +1022,47 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(guarded.calls).toBe(2);
     expect(execute).toHaveBeenCalledOnce();
     model.assertComplete();
+  });
+
+  it.each(['delete', 'defineProperty'])(
+    'consumes a one-shot permission via %s before the next approval check',
+    async (operation) => {
+      const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+      const model = new ScriptedModel([[call], [next], [assistantMessage('Done')]]);
+      const execute = vi.fn(async () => result);
+      const guarded = {
+        ...forecast(execute),
+        allowOnce: true,
+        async needsApproval(this: { allowOnce?: boolean }) {
+          if (!this.allowOnce) return true;
+          if (operation === 'delete') delete this.allowOnce;
+          else Object.defineProperty(this, 'allowOnce', { value: false });
+          return false;
+        },
+      };
+      const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+      const { context } = judge(false, false, false, false);
+      const paused = await runner.run(agent, user, { context });
+      expect(paused.interruptions).toHaveLength(1);
+      expect(guarded.allowOnce).toBeFalsy();
+      expect(execute).toHaveBeenCalledOnce();
+      paused.state.approve(paused.interruptions[0]);
+      await runner.run(agent, paused.state);
+      expect(execute).toHaveBeenCalledTimes(2);
+      model.assertComplete();
+    }
+  );
+
+  it('rejects a locked guardrail property on an otherwise mutable tool', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    Object.defineProperty(guarded, 'outputGuardrails', { writable: false, configurable: false });
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context } = judge();
+    await expect(runner.run(agent, user, { context })).rejects.toThrow(/outputGuardrails/);
+    expect(model.calls).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it.each(['prototype', 'hidden field', 'frozen tool', 'dynamic field'])(
@@ -1063,6 +1111,7 @@ describe('Prompt Injection Detection on Agents tools', () => {
     'inherited approval method',
     'inherited tool',
     'class getters',
+    'frozen class getters',
     'non-enumerable fields',
     'non-enumerable prototype fields',
   ] as const)('keeps SDK input transforms for %s', async (kind) => {
@@ -1107,6 +1156,7 @@ describe('Prompt Injection Detection on Agents tools', () => {
       'inherited approval method': Object.assign(new Command(), fields, { invoke }),
       'inherited tool': Object.create(registered),
       'class getters': Object.assign(new Accessors(), fields),
+      'frozen class getters': Object.freeze(Object.assign(new Accessors(), fields)),
       'non-enumerable fields': Object.defineProperties({ ...fields }, methods),
       'non-enumerable prototype fields': Object.assign(new PrototypeFields(), fields),
     };

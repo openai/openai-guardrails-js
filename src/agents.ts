@@ -938,34 +938,44 @@ function guardFunctionTools(
         // Schema fallbacks for malformed JSON and denied approvals bypass
         // both hooks. Keep invoke's own guarded execution fallback intact.
         ...(tool.outputSchema ? { errorFunction: null } : {}),
-        inputGuardrails: [...inputs, input],
-        outputGuardrails: [...outputs, output],
+        inputGuardrails: Object.freeze([...inputs, input]),
+        outputGuardrails: Object.freeze([...outputs, output]),
       };
-      // Approval policies can inspect their receiver's class and descriptors.
-      // Install the hooks on a separate view even for frozen tools, keeping
-      // the original functions that the SDK uses as parser and policy keys.
-      const view: typeof tool = Object.create(Object.getPrototypeOf(tool), {
-        ...Object.getOwnPropertyDescriptors(tool),
-        ...Object.getOwnPropertyDescriptors(overrides),
-      });
-      if (Object.isFrozen(tool)) Object.freeze(view);
-      else if (Object.isSealed(tool)) Object.seal(view);
-      else if (!Object.isExtensible(tool)) Object.preventExtensions(view);
-      const receiver = (key: PropertyKey) =>
-        Object.getOwnPropertyDescriptor(overrides, key) ? view : tool;
-      return new Proxy(view, {
-        has(_target, key) {
-          return Reflect.has(receiver(key), key);
-        },
+      // Keep the actual tool as the receiver's backing object so approval
+      // state, including deleted and redefined properties, survives turns.
+      let target = tool;
+      if (Object.isFrozen(tool)) {
+        // A Proxy cannot replace a frozen data property's value. Install
+        // hooks before freezing the view, retaining SDK function identities.
+        target = Object.freeze(
+          Object.create(Object.getPrototypeOf(tool), {
+            ...Object.getOwnPropertyDescriptors(tool),
+            ...Object.getOwnPropertyDescriptors(overrides),
+          })
+        );
+      } else {
+        for (const key of Object.keys(overrides)) {
+          const field = Object.getOwnPropertyDescriptor(tool, key);
+          if (field && !field.configurable && !field.writable && !field.get) {
+            throw new Error(
+              `Cannot guard a mutable tool with locked ${key}. Make the property configurable or freeze the entire tool.`
+            );
+          }
+        }
+      }
+      const protectedKey = (key: PropertyKey) => Object.getOwnPropertyDescriptor(overrides, key);
+      return new Proxy(target, {
         get(_target, key) {
-          return Reflect.get(receiver(key), key);
+          return Reflect.get(protectedKey(key) ? overrides : tool, key);
         },
-        set(target, key, value) {
-          const source = receiver(key);
-          if (!Reflect.set(source, key, value)) return false;
-          // Keep own-property checks in sync with state assigned via this.
-          const property = Reflect.getOwnPropertyDescriptor(source, key);
-          return source === target || !property || Reflect.defineProperty(target, key, property);
+        set(_target, key, value) {
+          return !protectedKey(key) && Reflect.set(tool, key, value);
+        },
+        defineProperty(target, key, descriptor) {
+          return !protectedKey(key) && Reflect.defineProperty(target, key, descriptor);
+        },
+        deleteProperty(target, key) {
+          return !protectedKey(key) && Reflect.deleteProperty(target, key);
         },
       });
     });

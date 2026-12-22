@@ -11,3 +11,5 @@ The detector adds judge requests and requires a text user goal. For tools withou
 With this detector enabled, configure tools on the agent. The agent overrides saved prompt tools and rejects `providerData` tool overrides. Wrap unsupported tools as local functions or protect them separately outside the guarded agent. Enabled handoffs stop the run. Use `Agent.asTool()` for guarded delegation.
 
 Bind custom tool methods that rely on private fields or exact `this` identity to their instance before adding the tool. Leave the functions returned by the SDK's `tool()` helper unchanged to preserve input parsing during approval.
+
+Keep guardrail hooks configurable or writable on mutable tools, or freeze the whole tool. The detector rejects individual locked hook properties that prevent installing checks.

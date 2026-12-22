@@ -184,6 +184,11 @@ It preserves `invoke` and `needsApproval` function identities so SDK parser
 registrations survive inherited properties and getters. Leave functions
 provided by the SDK's `tool()` helper unchanged.
 
+Keep the hook properties `inputGuardrails`, `outputGuardrails` and, for
+schema tools, `errorFunction` configurable or writable on mutable tools.
+The detector stops before dispatch if a locked property prevents installing
+its hooks. Fully frozen tools are supported.
+
 If your own methods rely on exact object identity, such as private class
 fields or a `WeakMap` keyed by `this`, bind them before adding the tool to
 the agent. For example, in your custom tool's constructor, assign
