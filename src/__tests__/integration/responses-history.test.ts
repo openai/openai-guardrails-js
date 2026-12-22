@@ -100,25 +100,28 @@ describe('Responses history', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it('preserves the selected conversation, request headers and order on success', async () => {
-    const { client, dispatch, fetch } = await setup(() => page([]));
-    await client.withOptions({ project: 'my-project' }).responses.create(
-      { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
-      {
-        timeout: 3000,
-        headers: { 'X-Client-Request-Id': 'trace' },
-        query: {},
-        fetchOptions: { redirect: 'error' },
-      }
-    );
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls.map(([, request]) => request.redirect)).toEqual(['error', 'error']);
-    expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe('trace');
-    expect(dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
-    );
-    expect(new Headers(fetch.mock.calls[1][1].headers).get('openai-project')).toBe('my-project');
-  });
+  it.each(['manual', 'error'] as const)(
+    'preserves conversation, request headers and redirect=%s on success',
+    async (redirect) => {
+      const { client, dispatch, fetch } = await setup(() => page([]));
+      await client.withOptions({ project: 'my-project' }).responses.create(
+        { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
+        {
+          timeout: 3000,
+          headers: { 'X-Client-Request-Id': 'trace' },
+          query: {},
+          fetchOptions: { redirect },
+        }
+      );
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch.mock.calls.map(([, request]) => request.redirect)).toEqual([redirect, redirect]);
+      expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe('trace');
+      expect(dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
+      );
+      expect(new Headers(fetch.mock.calls[1][1].headers).get('openai-project')).toBe('my-project');
+    }
+  );
 
   it.each([null, undefined])('preserves SDK tracing header semantics for %s', async (value) => {
     const { client, fetch } = await setup(() => page([]));

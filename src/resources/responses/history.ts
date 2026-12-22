@@ -96,11 +96,12 @@ async function collect(
   const id = 'previous' in source ? source.previous : source.conversation;
   if (typeof id !== 'string' || !id.trim()) throw unavailable();
 
+  const redirect = options.fetchOptions?.redirect;
   const request = {
     timeout: Math.min(options.timeout ?? client.timeout, MAX_DURATION_MS),
     fetchOptions: {
       cache: 'no-store' as const,
-      ...(options.fetchOptions?.redirect === 'error' && { redirect: 'error' as const }),
+      ...(redirect && { redirect }),
     },
     maxRetries: 0,
     signal,
@@ -216,7 +217,8 @@ export function historyRequestOptions(options: OpenAI.RequestOptions): OpenAI.Re
     'duplex',
     'highWaterMark',
   ]);
-  if (transport.redirect === 'error') safeOptions.add('redirect');
+  if (transport.redirect === 'error' || transport.redirect === 'manual')
+    safeOptions.add('redirect');
   const allowed = new Set(['x-client-request-id', 'x-request-id', 'traceparent', 'tracestate']);
   if (
     names.some((name) => typeof name !== 'string' || !allowed.has(name.toLowerCase())) ||
