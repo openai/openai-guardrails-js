@@ -91,3 +91,23 @@ it.each([
   expect(result.stderr).toContain('GUARDRAILS_EVAL_API_KEY');
   expect(result.stdout + result.stderr).not.toMatch(/private-value|ambient-test/);
 });
+
+it.each([
+  ['--batch-size', '--base-url', 'https://provider.invalid'],
+  ['--azure-api-version', '--azure-endpoint', 'https://provider.invalid'],
+  ['--output-dir', '--base-url=https://provider.invalid'],
+])('rejects a missing value for %s before resolving the provider', (...args) => {
+  const result = spawnSync(
+    process.execPath,
+    ['dist/cli.js', 'eval', '--config-path', 'config', '--dataset-path', 'test', ...args],
+    {
+      encoding: 'utf8',
+      env: { OPENAI_API_KEY: 'ambient-test', GUARDRAILS_EVAL_API_KEY: 'alternate-test' },
+    }
+  );
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Missing value for an option');
+  expect(result.stdout + result.stderr).not.toMatch(
+    /ambient-test|alternate-test|Evaluation failed/
+  );
+});

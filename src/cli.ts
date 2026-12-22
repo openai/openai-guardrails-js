@@ -65,6 +65,13 @@ function parseArgs(argv: string[]): CliArgs {
 
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
+    function valueForOption(): string {
+      const value = argv[++i];
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error('Missing value for an option. Check provider and evaluation arguments.');
+      }
+      return value;
+    }
 
     if (arg === '--help' || arg === '-h') {
       args.help = true;
@@ -76,33 +83,33 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === 'eval') {
       args.command = 'eval';
     } else if (arg === '-m' || arg === '--media-type') {
-      args.mediaType = argv[++i];
+      args.mediaType = valueForOption();
     } else if (arg === '--config-path') {
-      args.configPath = argv[++i];
+      args.configPath = valueForOption();
     } else if (arg === '--dataset-path') {
-      args.datasetPath = argv[++i];
+      args.datasetPath = valueForOption();
     } else if (arg === '--batch-size') {
-      args.batchSize = parseInt(argv[++i], 10);
+      args.batchSize = parseInt(valueForOption(), 10);
     } else if (arg === '--output-dir') {
-      args.outputDir = argv[++i];
+      args.outputDir = valueForOption();
     } else if (arg === '--multi-turn') {
       args.multiTurn = true;
     } else if (arg === '--max-parallel-models') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: max-parallel-models must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.maxParallelModels = value;
     } else if (arg === '--benchmark-chunk-size') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: benchmark-chunk-size must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.benchmarkChunkSize = value;
     } else if (arg === '--mode') {
-      const mode = argv[++i];
+      const mode = valueForOption();
       if (mode !== 'evaluate' && mode !== 'benchmark') {
         console.error(`❌ Error: Invalid mode: ${mode}. Must be 'evaluate' or 'benchmark'`);
         process.exit(1);
@@ -119,14 +126,16 @@ function parseArgs(argv: string[]): CliArgs {
         args.models.push(argv[++i]);
       }
     } else if (arg === '--latency-iterations') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: latency-iterations must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.latencyIterations = value;
     } else if (arg === '--base-url' || arg === '--azure-endpoint') {
-      const endpoint = argv[++i];
+      if (args.baseUrl || args.azureEndpoint)
+        throw new Error('Specify only one provider endpoint.');
+      const endpoint = valueForOption();
       if (!endpoint?.trim() || endpoint.startsWith('-'))
         throw new Error('Missing provider endpoint.');
       if (arg === '--base-url') args.baseUrl = endpoint;
@@ -134,7 +143,7 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg.startsWith('--base-url=') || arg.startsWith('--azure-endpoint=')) {
       throw new Error('Separate the endpoint option and its URL with a space.');
     } else if (arg === '--azure-api-version') {
-      args.azureApiVersion = argv[++i];
+      args.azureApiVersion = valueForOption();
     } else if (!args.configFile && !arg.startsWith('-')) {
       args.configFile = arg;
     }
@@ -295,13 +304,6 @@ async function handleEvalCommand(args: CliArgs): Promise<void> {
     console.warn(
       '⚠️  Warning: Benchmark mode only uses the first specified stage. Additional stages will be ignored.'
     );
-  }
-
-  if (args.azureEndpoint && args.baseUrl) {
-    console.error(
-      '❌ Error: Cannot specify both --azure-endpoint and --base-url. Choose one provider.'
-    );
-    process.exit(1);
   }
 
   const apiKey = args.azureEndpoint || args.baseUrl ? process.env.GUARDRAILS_EVAL_API_KEY : null;
