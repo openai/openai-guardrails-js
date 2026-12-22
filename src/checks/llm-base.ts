@@ -394,7 +394,7 @@ function classifyLLMError(error: unknown): {
     // The SDK exposes provider codes on APIError. Keep support for providers
     // that reject with a string, without matching arbitrary Error messages.
     if (
-      (typeof error === 'string' && /\bcontent_filter\b/.test(error)) ||
+      error === 'content_filter' ||
       (typeof error === 'object' && error && 'code' in error && error.code === 'content_filter')
     ) {
       return { kind: 'content_filter' };

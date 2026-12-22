@@ -42,6 +42,11 @@ describe('LLM Base', () => {
       { name: 'provider string', make: () => 'unavailable', message: 'unavailable' },
       { name: 'ordinary Error', make: () => new Error('failure'), message: 'Error: failure' },
       {
+        name: 'filter outage reported as a string',
+        make: () => 'content_filter unavailable',
+        message: 'content_filter unavailable',
+      },
+      {
         name: 'unavailable filter service',
         make: () => new Error('content_filter unavailable'),
         message: 'Error: content_filter unavailable',
