@@ -2,7 +2,7 @@
 "@openai/guardrails": minor
 ---
 
-GuardrailAgent now blocks preflight inputs that require masking. Redact user text before running the agent. Structured output checks inspect the complete JSON object and can run again on decoded text when it contains escapes. Apply non-JSON transformations after the run.
+GuardrailAgent now blocks preflight inputs that require masking. Redact user text before running the agent. Structured output checks inspect the complete JSON object and can run again on decoded text when it contains escapes. Apply non-JSON transformations after the run. Secret Keys also checks individual strings and stops structured results with more than 128 distinct string values.
 
 Prompt Injection Detection checks each function call before execution and each result before reuse, including replacement messages from tool guardrails. For tools with `outputSchema`, handle malformed JSON arguments, denied approvals and input rejections as `ToolCallError` in your application. The detector disables unchecked pre-execution `errorFunction` fallbacks.
 

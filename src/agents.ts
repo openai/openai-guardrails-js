@@ -485,8 +485,9 @@ function resolveInputText(input: unknown, history: NormalizedConversationEntry[]
 }
 
 const jsonOutput = z.json();
+const MAX_SECRET_FIELDS = 128;
 
-function resolveOutputText(agentOutput: unknown): string | undefined {
+function resolveOutputText(agentOutput: unknown, secretFields?: Set<string>): string | undefined {
   if (typeof agentOutput === 'string') {
     return agentOutput;
   }
@@ -497,16 +498,33 @@ function resolveOutputText(agentOutput: unknown): string | undefined {
     if (!jsonOutput.safeParse(agentOutput).success) return undefined;
     // Snapshot the original enumerable fields, including "__proto__". The
     // clone omits non-enumerable toJSON methods that could hide siblings.
-    return JSON.stringify(structuredClone(agentOutput), function (key, value) {
-      // Zod skips __proto__ in records. Read that field from the snapshot
-      // since the replacer's value may already be the result of toJSON().
-      if (key === '__proto__') jsonOutput.parse(this[key]);
-      // Array serialization drops named fields such as RegExp match.input.
-      if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
-        throw new TypeError('Expected a JSON array without additional properties');
-      }
-      return value;
-    });
+    const snapshot = structuredClone(agentOutput);
+    // Compact JSON can look like one high-entropy token. Keep the original
+    // compact format where the check already received the complete object.
+    const space =
+      secretFields &&
+      snapshot &&
+      typeof snapshot === 'object' &&
+      ('response' in snapshot || 'finalOutput' in snapshot)
+        ? 1
+        : undefined;
+    return JSON.stringify(
+      snapshot,
+      function (key, value) {
+        // Zod skips __proto__ in records. Read that field from the snapshot
+        // since the replacer's value may already be the result of toJSON().
+        if (key === '__proto__') jsonOutput.parse(this[key]);
+        // Array serialization drops named fields such as RegExp match.input.
+        if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
+          throw new TypeError('Expected a JSON array without additional properties');
+        }
+        if (secretFields && typeof value === 'string' && secretFields.size <= MAX_SECRET_FIELDS) {
+          secretFields.add(value);
+        }
+        return value;
+      },
+      space
+    );
   } catch {
     return undefined;
   }
@@ -1085,7 +1103,18 @@ function createOutputGuardrailsFromStage(
       try {
         const guardContext = ensureGuardrailContext(context, agentContext);
 
-        const outputText = resolveOutputText(agentOutput);
+        const secretFields =
+          guardrail.definition.name === 'Secret Keys' ? new Set<string>() : undefined;
+        const outputText = resolveOutputText(agentOutput, secretFields);
+        if (secretFields && secretFields.size > MAX_SECRET_FIELDS) {
+          return {
+            tripwireTriggered: true,
+            outputInfo: {
+              guardrail_name: guardrail.definition.name,
+              error: `Secret Keys supports up to ${MAX_SECRET_FIELDS} distinct string values in a structured output.`,
+            },
+          };
+        }
         if (outputText === undefined) {
           return {
             tripwireTriggered: true,
@@ -1119,6 +1148,16 @@ function createOutputGuardrailsFromStage(
         ) {
           const decoded = await guardrail.run(ctxWithConversation, decodeJsonEscapes(outputText));
           if (decoded.tripwireTriggered || decoded.executionFailed) result = decoded;
+        }
+
+        // JSON punctuation changes token boundaries and anchored patterns.
+        // Check the original strings locally without multiplying judge calls.
+        if (secretFields) {
+          for (const field of secretFields) {
+            if (result.tripwireTriggered || result.executionFailed) break;
+            const checked = await guardrail.run(ctxWithConversation, field);
+            if (checked.tripwireTriggered || checked.executionFailed) result = checked;
+          }
         }
 
         if (raiseGuardrailErrors && result.executionFailed) {

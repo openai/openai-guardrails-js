@@ -148,6 +148,13 @@ If a transform produces a `Set` or an array with extra named fields, JSON
 can drop data. Output checks stop the run even in reporting mode. Convert to
 those types after the run.
 
+[Secret Keys](/ref/checks/secret_keys/) also inspects each distinct string
+value separately. This preserves token boundaries and custom patterns that
+match an entire value. For outputs with a `response` or `finalOutput` field,
+the whole-object check uses indented JSON to separate tokens. To bound local
+regex work, more than 128 distinct string values stop the run, even in
+reporting mode. Split larger results before this check.
+
 ## Function tools
 
 Enabling [Prompt Injection Detection](/ref/checks/prompt_injection_detection/)

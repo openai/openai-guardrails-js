@@ -481,6 +481,54 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each(['response', 'finalOutput', 'nested'])(
+    'checks Secret Keys patterns against the complete %s value',
+    async (key) => {
+      const nested = key === 'nested';
+      const outputType = nested
+        ? z.object({ response: z.string(), n: z.array(z.string()) })
+        : z.object({ [key]: z.string() });
+      const output = (text: string) => (nested ? { response: 'ok', n: [text] } : { [key]: text });
+      const model = new ScriptedModel([
+        [assistantMessage(JSON.stringify(output('pin-aaaa')))],
+        [assistantMessage(JSON.stringify(output('ok')))],
+      ]);
+      const agent = await createAgent(
+        {
+          output: {
+            guardrails: [{ name: 'Secret Keys', config: { custom_regex: ['^pin-[a-z]{4}$'] } }],
+          },
+        },
+        { model, outputType },
+        false
+      );
+      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      await expect(runner.run(agent, 'Question')).resolves.toMatchObject({
+        finalOutput: output('ok'),
+      });
+      model.assertComplete();
+    }
+  );
+
+  it('bounds Secret Keys checks by distinct structured values', async () => {
+    const outputType = z.object({ response: z.string(), n: z.array(z.string()) });
+    const n = Array.from({ length: 128 }, (_, i) => String(i));
+    const model = new ScriptedModel([
+      [assistantMessage(JSON.stringify({ response: 'extra', n }))],
+      [assistantMessage(JSON.stringify({ response: '0', n }))],
+    ]);
+    const agent = await createAgent(
+      { output: { guardrails: [{ name: 'Secret Keys', config: {} }] } },
+      { model, outputType },
+      false
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    await expect(runner.run(agent, 'Question')).resolves.toMatchObject({
+      finalOutput: { response: '0', n },
+    });
+    model.assertComplete();
+  });
+
   it.each(['response', 'finalOutput'])(
     'checks siblings of %s and preserves safe structured output',
     async (field) => {
