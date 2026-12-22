@@ -78,7 +78,7 @@
       "@hono/node-server": "^1.19.17"
     },
     "vitepress": {
-      "vite": "^6.4.3"
+      "vite": "^6.4.6"
     }
   }
 }
