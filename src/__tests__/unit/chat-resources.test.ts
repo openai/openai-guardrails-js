@@ -48,7 +48,7 @@ const baseClientMock = () => {
       .mockImplementation((payload) =>
         typeof payload === 'string' ? normalizedString : normalizedMessages
       ),
-    loadConversationHistoryFromPreviousResponse: vi.fn().mockResolvedValue([]),
+    guardrails: { pre_flight: [], input: [], output: [] },
   };
 };
 
@@ -139,7 +139,6 @@ describe('Responses resource', () => {
       model: 'gpt-4o',
     });
 
-    expect(client.loadConversationHistoryFromPreviousResponse).toHaveBeenCalledWith(undefined);
     expect(client.extractLatestUserTextMessage).not.toHaveBeenCalled(); // string input path
     expect(client.runStageGuardrails).toHaveBeenNthCalledWith(
       1,

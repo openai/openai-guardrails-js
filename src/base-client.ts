@@ -6,6 +6,7 @@
  */
 
 import type { AzureOpenAI, OpenAI } from 'openai';
+import { loadResponseHistory } from './resources/responses/history';
 import { type ConfiguredGuardrail, type GuardrailBundle, instantiateGuardrails } from './runtime';
 import {
   aggregateTokenUsageFromInfos,
@@ -25,45 +26,6 @@ import {
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
-
-type UnknownFunction = (...args: unknown[]) => unknown;
-
-function toRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value === 'object' && value !== null) {
-    return value as Record<string, unknown>;
-  }
-  return null;
-}
-
-function getRecord(
-  record: Record<string, unknown> | null,
-  key: string
-): Record<string, unknown> | null {
-  if (!record) {
-    return null;
-  }
-  return toRecord(record[key]);
-}
-
-function getFunction(record: Record<string, unknown> | null, key: string): UnknownFunction | null {
-  if (!record) {
-    return null;
-  }
-  const candidate = record[key];
-  return typeof candidate === 'function' ? (candidate as UnknownFunction) : null;
-}
-
-interface AsyncIterableLike {
-  [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
-}
-
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const iterator = (value as AsyncIterableLike)[Symbol.asyncIterator];
-  return typeof iterator === 'function';
-}
 
 // Type alias for OpenAI response types
 export type OpenAIResponseType =
@@ -530,96 +492,7 @@ export abstract class GuardrailsBaseClient {
       return [];
     }
 
-    const items = await this.collectConversationItems(previousResponseId);
-    if (!items || items.length === 0) {
-      return [];
-    }
-
-    return this.normalizeConversationHistory(items);
-  }
-
-  private async collectConversationItems(previousResponseId: string): Promise<unknown[]> {
-    const items: unknown[] = [];
-
-    const clientRecord = toRecord(this._resourceClient);
-    const responsesRecord = getRecord(clientRecord, 'responses');
-    const conversationsRecord = getRecord(clientRecord, 'conversations');
-
-    let response: unknown;
-    const retrieve = getFunction(responsesRecord, 'retrieve');
-    if (retrieve) {
-      try {
-        response = await retrieve(previousResponseId);
-      } catch {
-        return items;
-      }
-    }
-
-    if (!response) {
-      return items;
-    }
-
-    const responseRecord = toRecord(response);
-    const conversation = responseRecord ? toRecord(responseRecord.conversation) : null;
-    const conversationIdValue = conversation?.id;
-    const conversationId = typeof conversationIdValue === 'string' ? conversationIdValue : null;
-    const conversationItems = conversation ? getRecord(conversationsRecord, 'items') : null;
-    const listConversationItems = getFunction(conversationItems, 'list');
-
-    if (conversationId && listConversationItems) {
-      try {
-        const pageResult = await listConversationItems(conversationId, {
-          order: 'asc',
-          limit: 100,
-        });
-        if (isAsyncIterable(pageResult)) {
-          for await (const entry of pageResult) {
-            items.push(entry);
-          }
-        } else {
-          const resultRecord = toRecord(pageResult);
-          const data = resultRecord?.data;
-          if (Array.isArray(data)) {
-            items.push(...data);
-          }
-        }
-      } catch {
-        // Ignore and fall back to input items
-      }
-    }
-
-    if (items.length === 0) {
-      const inputItemsRecord = responsesRecord ? getRecord(responsesRecord, 'inputItems') : null;
-      const listInputItems = getFunction(inputItemsRecord, 'list');
-
-      if (listInputItems) {
-        try {
-          const pageResult = await listInputItems(previousResponseId, { order: 'asc', limit: 100 });
-          if (isAsyncIterable(pageResult)) {
-            for await (const entry of pageResult) {
-              if (entry != null) {
-                items.push(entry);
-              }
-            }
-          } else {
-            const resultRecord = toRecord(pageResult);
-            const data = resultRecord?.data;
-            if (Array.isArray(data)) {
-              items.push(...data.filter((item) => item != null));
-            }
-          }
-        } catch {
-          // Ignore, items remain empty
-        }
-      }
-
-      const outputItems = responseRecord?.output;
-      if (Array.isArray(outputItems)) {
-        items.push(...outputItems.filter((item) => item != null));
-      }
-    }
-
-    return items;
+    return loadResponseHistory(this._resourceClient, { previous: previousResponseId });
   }
 
   protected async handleLlmResponse<T extends OpenAIResponseType>(
