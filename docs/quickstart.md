@@ -136,6 +136,8 @@ while (true) {
 
 ## Guardrail Execution Error Handling
 
+### Stopping on execution errors by default {#fail-secure-mode}
+
 The SDK now raises execution errors by default (`raiseGuardrailErrors = true`). A check can fail to run if its provider is unavailable or returns malformed JSON. Handle these errors when awaiting a request and when consuming a stream.
 
 - Chat Completions and Responses stop before model dispatch on preflight or input errors. Output errors reject a non-streaming request or interrupt a stream. Earlier chunks may already have reached the caller.
@@ -144,7 +146,7 @@ The SDK now raises execution errors by default (`raiseGuardrailErrors = true`). 
 
 Execution errors take priority over [tripwires](/tripwires/). For example, `Contains PII` rejects empty text. A tool-only reply with no assistant text can therefore raise an execution error even if its tool arguments trigger a tripwire.
 
-### Keeping the previous error policy
+### Keeping the previous error policy {#fail-safe-mode-default}
 
 Pass `false` explicitly only if the application can continue without a guardrail decision. The argument is third for both clients, fourth for `runGuardrails`, and fifth for `GuardrailAgent.create`. For `checkPlainText`, switch to `runGuardrails` if you need to inspect failures yourself.
 
