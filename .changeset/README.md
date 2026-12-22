@@ -64,8 +64,9 @@ Builds, installation, tests, lint, and packing run on a separate runner with
 read-only repository access and no release environment or OIDC token. The
 publish job has no checkout, install, package cache, or App credentials. It can
 read the same run's immutable artifact and request an npm OIDC token. It
-verifies the run, commit, archive digest, package name, version and publish
-configuration before publishing the tarball with scripts disabled. The build
+verifies the run, commit, archive digest and allowed file paths. The tarball
+must contain the exact package manifest checked by the planning job, including
+the package name, version and publish configuration. Publishing disables scripts. The build
 still determines the package contents. Protect build dependencies and review
 them as part of the release.
 

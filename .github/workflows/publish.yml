@@ -22,6 +22,7 @@ jobs:
     outputs:
       mode: ${{ steps.release.outputs.mode }}
       version: ${{ steps.release.outputs.version }}
+      manifest: ${{ steps.release.outputs.manifest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
@@ -33,7 +34,7 @@ jobs:
             echo 'mode=version' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          version=$(jq -er 'select(.name == "@openai/guardrails") | .version' package.json)
+          version=$(jq -er 'select(.name == "@openai/guardrails" and .publishConfig == {"access":"public"} and (has("tag") | not)) | .version' package.json)
           [[ "$version" =~ ^0\.[0-9]+\.[0-9]+$ ]]
           grep -Fxq "## $version" CHANGELOG.md
           status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@openai%2fguardrails/$version")
@@ -43,6 +44,7 @@ jobs:
             *) echo "Unexpected npm status $status" >&2; exit 1 ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "manifest=$(sha256sum package.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   validate:
     needs: plan
@@ -98,7 +100,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ needs.validate.outputs.artifact }}
           DIGEST: ${{ needs.validate.outputs.digest }}
-          VERSION: ${{ needs.plan.outputs.version }}
+          MANIFEST: ${{ needs.plan.outputs.manifest }}
         run: |
           [[ "$ARTIFACT" =~ ^[0-9]+$ && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
           path="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
@@ -111,29 +113,30 @@ jobs:
           # Use npm's own archive parser. Its extractor strips the first directory,
           # so another root or duplicate entry could replace a checked manifest.
           node --input-type=module - "$(realpath "$(command -v npm)")" <<'NODE'
-          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
           import { createRequire } from 'node:module';
           const npm = createRequire(process.argv[2]);
           const tar = createRequire(npm.resolve('pacote'))('tar');
           const paths = new Set();
+          const manifest = createHash('sha256');
           await tar.t({
             file: 'package.tgz',
             strict: true,
-            onReadEntry(entry) {
-              const parts = entry.path.split('/');
-              if (entry.type !== 'File' || parts.shift() !== 'package' || !parts.length ||
-                  parts.some(part => !/^[a-zA-Z0-9._@+-]+$/.test(part) || part === '.' || part === '..') ||
-                  paths.has(entry.path)) throw new Error('Unexpected package archive entry');
-              paths.add(entry.path);
+            onentry(entry) {
+              const path = entry.path;
+              const allowed = ['package/package.json', 'package/LICENSE', 'package/README.md'];
+              if (entry.type !== 'File' || paths.has(path) ||
+                  !(allowed.includes(path) || path.startsWith('package/dist/')) ||
+                  path.split('/').some(part => !/^[a-zA-Z0-9_@+-][a-zA-Z0-9._@+-]*$/.test(part))) {
+                throw new Error('Unexpected package archive entry');
+              }
+              paths.add(path);
+              if (path === 'package/package.json') entry.on('data', chunk => manifest.update(chunk));
             },
           });
-          assert(paths.has('package/package.json'));
-          const manifest = await npm('pacote').manifest('./package.tgz', {
-            fullMetadata: true, fullReadJson: true, ignoreScripts: true, offline: true,
-          });
-          assert.equal(manifest.name, '@openai/guardrails');
-          assert.equal(manifest.version, process.env.VERSION);
-          assert.deepEqual(manifest.publishConfig, { access: 'public' });
+          if (!paths.has('package/package.json') || manifest.digest('hex') !== process.env.MANIFEST) {
+            throw new Error('Package manifest differs from the protected commit');
+          }
           NODE
       - name: Publish with npm trusted publishing
         run: npm publish ./package.tgz --ignore-scripts --provenance --access public --registry=https://registry.npmjs.org

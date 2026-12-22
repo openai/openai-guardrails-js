@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,14 @@ describe('release boundaries', () => {
     expect(plan.permissions).toEqual({ contents: 'read' });
     expect(plan.environment).toBeUndefined();
     expect(plan.steps[1].run).toContain('mode=version');
+    for (const check of [
+      '@openai/guardrails',
+      '.publishConfig',
+      'has("tag") | not',
+      'sha256sum package.json',
+    ]) {
+      expect(plan.steps[1].run).toContain(check);
+    }
     expect(plan.steps[1].run).toContain("404) echo 'mode=publish'");
     expect(plan.steps[1].run).toContain("200) echo 'mode=skip'");
     expect(workflow).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|create-github-app-token/);
@@ -59,15 +68,14 @@ describe('release boundaries', () => {
     expect(verify.env).toMatchObject({
       ARTIFACT: `\${{ needs.validate.outputs.artifact }}`,
       DIGEST: `\${{ needs.validate.outputs.digest }}`,
-      VERSION: `\${{ needs.plan.outputs.version }}`,
+      MANIFEST: `\${{ needs.plan.outputs.manifest }}`,
     });
     for (const check of [
       'GITHUB_RUN_ID',
       'GITHUB_SHA',
       'sha256sum --check',
-      '@openai/guardrails',
-      'manifest.version, process.env.VERSION',
-      '.publishConfig',
+      'manifest.digest',
+      'process.env.MANIFEST',
     ])
       expect(verify.run).toContain(check);
     expect(upload.run).toBe(
@@ -106,7 +114,7 @@ describe('release boundaries', () => {
   });
 });
 
-it('rejects a second manifest even when npm would strip its directory prefix', () => {
+it('requires the exact protected manifest and canonical archive entries', () => {
   const directory = mkdtempSync(join(tmpdir(), 'publish-verify-'));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   for (const name of ['package', 'other']) {
@@ -124,6 +132,8 @@ it('rejects a second manifest even when npm would strip its directory prefix', (
     );
   }
   const verify = publish.steps[1].run.split("<<'NODE'\n")[1].split('\nNODE')[0];
+  const manifestPath = join(directory, 'package/package.json');
+  const digest = createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
   function check(paths: string[]) {
     const pack = spawnSync('tar', ['-czf', 'package.tgz', ...paths], { cwd: directory });
     expect(pack.status).toBe(0);
@@ -134,7 +144,7 @@ it('rejects a second manifest even when npm would strip its directory prefix', (
         cwd: directory,
         input: verify,
         encoding: 'utf8',
-        env: { ...process.env, VERSION: '0.3.0' },
+        env: { ...process.env, MANIFEST: digest },
       }
     );
   }
@@ -143,4 +153,16 @@ it('rejects a second manifest even when npm would strip its directory prefix', (
   const duplicate = check(['package/package.json', 'other/package.json']);
   expect(duplicate.status).not.toBe(0);
   expect(duplicate.stderr).toContain('Unexpected package archive entry');
+
+  mkdirSync(join(directory, 'package/.git'));
+  writeFileSync(join(directory, 'package/.git/HEAD'), 'ref: refs/heads/fixture');
+  const hidden = check(['package/package.json', 'package/.git/HEAD']);
+  expect(hidden.status).not.toBe(0);
+  expect(hidden.stderr).toContain('Unexpected package archive entry');
+
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, tag: 'alternate' }));
+  const changed = check(['package/package.json']);
+  expect(changed.status).not.toBe(0);
+  expect(changed.stderr).toContain('Package manifest differs');
 });
