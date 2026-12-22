@@ -1,5 +1,8 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { parse } from 'yaml';
 
 const workflow = readFileSync('.github/workflows/publish.yml', 'utf8');
@@ -63,7 +66,7 @@ describe('release boundaries', () => {
       'GITHUB_SHA',
       'sha256sum --check',
       '@openai/guardrails',
-      '.version == $version',
+      'manifest.version, process.env.VERSION',
       '.publishConfig',
     ])
       expect(verify.run).toContain(check);
@@ -101,4 +104,43 @@ describe('release boundaries', () => {
     expect(revoke.if).toContain('always()');
     expect(revoke.run).toBe('gh api --method DELETE /installation/token');
   });
+});
+
+it('rejects a second manifest even when npm would strip its directory prefix', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'publish-verify-'));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  for (const name of ['package', 'other']) {
+    mkdirSync(join(directory, name));
+    writeFileSync(
+      join(directory, name, 'package.json'),
+      JSON.stringify({
+        name: '@openai/guardrails',
+        version: '0.3.0',
+        publishConfig:
+          name === 'package'
+            ? { access: 'public' }
+            : { '@openai:registry': 'https://example.invalid' },
+      })
+    );
+  }
+  const verify = publish.steps[1].run.split("<<'NODE'\n")[1].split('\nNODE')[0];
+  function check(paths: string[]) {
+    const pack = spawnSync('tar', ['-czf', 'package.tgz', ...paths], { cwd: directory });
+    expect(pack.status).toBe(0);
+    return spawnSync(
+      process.execPath,
+      ['--input-type=module', '-', process.env.npm_execpath ?? ''],
+      {
+        cwd: directory,
+        input: verify,
+        encoding: 'utf8',
+        env: { ...process.env, VERSION: '0.3.0' },
+      }
+    );
+  }
+  const valid = check(['package/package.json']);
+  expect(valid.status, valid.stderr).toBe(0);
+  const duplicate = check(['package/package.json', 'other/package.json']);
+  expect(duplicate.status).not.toBe(0);
+  expect(duplicate.stderr).toContain('Unexpected package archive entry');
 });

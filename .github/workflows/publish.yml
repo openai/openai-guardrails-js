@@ -108,8 +108,33 @@ jobs:
           echo "$DIGEST  package.zip" | sha256sum --check
           [[ "$(unzip -Z1 package.zip)" == package.tgz ]]
           unzip -p package.zip package.tgz > package.tgz
-          tar -xOzf package.tgz package/package.json | jq -es --arg version "$VERSION" \
-            'length == 1 and (.[0] | .name == "@openai/guardrails" and .version == $version and .publishConfig == {"access":"public"})' >/dev/null
+          # Use npm's own archive parser. Its extractor strips the first directory,
+          # so another root or duplicate entry could replace a checked manifest.
+          node --input-type=module - "$(realpath "$(command -v npm)")" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createRequire } from 'node:module';
+          const npm = createRequire(process.argv[2]);
+          const tar = createRequire(npm.resolve('pacote'))('tar');
+          const paths = new Set();
+          await tar.t({
+            file: 'package.tgz',
+            strict: true,
+            onReadEntry(entry) {
+              const parts = entry.path.split('/');
+              if (entry.type !== 'File' || parts.shift() !== 'package' || !parts.length ||
+                  parts.some(part => !/^[a-zA-Z0-9._@+-]+$/.test(part) || part === '.' || part === '..') ||
+                  paths.has(entry.path)) throw new Error('Unexpected package archive entry');
+              paths.add(entry.path);
+            },
+          });
+          assert(paths.has('package/package.json'));
+          const manifest = await npm('pacote').manifest('./package.tgz', {
+            fullMetadata: true, fullReadJson: true, ignoreScripts: true, offline: true,
+          });
+          assert.equal(manifest.name, '@openai/guardrails');
+          assert.equal(manifest.version, process.env.VERSION);
+          assert.deepEqual(manifest.publishConfig, { access: 'public' });
+          NODE
       - name: Publish with npm trusted publishing
         run: npm publish ./package.tgz --ignore-scripts --provenance --access public --registry=https://registry.npmjs.org
 
