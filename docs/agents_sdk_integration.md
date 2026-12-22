@@ -118,10 +118,11 @@ in any supplied user turn, including session history, `GuardrailAgent` raises
 `InputGuardrailTripwireTriggered` even with `block: false`. A custom preflight
 check that returns a different `checked_text` also stops dispatch. To continue,
 redact the affected messages and start a new run with clean history.
-`RunState.addInput()` leaves the rejected message in place. A run with
-preflight checks stops if the first turn's user text differs from the
-expected text after SDK compaction. PII preflight still checks supplied
-user text before the compaction boundary. For automatic preflight masking, use the
+`RunState.addInput()` leaves the rejected message in place. Preflight
+allows the exact user text originally checked or the exact text after the
+last SDK compaction item. Runs using `previousResponseId` or `conversationId`
+can retain the full input. PII preflight still checks supplied user text
+before the compaction boundary. For automatic preflight masking, use the
 [Chat Completions or Responses wrappers](/ref/checks/pii/).
 
 The Chat Completions and Responses adapters can forward an SDK `UnknownItem`
@@ -140,7 +141,9 @@ For structured agent outputs, checks receive the entire JSON object, including
 fields alongside `response` or `finalOutput`. If the JSON contains escapes, text
 checks can run again on the decoded text. This may add a judge request for an
 LLM check. Plain string outputs stay strings. The SDK returns the original
-typed result after checks pass. Keep schema transforms JSON-compatible.
+typed result after checks pass. Checks read the enumerable JSON fields of
+the transformed result before any custom `toJSON` methods can hide them.
+Keep schema transforms JSON-compatible.
 If a transform produces a non-JSON value such as a `Set`, output checks stop
 the run even in reporting mode. Convert to those types after the run.
 
@@ -166,8 +169,9 @@ execution and send its result directly to the model. The detector disables
 that fallback for malformed JSON arguments, denied approvals and input
 guardrail rejections. Handle the resulting `ToolCallError` in your
 application. Fallbacks returned during tool execution still go through
-output checks. For SDK text outputs, checks read the `text` property of
-each item, including values exposed by getters.
+output checks. For SDK text outputs, checks read each item's `text` property
+directly, even with a getter or custom `toJSON` method. Tools with
+`outputSchema` use the full JSON representation sent to the model.
 
 The SDK invokes plain object methods through a guarded view that forwards
 property reads and writes to the configured tool. If a custom method relies

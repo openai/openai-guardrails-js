@@ -495,7 +495,9 @@ function resolveOutputText(agentOutput: unknown): string | undefined {
   // replace a sibling such as a Set with {} and hide its text from checks.
   try {
     if (!jsonOutput.safeParse(agentOutput).success) return undefined;
-    return JSON.stringify(agentOutput);
+    // Snapshot the original enumerable fields, including "__proto__". The
+    // clone omits non-enumerable toJSON methods that could hide siblings.
+    return JSON.stringify(structuredClone(agentOutput));
   } catch {
     return undefined;
   }
@@ -659,19 +661,18 @@ function blockedRewrite(guardrail: ConfiguredGuardrail) {
 // verify the prepared first turn, since RunState.addInput() only checks the
 // pending input and can leave a rejected original message in the transcript.
 function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
-  const checked = new WeakMap<object, string[]>();
+  const checked = new WeakMap<object, string[][]>();
   const execute = preflight.execute;
   preflight.execute = async (args) => {
-    // The SDK trims the prefix through the last compaction boundary after
-    // preflight. Only adjust the expected turn, never the input being checked.
-    let expected = args.input;
-    if (Array.isArray(expected)) {
-      const boundary = expected.map((item) => item.type).lastIndexOf('compaction');
-      if (boundary >= 0) expected = expected.slice(boundary + 1);
+    // Server-managed conversations retain the full input. The local SDK
+    // trims it at the last compaction item. Only these exact turns may pass.
+    const expected = [preflightUserTexts(args.input)];
+    if (Array.isArray(args.input)) {
+      const boundary = args.input.map((item) => item.type).lastIndexOf('compaction');
+      if (boundary >= 0) expected.push(preflightUserTexts(args.input.slice(boundary + 1)));
     }
-    const texts = preflightUserTexts(expected);
     const result = await execute(args);
-    if (!result.tripwireTriggered) checked.set(getConversationContext() ?? args.context, texts);
+    if (!result.tripwireTriggered) checked.set(getConversationContext() ?? args.context, expected);
     return result;
   };
   agent.on('agent_start', (context, _agent, input) => {
@@ -684,8 +685,10 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
     const texts = input && preflightUserTexts(input);
     if (
       !texts ||
-      texts.length !== previous.length ||
-      texts.some((text, i) => text !== previous[i])
+      !previous.some(
+        (expected) =>
+          texts.length === expected.length && texts.every((text, i) => text === expected[i])
+      )
     ) {
       throw new Error(
         'GuardrailAgent cannot replay unchecked user text. Redact the input and start a new run.'
@@ -752,7 +755,11 @@ function toolOutputText(output: unknown): string | null {
       'text' in item
     ) {
       const text = item.text;
-      if (typeof text === 'string') return { ...item, type: 'text', text };
+      if (typeof text === 'string') {
+        const value = { ...item, type: 'text', text };
+        if ('toJSON' in value && typeof value.toJSON === 'function') delete value.toJSON;
+        return value;
+      }
     }
     return item;
   }
@@ -854,7 +861,6 @@ function guardFunctionTools(
 
   const name = 'Prompt Injection Detection';
   const input = { type: 'tool_input', name, run } as const;
-  const output = { type: 'tool_output', name, run } as const;
   function requireFunctionTool(tool: Tool) {
     if (tool.type !== 'function') {
       throw new Error(
@@ -886,6 +892,14 @@ function guardFunctionTools(
     rejectToolOverrides();
     return candidates.map((candidate) => {
       const tool = requireFunctionTool(candidate);
+      // Schema tools send the complete JSON representation even if the
+      // object has the same shape as SDK ToolOutputText.
+      const output = {
+        type: 'tool_output',
+        name,
+        run: (data: ToolOutputGuardrailData) =>
+          run(tool.outputSchema ? { ...data, output: JSON.stringify(data.output) } : data),
+      } as const;
       // rejectContent skips the remaining hooks. An input rejection also
       // skips execution and all output hooks, so include the call itself.
       async function checkReplacement(

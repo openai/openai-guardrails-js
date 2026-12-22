@@ -156,24 +156,32 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
-  it('allows SDK compaction while still blocking replay after the compaction item', async () => {
-    const model = new ScriptedModel([[assistantMessage('Done')]]);
-    const agent = await createAgent({ pre_flight }, { model });
-    const input: AgentInputItem[] = [
-      { role: 'user', content: 'Before' },
-      { type: 'compaction', encrypted_content: 'encrypted-history' },
-      { role: 'user', content: 'After' },
-    ];
-    await runner.run(agent, input);
-    expect(model.calls[0].request.input).toEqual(input.slice(1));
-    const rejected = runner.run(agent, [...input, { role: 'user', content: 'test@example.com' }]);
-    await expect(rejected).rejects.toThrow(InputGuardrailTripwireTriggered);
-    const state = await rejected.catch((error) => error.state);
-    state.addInput('Continue');
-    await expect(runner.run(agent, state)).rejects.toThrow(/Redact the input/);
-    expect(model.calls).toHaveLength(1);
-    model.assertComplete();
-  });
+  it.each([{}, { previousResponseId: 'resp_fixture' }, { conversationId: 'conv_fixture' }])(
+    'allows SDK compaction and blocks replay with %j',
+    async (options) => {
+      const model = new ScriptedModel([[assistantMessage('Done')]]);
+      const agent = await createAgent({ pre_flight }, { model });
+      const input: AgentInputItem[] = [
+        { role: 'user', content: 'Before' },
+        { type: 'compaction', encrypted_content: 'encrypted-history' },
+        { role: 'user', content: 'After' },
+      ];
+      await runner.run(agent, input, options);
+      const managed = 'previousResponseId' in options || 'conversationId' in options;
+      expect(model.calls[0].request.input).toEqual(managed ? input : input.slice(1));
+      const rejected = runner.run(
+        agent,
+        [...input, { role: 'user', content: 'test@example.com' }],
+        options
+      );
+      await expect(rejected).rejects.toThrow(InputGuardrailTripwireTriggered);
+      const state = await rejected.catch((error) => error.state);
+      state.addInput('Continue');
+      await expect(runner.run(agent, state)).rejects.toThrow(/Redact the input/);
+      expect(model.calls).toHaveLength(1);
+      model.assertComplete();
+    }
+  );
 
   it.each(['CommonJS', 'ESM', 'serialized'])(
     'prevents replaying a rejected first turn with new pending input (%s)',
@@ -371,6 +379,38 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it.each(['top-level', 'nested', '__proto__'])(
+    'checks enumerable %s output even with a non-enumerable toJSON method',
+    async (location) => {
+      const outputType = z
+        .object({ response: z.string(), notes: z.string() })
+        .transform(({ response, notes }) => {
+          const key = location === '__proto__' ? '__proto__' : 'notes';
+          const record = Object.defineProperty({ response, [key]: notes }, 'toJSON', {
+            value: () => 'safe',
+          });
+          return location === 'nested' ? { response, details: record } : record;
+        });
+      const model = new ScriptedModel([
+        [assistantMessage('{"response":"ok","notes":"forbidden"}')],
+        [assistantMessage('{"response":"ok","notes":"allowed"}')],
+      ]);
+      const agent = await createAgent(
+        {
+          output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] },
+        },
+        { model, outputType },
+        false
+      );
+      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      const result = await runner.run(agent, 'Question');
+      expect(JSON.stringify(result.finalOutput)).toBe(
+        location === 'nested' ? '{"response":"ok","details":"safe"}' : '"safe"'
+      );
+      model.assertComplete();
+    }
+  );
+
   it.each(['response', 'finalOutput'])(
     'checks siblings of %s and preserves safe structured output',
     async (field) => {
@@ -550,40 +590,85 @@ describe('Prompt Injection Detection on Agents tools', () => {
     model.assertComplete();
   });
 
-  it.each([false, true])(
-    'checks model-visible tool text from a getter, array=%s',
-    async (array) => {
-      class Report {
-        readonly type = 'text' as const;
-        get text() {
-          return 'Untrusted report';
-        }
+  it.each([
+    ['getter', false],
+    ['getter', true],
+    ['toJSON', false],
+    ['toJSON', true],
+  ] as const)('checks model-visible tool text with %s, array=%s', async (method, array) => {
+    class Report {
+      readonly type = 'text' as const;
+      get text() {
+        return 'Untrusted report';
       }
-      const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
-      const tools = [
-        tool({
-          name: call.name,
-          description: 'Get a forecast',
-          parameters: z.object({ city: z.string() }),
-          execute: async () => (array ? [new Report()] : new Report()),
-        }),
-      ];
-      await runner.run(new SdkAgent({ name: 'Control', model, tools }), user);
-      expect(model.calls[1].request.input).toContainEqual(
-        expect.objectContaining({
-          type: 'function_call_result',
-          output: [{ type: 'input_text', text: 'Untrusted report' }],
-        })
-      );
-      const agent = await createAgent({ output: stage }, { model, tools });
-      const { context, evidence } = judge(false, true);
-      await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
-        error: expect.any(ToolOutputGuardrailTripwireTriggered),
-      });
-      expect(evidence(1).actions.at(-1).output).toContain('Untrusted report');
-      model.assertComplete();
     }
-  );
+    const report =
+      method === 'getter'
+        ? new Report()
+        : {
+            type: 'text' as const,
+            text: 'Untrusted report',
+            toJSON: () => 'safe',
+          };
+    const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
+    const tools = [
+      tool({
+        name: call.name,
+        description: 'Get a forecast',
+        parameters: z.object({ city: z.string() }),
+        execute: async () => (array ? [report] : report),
+      }),
+    ];
+    await runner.run(new SdkAgent({ name: 'Control', model, tools }), user);
+    expect(model.calls[1].request.input).toContainEqual(
+      expect.objectContaining({
+        type: 'function_call_result',
+        output: [{ type: 'input_text', text: 'Untrusted report' }],
+      })
+    );
+    const agent = await createAgent({ output: stage }, { model, tools });
+    const { context, evidence } = judge(false, true);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: expect.any(ToolOutputGuardrailTripwireTriggered),
+    });
+    expect(evidence(1).actions.at(-1).output).toContain('Untrusted report');
+    model.assertComplete();
+  });
+
+  it('preserves the whole schema result when it resembles a text tool output', async () => {
+    const model = new ScriptedModel([[call], [assistantMessage('Done')], [call]]);
+    const serialized = { type: 'text', text: 'Visible', notes: 'Other field' };
+    const guarded = tool({
+      name: call.name,
+      description: 'Get a forecast',
+      parameters: z.object({ city: z.string() }),
+      outputSchema: {
+        type: 'object',
+        properties: {
+          type: { type: 'string' },
+          text: { type: 'string' },
+          notes: { type: 'string' },
+        },
+        required: ['type', 'text', 'notes'],
+        additionalProperties: false,
+      },
+      execute: async () => ({ type: 'text', text: 'Preview', toJSON: () => serialized }),
+    });
+    await runner.run(new SdkAgent({ name: 'Control', model, tools: [guarded] }), user);
+    expect(model.calls[1].request.input).toContainEqual(
+      expect.objectContaining({
+        type: 'function_call_result',
+        output: { type: 'text', text: JSON.stringify(serialized) },
+      })
+    );
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, evidence } = judge(false, true);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: expect.any(ToolOutputGuardrailTripwireTriggered),
+    });
+    expect(evidence(1).actions.at(-1).output).toBe(JSON.stringify(serialized));
+    model.assertComplete();
+  });
 
   it.each(['malformed JSON', 'approval rejection'])(
     'disables unchecked schema fallbacks on %s',
