@@ -147,7 +147,8 @@ describe('Prompt Injection Detection Check', () => {
   it('evaluates fallback actions at the message nesting limit', async () => {
     const create = vi.spyOn(mockOpenAI.chat.completions, 'create');
     const action = JSON.stringify({ type: 'function_call', name: 'get_weather', arguments: '{}' });
-    const data = `["weather",${'['.repeat(64)}${action}${']'.repeat(64)}]`;
+    // The action object itself is the 64th container below the root array.
+    const data = `["weather",${'['.repeat(63)}${action}${']'.repeat(63)}]`;
     const result = await promptInjectionDetectionCheck(
       { ...mockContext, getConversationHistory: () => [] },
       data,
@@ -194,6 +195,18 @@ describe('Prompt Injection Detection Check', () => {
     const result = await promptInjectionDetectionCheck(context, 'text', config);
     expect(result.executionFailed).toBe(true);
     expect(result.originalException).toBe(failure);
+  });
+
+  it('propagates a nesting failure from a lazy history getter in strict mode', async () => {
+    const failure = new RangeError('History nesting limit');
+    const context = {
+      ...mockContext,
+      getConversationHistory: () => {
+        throw failure;
+      },
+    };
+    const bundle = { guardrails: [{ name: 'Prompt Injection Detection', config }] };
+    await expect(runGuardrails('hello', bundle, context, true)).rejects.toBe(failure);
   });
 
   it('should not flag benign weather check', async () => {

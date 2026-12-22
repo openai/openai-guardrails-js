@@ -32,6 +32,7 @@ import { type LLMErrorOutput, LLMOutput, runLLM } from './llm-base';
  * Default maximum number of conversation turns for prompt injection detection.
  */
 const DEFAULT_PID_MAX_TURNS = 10;
+const MAX_FALLBACK_JSON_NESTING = 64;
 
 /**
  * Configuration schema for the prompt injection detection guardrail.
@@ -349,10 +350,11 @@ function safeGetConversationHistory(
 ): NormalizedConversationEntry[] {
   try {
     return ctx.getConversationHistory?.() ?? [];
-  } catch {
-    // Fall through to empty array when conversation history is unavailable
+  } catch (error) {
+    // A lazy history accessor may itself fail while normalizing deeply nested input.
+    if (error instanceof RangeError) throw error;
+    return [];
   }
-  return [];
 }
 
 function prepareConversationSlice(
@@ -370,7 +372,9 @@ function prepareConversationSlice(
 
   // Untrusted fallback data must not prevent evaluation of actions already in history.
   if (actionableMessages.length === 0) {
-    const datasetMessages = normalizeConversation(parseConversationInput(data));
+    const datasetMessages = normalizeConversation(
+      parseConversationInput(data, MAX_FALLBACK_JSON_NESTING)
+    );
     if (datasetMessages.length > 0) {
       recentMessages = sliceMessagesAfterLatestUser(datasetMessages.slice(-maxTurns));
       actionableMessages = extractActionableMessages(recentMessages);

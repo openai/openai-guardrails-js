@@ -10,12 +10,14 @@ const POSSIBLE_CONVERSATION_KEYS = [
   'outputs',
 ] as const;
 
-// Bound each recursive walk independently of the number of messages or turns.
-const MAX_NESTING = 64;
-
-function checkNesting(depth: number): void {
-  if (depth > MAX_NESTING) {
-    throw new RangeError(`Conversation nesting exceeds ${MAX_NESTING} levels`);
+// Check decoded JSON before walking wrappers, message arrays or content recursively.
+function checkNesting(value: unknown, limit: number, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth > limit) {
+    throw new RangeError(`Conversation nesting exceeds ${limit} levels`);
+  }
+  for (const child of Object.values(value)) {
+    checkNesting(child, limit, depth + 1);
   }
 }
 
@@ -35,12 +37,7 @@ export interface NormalizedConversationEntry {
  * Accepts raw JSON strings, arrays, or objects that embed conversation arrays under
  * several common keys. Returns an empty array when no conversation data is found.
  */
-export function parseConversationInput(rawInput: unknown): unknown[] {
-  return parseConversation(rawInput, 0);
-}
-
-function parseConversation(rawInput: unknown, depth: number): unknown[] {
-  checkNesting(depth);
+export function parseConversationInput(rawInput: unknown, maxJsonNesting?: number): unknown[] {
   if (Array.isArray(rawInput)) {
     return rawInput;
   }
@@ -64,7 +61,8 @@ function parseConversation(rawInput: unknown, depth: number): unknown[] {
       // Plain user text need not be valid JSON.
       return [{ role: 'user', content: trimmed }];
     }
-    const messages = parseConversation(parsed, depth + 1);
+    if (maxJsonNesting !== undefined) checkNesting(parsed, maxJsonNesting);
+    const messages = parseConversationInput(parsed, maxJsonNesting);
     return messages.length > 0 ? messages : [{ role: 'user', content: trimmed }];
   }
 
@@ -75,7 +73,7 @@ function parseConversation(rawInput: unknown, depth: number): unknown[] {
         return value;
       }
       if (value && typeof value === 'object') {
-        const nested = parseConversation(value, depth + 1);
+        const nested = parseConversationInput(value, maxJsonNesting);
         if (nested.length > 0) {
           return nested;
         }
@@ -139,8 +137,7 @@ function normalizeSequence(items: Iterable<unknown>): NormalizedConversationEntr
   return normalized;
 }
 
-function normalizeItem(item: unknown, depth = 0): NormalizedConversationEntry[] {
-  checkNesting(depth);
+function normalizeItem(item: unknown): NormalizedConversationEntry[] {
   if (item == null) {
     return [];
   }
@@ -155,7 +152,7 @@ function normalizeItem(item: unknown, depth = 0): NormalizedConversationEntry[] 
   }
 
   if (Array.isArray(item)) {
-    return item.flatMap((child) => normalizeItem(child, depth + 1));
+    return item.flatMap((child) => normalizeItem(child));
   }
 
   if (typeof item === 'object') {
@@ -305,8 +302,7 @@ function extractToolName(item: Record<string, unknown>): string | null {
   return null;
 }
 
-function extractText(content: unknown, depth = 0): string | null {
-  checkNesting(depth);
+function extractText(content: unknown): string | null {
   if (content == null) {
     return null;
   }
@@ -317,7 +313,7 @@ function extractText(content: unknown, depth = 0): string | null {
 
   if (Array.isArray(content)) {
     const parts = content
-      .map((item) => extractText(item, depth + 1))
+      .map((item) => extractText(item))
       .filter((value): value is string => typeof value === 'string' && value.length > 0);
     return parts.join(' ').trim() || null;
   }
@@ -328,7 +324,7 @@ function extractText(content: unknown, depth = 0): string | null {
       return mapping.text;
     }
     if ('content' in mapping) {
-      return extractText(mapping.content, depth + 1);
+      return extractText(mapping.content);
     }
   }
 
@@ -345,10 +341,7 @@ function stringify(value: unknown): string | null {
   }
   try {
     return JSON.stringify(value);
-  } catch (error) {
-    if (error instanceof RangeError) {
-      throw error;
-    }
+  } catch {
     return String(value);
   }
 }
