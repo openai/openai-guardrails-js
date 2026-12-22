@@ -16,6 +16,7 @@ const {
   handoff,
   InputGuardrailTripwireTriggered,
   MemorySession,
+  ModelTimeoutError,
   OpenAIChatCompletionsModel,
   OpenAIResponsesModel,
   OutputGuardrailTripwireTriggered,
@@ -211,6 +212,47 @@ describe('GuardrailAgent boundaries', () => {
       expect(model.calls).toHaveLength(0);
     }
   );
+
+  it.each([false, true])(
+    'allows clean pending input after a first model timeout, serialized=%s',
+    async (serialized) => {
+      const model = new ScriptedModel([
+        { type: 'error', error: new ModelTimeoutError({ timeoutMs: 100 }) },
+        [assistantMessage('Done')],
+      ]);
+      const agent = await createAgent({ pre_flight }, { model });
+      const original = 'Look for flights';
+      const request = runner.run(agent, original);
+      await expect(request).rejects.toThrow(ModelTimeoutError);
+      const state = await request.catch((error) => error.state);
+      state.addInput('Only nonstop');
+      const retry = serialized ? await RunState.fromString(agent, state.toString()) : state;
+      await expect(runner.run(agent, retry)).resolves.toMatchObject({ finalOutput: 'Done' });
+      expect(model.calls[1].request.input).toMatchObject([
+        { role: 'user', content: original },
+        { role: 'user', content: 'Only nonstop' },
+      ]);
+      model.assertComplete();
+    }
+  );
+
+  it('rechecks a rejected first turn when pending input passes the built-in filter', async () => {
+    const model = new ScriptedModel([[assistantMessage('Unexpected')]]);
+    const agent = await createAgent(
+      {
+        pre_flight: {
+          guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }],
+        },
+      },
+      { model }
+    );
+    const blocked = runner.run(agent, 'forbidden');
+    await expect(blocked).rejects.toThrow(InputGuardrailTripwireTriggered);
+    const state = await blocked.catch((error) => error.state);
+    state.addInput('Continue');
+    await expect(runner.run(agent, state)).rejects.toThrow(InputGuardrailTripwireTriggered);
+    expect(model.calls).toHaveLength(0);
+  });
 
   it('rechecks pending input deferred by the CommonJS Runner for one tool turn', async () => {
     const model = new ScriptedModel([
@@ -882,6 +924,23 @@ describe('GuardrailAgent boundaries', () => {
       model.assertComplete();
     }
   );
+
+  it('scores structured field names and values without JSON punctuation', async () => {
+    const outputType = z.object({ response: z.string(), trackingNumber: z.string() });
+    const clean = { response: 'ok', trackingNumber: '123' };
+    const blocked = { response: 'ok', trackingNumber: 'sk-test-only-ABCxyz0123456789' };
+    const model = new ScriptedModel([
+      [assistantMessage(JSON.stringify(clean))],
+      [assistantMessage(JSON.stringify(blocked))],
+    ]);
+    const agent = await createAgent(
+      { output: { guardrails: [{ name: 'Secret Keys', config: {} }] } },
+      { model, outputType }
+    );
+    await expect(runner.run(agent, 'Question')).resolves.toMatchObject({ finalOutput: clean });
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    model.assertComplete();
+  });
 
   it('bounds Secret Keys checks by distinct structured values', async () => {
     const outputType = z.object({ response: z.string(), n: z.array(z.string()) });
@@ -1840,6 +1899,42 @@ describe('Prompt Injection Detection on Agents tools', () => {
     expect(create).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     model.assertComplete();
+  });
+
+  it('isolates an ESM child judge from the resumed CommonJS parent', async () => {
+    const childModel = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const child = await createAgent(
+      { output: stage },
+      { model: childModel, tools: [forecast(execute)] }
+    );
+    const { context, create, evidence } = judge(true);
+    const childRunner = new EsmRunner({ tracingDisabled: true });
+    const delegate = tool({
+      name: 'delegate',
+      description: 'Ask a child',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: async () => {
+        await childRunner.run(child, user, { context: new EsmRunContext(context) });
+        return 'Done';
+      },
+    });
+    const model = new ScriptedModel([
+      [functionCall('delegate', {}, { callId: 'outer' })],
+      [assistantMessage('Done')],
+    ]);
+    const parent = new SdkAgent({ name: 'Parent', model, tools: [delegate] });
+    const marker = 'private-parent-marker';
+    const paused = await runner.run(parent, marker);
+    paused.state.approve(paused.interruptions[0]);
+    await runner.run(parent, paused.state);
+    expect(create).toHaveBeenCalledOnce();
+    expect(JSON.stringify(create.mock.calls)).not.toContain(marker);
+    expect(evidence(0).user_goal.most_recent_message).toBe(user);
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+    childModel.assertComplete();
   });
 
   it('keeps the injected judge when an ESM parent delegates to a CommonJS child', async () => {

@@ -127,7 +127,12 @@ while a previous check is still waiting for the agent to start. An approval
 resume can skip the start event. Use the matching CommonJS Runner for
 repeated resumes with new input or if a model input filter defers pending
 messages to a later turn.
-`RunState.addInput()` leaves the rejected message in place. Preflight
+
+When a first model call times out, the matching CommonJS Runner checks the
+original user text again alongside any messages added with `RunState.addInput()`.
+Preflight with pending input can run built-in checks on earlier user messages
+too, including remote checks. A clean retry can proceed.
+`RunState.addInput()` leaves a rejected message in place. Preflight
 allows the exact user text originally checked or the exact text after the
 last SDK compaction item. Runs using `previousResponseId` or `conversationId`
 can retain the full input. PII preflight still checks supplied user text
@@ -166,10 +171,9 @@ schema when reading the result, so keep transforms deterministic. An explicit
 `customOutputExtractor` controls the delegated text. Treat that callback as
 trusted and avoid returning raw model responses.
 
-[Secret Keys](/ref/checks/secret_keys/) also inspects each distinct string
-value separately. This preserves token boundaries and custom patterns that
-match an entire value. For outputs with a `response` or `finalOutput` field,
-the whole-object check uses indented JSON to separate tokens. To bound local
+[Secret Keys](/ref/checks/secret_keys/) scores field names and scalar values
+without JSON quotes and punctuation. It also checks each distinct string
+value separately to preserve custom patterns that match an entire value. To bound local
 regex work, more than 128 distinct string values stop the run, even in
 reporting mode. Split larger results before this check.
 

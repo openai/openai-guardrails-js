@@ -42,7 +42,8 @@ type ConversationSession = {
 
 interface AgentConversationContext {
   session: ConversationSession | null;
-  resumedState?: { history: AgentInputItem[] };
+  ownsContext: (context: unknown) => boolean;
+  resumedState?: { history: AgentInputItem[]; pendingInput: AgentInputItem[] };
   fallbackConversation: NormalizedConversationEntry[] | null;
   cachedConversation: NormalizedConversationEntry[] | null;
 }
@@ -71,24 +72,19 @@ function runWithConversationContext<T>(context: AgentConversationContext, fn: ()
   }
 }
 
-function getConversationContext(): AgentConversationContext | null {
-  if (asyncConversationStorage) {
-    return asyncConversationStorage.getStore() ?? null;
-  }
-  return fallbackConversationContext;
+function getConversationContext(agentContext: unknown): AgentConversationContext | null {
+  const run = asyncConversationStorage
+    ? asyncConversationStorage.getStore()
+    : fallbackConversationContext;
+  // A nested ESM Runner can inherit the parent async store without going
+  // through the CommonJS patch. Never read or update that parent's history.
+  return run?.ownsContext(agentContext) ? run : null;
 }
 
 function cloneEntries(
   entries: NormalizedConversationEntry[] | null | undefined
 ): NormalizedConversationEntry[] {
   return entries ? entries.map((entry) => ({ ...entry })) : [];
-}
-
-function cacheConversation(conversation: NormalizedConversationEntry[]): void {
-  const context = getConversationContext();
-  if (context) {
-    context.cachedConversation = cloneEntries(conversation);
-  }
 }
 
 async function fetchSessionItems(
@@ -109,8 +105,9 @@ async function fetchSessionItems(
   return [];
 }
 
-async function loadAgentConversation(): Promise<NormalizedConversationEntry[]> {
-  const context = getConversationContext();
+async function loadAgentConversation(
+  context: AgentConversationContext | null
+): Promise<NormalizedConversationEntry[]> {
   if (!context) {
     return [];
   }
@@ -122,12 +119,12 @@ async function loadAgentConversation(): Promise<NormalizedConversationEntry[]> {
   const sessionItems = await fetchSessionItems(context.session);
   if (sessionItems.length > 0) {
     const normalized = normalizeAgentInput(sessionItems);
-    cacheConversation(normalized);
+    context.cachedConversation = cloneEntries(normalized);
     return cloneEntries(normalized);
   }
 
   if (context.fallbackConversation) {
-    cacheConversation(context.fallbackConversation);
+    context.cachedConversation = cloneEntries(context.fallbackConversation);
     return cloneEntries(context.fallbackConversation);
   }
 
@@ -154,13 +151,12 @@ function entriesEqual(
 }
 
 async function ensureConversationIncludes(
-  items: NormalizedConversationEntry[]
+  items: NormalizedConversationEntry[],
+  agentContext: unknown
 ): Promise<NormalizedConversationEntry[]> {
-  if (items.length === 0) {
-    return loadAgentConversation();
-  }
-
-  const base = await loadAgentConversation();
+  const context = getConversationContext(agentContext);
+  const base = await loadAgentConversation(context);
+  if (items.length === 0) return base;
   const baseLength = base.length;
   const itemsLength = items.length;
 
@@ -181,7 +177,7 @@ async function ensureConversationIncludes(
   }
 
   const merged = mergeConversationWithItems(base, items);
-  cacheConversation(merged);
+  if (context) context.cachedConversation = cloneEntries(merged);
   return merged;
 }
 
@@ -514,32 +510,27 @@ function resolveOutputText(agentOutput: unknown, secretFields?: Set<string>): st
     // Snapshot the original enumerable fields, including "__proto__". The
     // clone omits non-enumerable toJSON methods that could hide siblings.
     const snapshot = structuredClone(agentOutput);
-    // Compact JSON can look like one high-entropy token. Keep the original
-    // compact format where the check already received the complete object.
-    const space =
-      secretFields &&
-      snapshot &&
-      typeof snapshot === 'object' &&
-      ('response' in snapshot || 'finalOutput' in snapshot)
-        ? 1
-        : undefined;
-    return JSON.stringify(
-      snapshot,
-      function (key, value) {
-        // Zod skips __proto__ in records. Read that field from the snapshot
-        // since the replacer's value may already be the result of toJSON().
-        if (key === '__proto__') jsonOutput.parse(this[key]);
-        // Array serialization drops named fields such as RegExp match.input.
-        if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
-          throw new TypeError('Expected a JSON array without additional properties');
-        }
-        if (secretFields && typeof value === 'string' && secretFields.size <= MAX_SECRET_FIELDS) {
+    // Quotes and colons can push a normal identifier over the entropy
+    // threshold. Score original names and scalar values as separate tokens.
+    const tokens: string[] | undefined = secretFields ? [] : undefined;
+    const json = JSON.stringify(snapshot, function (key, value) {
+      // Zod skips __proto__ in records. Read that field from the snapshot
+      // since the replacer's value may already be the result of toJSON().
+      if (key === '__proto__') jsonOutput.parse(this[key]);
+      // Array serialization drops named fields such as RegExp match.input.
+      if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
+        throw new TypeError('Expected a JSON array without additional properties');
+      }
+      if (tokens && secretFields) {
+        if (key && !Array.isArray(this)) tokens.push(key);
+        if (value === null || typeof value !== 'object') tokens.push(String(value));
+        if (typeof value === 'string' && secretFields.size <= MAX_SECRET_FIELDS) {
           secretFields.add(value);
         }
-        return value;
-      },
-      space
-    );
+      }
+      return value;
+    });
+    return tokens ? tokens.join('\n') : json;
   } catch {
     return undefined;
   }
@@ -555,7 +546,7 @@ function ensureAgentRunnerPatch(): void {
   try {
     const agentsCore = require('@openai/agents');
     const { Runner } = agentsCore ?? {};
-    const { RunState } = agentsCore as typeof import('@openai/agents');
+    const { RunState, RunContext } = agentsCore as typeof import('@openai/agents');
 
     if (!Runner || typeof Runner.prototype?.run !== 'function') {
       agentRunnerPatched = true;
@@ -581,6 +572,10 @@ function ensureAgentRunnerPatch(): void {
 
       const context: AgentConversationContext = {
         session,
+        // RunState.usage is the public reference to its RunContext usage.
+        ownsContext: (candidate) =>
+          candidate instanceof RunContext &&
+          (!(input instanceof RunState) || candidate.usage === input.usage),
         ...(input instanceof RunState ? { resumedState: input } : {}),
         fallbackConversation: normalizedFallback,
         cachedConversation: normalizedFallback,
@@ -732,6 +727,15 @@ function blockedRewrite(guardrail: ConfiguredGuardrail) {
   };
 }
 
+// After a first model timeout the SDK checks only newly staged messages
+// but can dispatch the original turn too. Recheck both before admission.
+function preflightInput(args: InputGuardrailFunctionArgs) {
+  const state = getConversationContext(args.context)?.resumedState;
+  return state?.pendingInput.length && Array.isArray(args.input)
+    ? [...state.history, ...args.input]
+    : args.input;
+}
+
 // All blocking preflight checks receive the same input. Capture it once and
 // verify the prepared first turn, since RunState.addInput() only checks the
 // pending input and can leave a rejected original message in the transcript.
@@ -741,10 +745,11 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
   preflight.execute = async (args) => {
     // Server-managed conversations retain the full input. The local SDK
     // trims it at the last compaction item. Only these exact turns may pass.
-    const expected = [preflightUserTexts(args.input)];
-    if (Array.isArray(args.input)) {
-      const boundary = args.input.map((item) => item.type).lastIndexOf('compaction');
-      if (boundary >= 0) expected.push(preflightUserTexts(args.input.slice(boundary + 1)));
+    const input = preflightInput(args);
+    const expected = [preflightUserTexts(input)];
+    if (Array.isArray(input)) {
+      const boundary = input.map((item) => item.type).lastIndexOf('compaction');
+      if (boundary >= 0) expected.push(preflightUserTexts(input.slice(boundary + 1)));
     }
     const result = await execute(args);
     if (result.tripwireTriggered) return result;
@@ -752,7 +757,7 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
     // let a second preflight replace a check still awaiting agent_start.
     // The matching Runner identifies one run even when an input filter
     // defers pending input and the SDK checks it again on the next turn.
-    const run = getConversationContext();
+    const run = getConversationContext(args.context);
     const key = run ?? args.context;
     if (!run && checked.has(key)) {
       throw new Error(
@@ -763,7 +768,7 @@ function guardPreflightReplay(agent: Agent, preflight: InputGuardrail) {
     return result;
   };
   agent.on('agent_start', (context, _agent, input) => {
-    const key = getConversationContext() ?? context;
+    const key = getConversationContext(context) ?? context;
     const previous = checked.get(key);
     // Incoming handoffs emit agent_start without running this agent's input
     // guardrails. A first turn or a pending-input replay always runs them.
@@ -905,7 +910,7 @@ function guardFunctionTools(
     execute: async ({ context, input }) => {
       // Pending input on resume does not always emit agent_start.
       rejectInputTools(input);
-      if (!getConversationContext() && histories.has(context)) histories.set(context, null);
+      if (!getConversationContext(context) && histories.has(context)) histories.set(context, null);
       return { tripwireTriggered: false, outputInfo: {} };
     },
   });
@@ -913,7 +918,7 @@ function guardFunctionTools(
     rejectInputTools(input);
     // A reused ESM RunContext can belong to two runs, including a suspended
     // approval. Never replace a previous run's goal with the new run's input.
-    const run = getConversationContext();
+    const run = getConversationContext(context);
     histories.set(
       run ?? context,
       !run && histories.has(context) ? null : normalizeAgentInput(input)
@@ -928,7 +933,7 @@ function guardFunctionTools(
     includeCall = !('output' in data)
   ): Promise<ToolGuardrailFunctionOutput> {
     const { toolCall, context } = data;
-    const runContext = getConversationContext();
+    const runContext = getConversationContext(context);
     const key = runContext ?? context;
     // Resumes can run an approved tool before admitting new input, then
     // issue more calls without agent_start. Read only committed SDK history.
@@ -1130,7 +1135,8 @@ function createInputGuardrailsFromStage(
     name: `${stageName}: ${guardrail.definition.name || 'Unknown Guardrail'}`,
     ...(stageName === 'pre_flight' ? { runInParallel: false } : {}),
     execute: async (args: InputGuardrailFunctionArgs) => {
-      const { input, context: agentContext } = args;
+      const { context: agentContext } = args;
+      const input = stageName === 'pre_flight' ? preflightInput(args) : args.input;
 
       try {
         if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
@@ -1149,7 +1155,7 @@ function createInputGuardrailsFromStage(
         let conversationHistory: NormalizedConversationEntry[];
 
         if (guardrail.definition.metadata?.usesConversationHistory) {
-          conversationHistory = await ensureConversationIncludes(normalizedItems);
+          conversationHistory = await ensureConversationIncludes(normalizedItems, agentContext);
           ctxWithConversation = createConversationContext(guardContext, conversationHistory);
         } else {
           conversationHistory = normalizedItems;
@@ -1160,9 +1166,10 @@ function createInputGuardrailsFromStage(
 
         if (stageName === 'pre_flight') {
           const texts = new Set<string>();
-          // A resume can retain rejected pending messages and skip agent_start.
-          // Custom checks may return checked_text only for specific messages.
-          if (!builtInChecks.has(guardrail.definition.checkFn)) {
+          // A resume can retain a rejected turn alongside new pending input.
+          // Recheck those turns even for built-ins that usually see only the
+          // latest message. Custom checks can rewrite any supplied turn.
+          if (input !== args.input || !builtInChecks.has(guardrail.definition.checkFn)) {
             for (const item of normalizedItems) {
               const text = item.role === 'user' && item.content?.trim();
               if (text && text !== inputText) texts.add(text);
@@ -1247,7 +1254,10 @@ function createOutputGuardrailsFromStage(
         let ctxWithConversation: GuardrailLLMContext;
 
         if (guardrail.definition.metadata?.usesConversationHistory) {
-          const conversationHistory = await ensureConversationIncludes(normalizedItems);
+          const conversationHistory = await ensureConversationIncludes(
+            normalizedItems,
+            agentContext
+          );
           ctxWithConversation = createConversationContext(guardContext, conversationHistory);
         } else {
           ctxWithConversation = guardContext;
@@ -1259,6 +1269,7 @@ function createOutputGuardrailsFromStage(
         // literal "n" before the next word. Also check the text as consumed.
         if (
           typeof agentOutput !== 'string' &&
+          !secretFields &&
           !result.tripwireTriggered &&
           !result.executionFailed &&
           !guardrail.definition.metadata?.checksToolBatch &&
