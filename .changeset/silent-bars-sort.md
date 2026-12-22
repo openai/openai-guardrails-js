@@ -2,7 +2,7 @@
 "@openai/guardrails": minor
 ---
 
-GuardrailAgent now blocks preflight inputs that require masking. Redact user text before running the agent. Structured output checks inspect the complete JSON object and can run again on decoded text when it contains escapes. Apply non-JSON transformations after the run. Secret Keys also checks individual strings and stops structured results with more than 128 distinct string values.
+GuardrailAgent now blocks preflight inputs that require masking. Redact user text before running the agent. Structured output checks inspect the complete JSON object and can run again on decoded text when it contains escapes. Apply non-JSON transformations after the run. With output checks, structured `Agent.asTool()` results default to the transformed JSON value. Keep schema transforms deterministic and review custom extractors for raw data. Secret Keys also checks individual strings and stops structured results with more than 128 distinct string values.
 
 Use a fresh `RunContext` for each ESM run. Preflight stops overlapping checks on a shared context. Use the matching CommonJS Runner when deferring pending input with a filter. Custom preflight checks can run once per distinct user text, including pending messages on resume. Account for additional requests if your custom check calls a remote service.
 

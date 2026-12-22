@@ -622,6 +622,56 @@ describe('GuardrailAgent boundaries', () => {
     model.assertComplete();
   });
 
+  it.each([false, true])(
+    'delegates checked structured output, custom extractor=%s',
+    async (custom) => {
+      const outputType = z
+        .object({ response: z.string(), notes: z.string() })
+        .transform(({ response }) => ({ response }));
+      const lookup = tool({
+        name: 'lookup',
+        description: 'Look up a record',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute: async () => 'Answer',
+      });
+      const childModel = new ScriptedModel([
+        [functionCall('lookup', {}, { callId: 'nested' })],
+        [assistantMessage('{"response":"ok","notes":"forbidden"}')],
+      ]);
+      const child = await createAgent(
+        {
+          output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] },
+        },
+        { model: childModel, outputType, tools: [lookup] }
+      );
+      const helper = child.asTool({
+        toolName: 'helper',
+        ...(custom ? { customOutputExtractor: () => 'App result' } : {}),
+      });
+      const model = new ScriptedModel([
+        [functionCall('helper', { input: 'Question' }, { callId: 'call' })],
+        [assistantMessage('Done')],
+      ]);
+      const parent = new SdkAgent({ name: 'Parent', model, tools: [helper] });
+      const paused = await runner.run(parent, 'Question');
+      expect(paused.interruptions).toHaveLength(1);
+      expect(paused.interruptions[0].agent).toBe(child);
+      paused.state.approve(paused.interruptions[0]);
+      await runner.run(parent, paused.state);
+      const input = model.calls[1].request.input;
+      expect(JSON.stringify(input)).not.toContain('forbidden');
+      expect(input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_result',
+          output: { type: 'text', text: custom ? 'App result' : '{"response":"ok"}' },
+        })
+      );
+      model.assertComplete();
+      childModel.assertComplete();
+    }
+  );
+
   it('runs local output checks without credentials alongside a history-aware check', async () => {
     const model = new ScriptedModel([
       [assistantMessage('{"response":"ok","sibling":"forbidden"}')],

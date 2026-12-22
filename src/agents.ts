@@ -644,6 +644,7 @@ export class GuardrailAgent {
         }
       }
 
+      const checksOutput = outputGuardrails.length > 0;
       if (Array.isArray(userInputGuardrails)) inputGuardrails.push(...userInputGuardrails);
       if (Array.isArray(userOutputGuardrails)) outputGuardrails.push(...userOutputGuardrails);
 
@@ -657,6 +658,25 @@ export class GuardrailAgent {
         ...filteredAgentKwargs,
       });
       if (preflight) guardPreflightReplay(agent, preflight);
+      if (checksOutput) {
+        // The SDK otherwise prefers raw model text, including fields the
+        // schema stripped before output checks ran. Keep explicit extractors.
+        agent.asTool = new Proxy(agent.asTool, {
+          apply(asTool, receiver, [options]) {
+            if (
+              receiver.outputType === 'text' ||
+              typeof options.customOutputExtractor === 'function'
+            ) {
+              return Reflect.apply(asTool, receiver, [options]);
+            }
+            // Preserve inherited and non-enumerable settings such as needsApproval.
+            const guarded = Object.create(options, {
+              customOutputExtractor: { value: checkedToolOutput },
+            });
+            return Reflect.apply(asTool, receiver, [guarded]);
+          },
+        });
+      }
       if (toolChecks.size) {
         guardFunctionTools(agent, [...toolChecks.values()], raiseGuardrailErrors);
       }
@@ -671,6 +691,15 @@ export class GuardrailAgent {
       throw error;
     }
   }
+}
+
+function checkedToolOutput(result: { interruptions: unknown[]; finalOutput?: unknown }): string {
+  if (result.interruptions.length) return '';
+  const { finalOutput } = result;
+  if (finalOutput === undefined) return '';
+  const text = resolveOutputText(finalOutput);
+  if (text === undefined) throw new Error('Cannot delegate a non-JSON agent result.');
+  return typeof finalOutput === 'string' ? JSON.stringify(text) : text;
 }
 
 // Agents SDK input guardrails can stop a run but cannot replace its input.

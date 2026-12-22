@@ -159,6 +159,13 @@ If a transform produces a `Set` or an array with extra named fields, JSON
 can drop data. Output checks stop the run even in reporting mode. Convert to
 those types after the run.
 
+When a structured agent has output checks, `Agent.asTool()` defaults to the
+JSON representation of the transformed result. Fields discarded by the
+schema stay out of the parent agent's next request. The SDK can reapply the
+schema when reading the result, so keep transforms deterministic. An explicit
+`customOutputExtractor` controls the delegated text. Treat that callback as
+trusted and avoid returning raw model responses.
+
 [Secret Keys](/ref/checks/secret_keys/) also inspects each distinct string
 value separately. This preserves token boundaries and custom patterns that
 match an entire value. For outputs with a `response` or `finalOutput` field,
