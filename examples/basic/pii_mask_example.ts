@@ -23,7 +23,7 @@ import { type GuardrailResult, GuardrailsOpenAI, GuardrailTripwireTriggered } fr
 
 type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 
-const PIPELINE_CONFIG = {
+export const PIPELINE_CONFIG = {
   version: 1,
   pre_flight: {
     version: 1,
@@ -101,7 +101,7 @@ function logPiiInOutput(result: GuardrailResult): void {
   console.log('Entities :', formatEntitySummary(detected));
 }
 
-async function processInput(
+export async function processInput(
   client: GuardrailsOpenAI,
   userInput: string,
   conversation: ChatMessage[]
@@ -188,7 +188,9 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch((error) => {
-  console.error('Fatal error:', error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('Fatal error:', error);
+    process.exit(1);
+  });
+}

@@ -258,3 +258,35 @@ describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+it('logs and replays only the dispatched text in the PII masking example', async () => {
+  const { PIPELINE_CONFIG, processInput } = await import(
+    '../../../examples/basic/pii_mask_example'
+  );
+  const fetch = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) =>
+    String(url).endsWith('/moderations')
+      ? Response.json({ results: [{ categories: {} }] })
+      : completion('ok')
+  );
+  const client = await GuardrailsOpenAI.create(PIPELINE_CONFIG, { apiKey: 'test-key', fetch });
+  const conversation: Parameters<typeof processInput>[2] = [];
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const masked = '<PHONE_NUMBER> / x<PHONE_NUMBER>y';
+  try {
+    await processInput(client, '212-555-1234 / x212-555-1234y', conversation);
+    await processInput(client, 'follow up', conversation);
+    expect(log).toHaveBeenCalledWith('Sanitized:', masked);
+    expect(conversation[0]).toEqual({ role: 'user', content: masked });
+    const bodies = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies.map((body) => body.input ?? body.messages[0].content)).toEqual([
+      masked,
+      masked,
+      masked,
+      'follow up',
+      masked,
+    ]);
+    expect(JSON.stringify([log.mock.calls, conversation, bodies])).not.toContain('212-555-1234');
+  } finally {
+    log.mockRestore();
+  }
+});

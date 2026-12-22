@@ -53,7 +53,7 @@ Guardrails use a **pipeline configuration** with 1 to 3 stages:
 
 For Chat Completions and Responses, preflight and input checks finish before model dispatch, including when streaming. An unsuppressed tripwire in either stage prevents the model call. Input checks now add to request latency. Put remote checks in `input` if they must receive masked text, since checks within a single stage can run concurrently.
 
-Pass the body in the first argument to `create`. Request options can still supply headers, timeouts, retries and cancellation, but cannot override the checked body.
+Pass the body in the first argument to `create`. Use request options for timeouts, retries and cancellation. The client rejects request body overrides.
 
 ## Use as Drop-in Replacement
 
@@ -135,12 +135,11 @@ while (true) {
 Guardrails supports two error handling modes for guardrail execution failures:
 
 ### Fail-Safe Mode (Default)
-If a guardrail fails to execute (e.g., invalid model name), the system continues passing back `tripwire_triggered=False`:
+By default, most guardrail execution failures return a result with `executionFailed: true` and allow the request to continue. Chat Completions and Responses stop before dispatch if preflight PII masking fails on user text or encoded PII analysis is incomplete. Suppressing tripwires does not allow incomplete masking to proceed.
 
 ```typescript
 // Default: raiseGuardrailErrors=false
 const client = await GuardrailsOpenAI.create(config);
-// Continues execution even if guardrails have any errors
 ```
 
 ### Fail-Secure Mode

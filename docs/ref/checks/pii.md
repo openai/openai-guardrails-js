@@ -136,12 +136,12 @@ When `detect_encoded_pii: true`, the guardrail also detects and masks encoded PI
 }
 ```
 
-Note: Encoded PII is masked with `<ENTITY_TYPE_ENCODED>` to distinguish it from plain text PII.
+The standalone check distinguishes encoded values with `<ENTITY_TYPE_ENCODED>`. For string inputs or messages with string content, Chat Completions and Responses preflight results return the actual prepared text in `checked_text`. It uses `<ENTITY_TYPE>` for both plain and encoded values and masks repeated occurrences of detected literals even inside larger tokens.
 
 ### Field Descriptions
 
 - **`detected_entities`**: Detected entities and their values (includes both plain and encoded forms when `detect_encoded_pii` is enabled)
 - **`entity_types_checked`**: List of entity types that were configured for detection
-- **`checked_text`**: Text with PII masked. Plain PII uses `<ENTITY_TYPE>`, encoded PII uses `<ENTITY_TYPE_ENCODED>`
+- **`checked_text`**: Masked text. For multipart messages this is the detector’s joined text and can differ from the prepared parts. Avoid logging or replaying this field for multipart messages.
 - **`block_mode`**: Whether the check was configured to block or mask
 - **`pii_detected`**: Boolean indicating if any PII was found (plain or encoded)

@@ -742,6 +742,20 @@ export async function prepareRequest(
       const modified = client.applyPreflightModifications([data[index]], results) as Message[];
       data[index] = modified[0];
     }
+
+    // The client also masks repeated literals outside their original
+    // detection context. Keep string results safe to replay as history.
+    const prepared = typeof data === 'string' ? data : data?.[index]?.content;
+    if (typeof prepared === 'string') {
+      for (const result of results) {
+        if (
+          result.info?.guardrail_name === 'Contains PII' &&
+          typeof result.info.checked_text === 'string'
+        ) {
+          result.info.checked_text = prepared;
+        }
+      }
+    }
   }
 
   const normalizedConversation = history();
