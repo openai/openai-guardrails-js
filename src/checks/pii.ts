@@ -63,7 +63,6 @@ import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
 import {
   canSplitMask,
-  foldedPii,
   isolatedLabelMatcher,
   maskPii,
   normalizePii,
@@ -1569,17 +1568,7 @@ function _asResult(
 ): GuardrailResult {
   const mergedMapping = _mergeDetectionSets(detection.plainMapping, detection.encodedMapping);
   const detectedEntities = _convertSetsToArrays(mergedMapping);
-  let folded: Record<string, string> | undefined;
-  for (const [entity, values] of Object.entries(detection.encodedMapping)) {
-    for (const value of values) {
-      if (!value.includes(' ')) continue;
-      folded ??= {};
-      folded[value] = `<${entity}>`;
-    }
-  }
-  if (folded) foldedPii.set(detectedEntities, folded);
   const hasPii = Object.keys(detectedEntities).length > 0;
-
   const checkedText = maskPii(text, detection.normalizedText, detection.spans);
 
   return {

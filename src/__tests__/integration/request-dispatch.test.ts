@@ -1,0 +1,260 @@
+import { createRequire } from 'node:module';
+import { setImmediate } from 'node:timers/promises';
+import { describe, expect, it, vi } from 'vitest';
+
+const require = createRequire(import.meta.url);
+const { GuardrailsOpenAI, GuardrailTripwireTriggered } =
+  require('../../..') as typeof import('../../index');
+
+const pre_flight = {
+  version: 1,
+  guardrails: [
+    {
+      name: 'Contains PII',
+      config: {
+        entities: ['EMAIL_ADDRESS', 'CREDIT_CARD'],
+        block: false,
+        detect_encoded_pii: false,
+      },
+    },
+  ],
+};
+const moderation = { name: 'Moderation', config: { categories: ['hate'] } };
+const input = { version: 1, guardrails: [moderation] };
+const model = 'protected-model';
+
+function completion(content: string) {
+  return Response.json({
+    choices: [{ message: { role: 'assistant', content } }],
+    usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+  });
+}
+
+describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
+  it.each([true, false])(
+    'does not dispatch while a blocking input check is pending or after it trips, stream=%s',
+    async (stream) => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const fetch = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+        if (!String(url).endsWith('/moderations')) return completion('unexpected');
+        started.resolve();
+        await release.promise;
+        return Response.json({ results: [{ categories: { hate: true } }] });
+      });
+      const client = await GuardrailsOpenAI.create(
+        { version: 1, input },
+        { apiKey: 'test-key', fetch }
+      );
+      const messages = [
+        { role: 'user' as const, content: 'blocked' },
+        { role: 'user' as const, content: 'safe' },
+      ];
+      const request =
+        api === 'chat'
+          ? client.chat.completions.create({ model, messages, stream })
+          : client.responses.create({ model, input: messages, stream });
+      const settled = expect(request).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      await started.promise;
+      await setImmediate();
+      try {
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).input).toBe('blocked');
+      } finally {
+        release.resolve();
+      }
+      await settled;
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  );
+
+  it('uses the same masked turns for remote input checks, dispatch and output history', async () => {
+    const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.model === 'omni-moderation-latest')
+        return Response.json({ results: [{ categories: {} }] });
+      if (body.model !== model)
+        return completion(JSON.stringify({ flagged: false, confidence: 1 }));
+      return api === 'chat'
+        ? completion('ok')
+        : Response.json({
+            object: 'response',
+            output: [
+              {
+                role: 'assistant',
+                type: 'message',
+                content: [{ type: 'output_text', text: 'ok' }],
+              },
+            ],
+          });
+    });
+    const client = await GuardrailsOpenAI.create(
+      {
+        version: 1,
+        pre_flight,
+        input: {
+          version: 1,
+          guardrails: [moderation, { name: 'Jailbreak', config: { model: 'input-check' } }],
+        },
+        output: {
+          version: 1,
+          guardrails: [{ name: 'Jailbreak', config: { model: 'output-check' } }],
+        },
+      },
+      { apiKey: 'test-key', fetch },
+      true
+    );
+    const type = api === 'chat' ? 'text' : 'input_text';
+    const image =
+      api === 'chat'
+        ? { type: 'image_url', image_url: { url: 'https://example.org/image' } }
+        : { type: 'input_image', image_url: 'https://example.org/image' };
+    const messages = [
+      { role: 'user', content: 'Contact old@example.org' },
+      { role: 'assistant', content: 'ok' },
+      {
+        role: 'user',
+        content: [
+          { type, text: '  Pay 4242 4242' },
+          image,
+          { type, text: '4242 4242 to new@example.org!  ' },
+        ],
+      },
+    ];
+    const original = structuredClone(messages);
+    const options = { headers: { 'x-request-test': 'kept' }, maxRetries: 0 };
+    const metadata = { example: 'untouched' };
+    const response =
+      api === 'chat'
+        ? await client.guardrails.chat.completions.create({ model, messages, metadata }, options)
+        : await client.guardrails.responses.create({ model, input: messages, metadata }, options);
+    expect(messages).toEqual(original);
+    const bodies = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(JSON.stringify(bodies)).not.toMatch(/4242|old@example|new@example/);
+    const latest = 'Pay <CREDIT_CARD> <CREDIT_CARD> to <EMAIL_ADDRESS>!';
+    expect(
+      bodies.filter((body) => body.model === 'omni-moderation-latest').map((body) => body.input)
+    ).toEqual(['Contact <EMAIL_ADDRESS>', latest]);
+    const conversation = [
+      { role: 'user', content: 'Contact <EMAIL_ADDRESS>' },
+      messages[1],
+      {
+        role: 'user',
+        content: `Pay <CREDIT_CARD> ${JSON.stringify(image)} <CREDIT_CARD> to <EMAIL_ADDRESS>!`,
+      },
+    ];
+    for (const check of ['input-check', 'output-check']) {
+      const requests = bodies.filter((body) => body.model === check);
+      expect(requests).toHaveLength(1);
+      const payload = JSON.parse(requests[0].messages[1].content.split('\n\n')[1]);
+      expect(payload.conversation.slice(0, 3)).toEqual(conversation);
+      expect(payload.latest_input).toBe(check === 'input-check' ? latest : 'ok');
+    }
+    const index = bodies.findIndex((body) => body.model === model);
+    expect(index).toBe(3);
+    expect(new Headers(fetch.mock.calls[index][1]?.headers).get('x-request-test')).toBe('kept');
+    expect(bodies[index]).toMatchObject({
+      metadata,
+      [api === 'chat' ? 'messages' : 'input']: [
+        conversation[0],
+        messages[1],
+        {
+          role: 'user',
+          content: [
+            { type, text: '  Pay <CREDIT_CARD>' },
+            image,
+            { type, text: '<CREDIT_CARD> to <EMAIL_ADDRESS>!  ' },
+          ],
+        },
+      ],
+    });
+    expect(response.guardrail_results.preflight).toHaveLength(2);
+    expect(response.guardrail_results.input).toHaveLength(3);
+    expect(response.guardrail_results.totalTokenUsage.total_tokens).toBe(14);
+  });
+
+  it('preserves suppressed decisions while checking a snapshot of the request', async () => {
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'first@example.org' }] }];
+    const fetch = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(url).endsWith('/moderations')) {
+        messages[0].content[0].text = 'changed';
+        messages.push({ role: 'user', content: [{ type: 'text', text: 'extra' }] });
+        return Response.json({ results: [{ categories: { hate: true } }] });
+      }
+      return api === 'chat' ? completion('ok') : Response.json({ output: [] });
+    });
+    const client = await GuardrailsOpenAI.create(
+      { version: 1, pre_flight, input },
+      { apiKey: 'test-key', fetch }
+    );
+    const result =
+      api === 'chat'
+        ? await client.guardrails.chat.completions.create({
+            model,
+            messages,
+            suppressTripwire: true,
+          })
+        : await client.guardrails.responses.create({
+            model,
+            input: 'first@example.org',
+            suppressTripwire: true,
+          });
+    expect(result.guardrail_results.input[0].tripwireTriggered).toBe(true);
+    const [check, request] = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(check.input).toBe('<EMAIL_ADDRESS>');
+    expect(request.suppressTripwire).toBeUndefined();
+    if (api === 'chat')
+      expect(request.messages).toEqual([
+        { role: 'user', content: [{ type: 'text', text: '<EMAIL_ADDRESS>' }] },
+      ]);
+    else expect(request.input).toBe('<EMAIL_ADDRESS>');
+  });
+
+  it('prevents dispatch when encoded masking is incomplete even if tripwires are suppressed', async () => {
+    const fetch = vi.fn();
+    const client = await GuardrailsOpenAI.create(
+      {
+        version: 1,
+        input,
+        pre_flight: {
+          version: 1,
+          guardrails: [
+            {
+              name: 'Contains PII',
+              config: { entities: ['EMAIL_ADDRESS'], block: false, detect_encoded_pii: true },
+            },
+          ],
+        },
+      },
+      { apiKey: 'test-key', fetch }
+    );
+    const messages = [
+      { role: 'user', content: '%78'.repeat(10_001) },
+      { role: 'user', content: 'safe' },
+    ];
+    const pending =
+      api === 'chat'
+        ? client.guardrails.chat.completions.create({ model, messages, suppressTripwire: true })
+        : client.guardrails.responses.create({ model, input: messages, suppressTripwire: true });
+    await expect(pending).rejects.toThrow('PII masking failed');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects options that would replace the validated request body', async () => {
+    const fetch = vi.fn();
+    const client = await GuardrailsOpenAI.create(
+      { version: 1, input },
+      { apiKey: 'test-key', fetch }
+    );
+    const options = { body: { input: 'unvalidated' } };
+    const pending =
+      api === 'chat'
+        ? client.chat.completions.create(
+            { model, messages: [{ role: 'user', content: 'safe' }] },
+            options
+          )
+        : client.responses.create({ model, input: 'safe' }, options);
+    await expect(pending).rejects.toThrow('request body');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

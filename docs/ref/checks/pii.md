@@ -72,7 +72,9 @@ The guardrail uses Unicode NFKC normalization and checks text both with and with
 
 With `detect_encoded_pii` enabled, the check also looks for PII inside hexadecimal, Base64 and percent-encoded text. It recognizes partially escaped addresses such as `alice%40example.org` and Base64 split by whitespace. Detection is heuristic because ordinary words can also be valid Base64. Keep encoded values separate from surrounding prose when possible.
 
-If a detected Base64 value spans several text parts of the same message, Chat Completions and Responses preflight masking replaces the affected text in each part. Nontext parts stay in place.
+Chat Completions and Responses apply preflight masking to every user message with text in the request. When a detected value spans several text parts of one message, masking replaces the affected text in each part. Nontext parts stay in place. The prepared messages go to input checks, the model and subsequent history-aware checks. Put remote checks in the input stage if they require masked data.
+
+An execution failure while masking user text or an incomplete encoded analysis prevents dispatch, even with `raiseGuardrailErrors: false` or `suppressTripwire: true`. The original request and `detected_entities` can still contain sensitive values. Avoid logging or storing them.
 
 Each encoded candidate has a **10,000-byte decoded limit**. A larger candidate triggers a tripwire in either mode, even if no plaintext PII was found. The result retains plaintext findings and includes `encoded_analysis_incomplete: true` and an `error` message. Treat that result as incomplete even if `pii_detected` is false.
 

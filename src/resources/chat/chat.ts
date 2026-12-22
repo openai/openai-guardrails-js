@@ -3,12 +3,14 @@
  */
 
 import type { OpenAI } from 'openai';
-import type { GuardrailsBaseClient, GuardrailsResponse } from '../../base-client';
+import {
+  type GuardrailsBaseClient,
+  type GuardrailsResponse,
+  guardedRequestOptions,
+  prepareRequest,
+} from '../../base-client';
 import type { Message } from '../../types';
 import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../../utils/safety-identifier';
-
-// Note: We need to filter out non-text content since guardrails only work with text
-// The existing extractLatestUserTextMessage method expects TextOnlyMessageArray
 
 /**
  * Chat completions with guardrails.
@@ -30,7 +32,7 @@ export class ChatCompletions {
   /**
    * Create chat completion with guardrails.
    *
-   * Runs preflight first, then executes input guardrails concurrently with the LLM call.
+   * Waits for preflight and input guardrails before sending the request.
    */
   // Overload: streaming
   create(
@@ -66,32 +68,21 @@ export class ChatCompletions {
     | GuardrailsResponse<OpenAI.Chat.Completions.ChatCompletion>
     | AsyncIterableIterator<GuardrailsResponse>
   > {
+    const requestOptions = guardedRequestOptions(options);
     const { messages, model, stream = false, suppressTripwire = false, ...kwargs } = params;
 
-    // Extract latest user message text for guardrails (guardrails only work with text content)
-    const [latestMessage] = this.client.extractLatestUserTextMessage(messages);
-    const normalizedConversation = this.client.normalizeConversationHistory(messages);
-
-    // Preflight first
-    const preflightResults = await this.client.runStageGuardrails(
-      'pre_flight',
-      latestMessage,
-      normalizedConversation,
-      suppressTripwire,
-      this.client.raiseGuardrailErrors
+    const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
+      this.client,
+      messages,
+      suppressTripwire
     );
 
-    // Apply pre-flight modifications (PII masking, etc.)
-    const modifiedMessages = this.client.applyPreflightModifications(messages, preflightResults);
-
-    // Run input guardrails and LLM call concurrently
-    // Access protected _resourceClient - necessary for external resource classes
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.
     const resourceClient = (this.client as any)._resourceClient;
 
     // Build API call parameters
     const apiParams: Record<string, unknown> = {
-      messages: modifiedMessages,
+      messages: data,
       model,
       stream,
       ...kwargs,
@@ -102,16 +93,7 @@ export class ChatCompletions {
       apiParams.safety_identifier = SAFETY_IDENTIFIER;
     }
 
-    const [inputResults, llmResponse] = await Promise.all([
-      this.client.runStageGuardrails(
-        'input',
-        latestMessage,
-        normalizedConversation,
-        suppressTripwire,
-        this.client.raiseGuardrailErrors
-      ),
-      resourceClient.chat.completions.create(apiParams, options),
-    ]);
+    const llmResponse = await resourceClient.chat.completions.create(apiParams, requestOptions);
 
     // Handle streaming vs non-streaming
     if (stream) {

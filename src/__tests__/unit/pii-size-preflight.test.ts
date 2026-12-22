@@ -172,7 +172,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       parts: ['Apt\u200b4', '13 Elm St'],
       checked: 'Apt\u200b<LOCATION>',
       hidden: ['13 Elm St'],
-      expected: ['Apt\u200b4', '<LOCATION>'],
+      expected: ['Apt\u200b<LOCATION>', '<LOCATION>'],
     },
     {
       description: 'the shortest of three nested street addresses',
@@ -183,7 +183,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       ],
       checked: '<LOCATION> / <LOCATION> / <LOCATION> / <LOCATION>',
       hidden: ['12 Main St'],
-      expected: ['<LOCATION> / <LOCATION> / <LOCATION> / 12', '<LOCATION>'],
+      expected: ['<LOCATION> / <LOCATION> / <LOCATION> / <LOCATION>', '<LOCATION>'],
     },
     {
       description: 'a phone number after a country code',
@@ -191,7 +191,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       parts: ['Call+1\u200e', '212-555-1234'],
       checked: 'Call<PHONE_NUMBER>',
       hidden: ['212-555-1234'],
-      expected: ['Call+1\u200e', '<PHONE_NUMBER>'],
+      expected: ['Call<PHONE_NUMBER>', '<PHONE_NUMBER>'],
     },
     {
       description: 'a repeated phone number with default entities',
@@ -199,7 +199,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       parts: ['Call+1\u200e', '212-555-1234', 'x212-555-1234y'],
       checked: 'Call<PHONE_NUMBER> x212-555-1234y',
       hidden: ['212-555-1234'],
-      expected: ['Call+1\u200e', '<PHONE_NUMBER>', 'x<PHONE_NUMBER>y'],
+      expected: ['Call<PHONE_NUMBER>', '<PHONE_NUMBER>', 'x<PHONE_NUMBER>y'],
     },
     {
       description: 'a repeated number at the start of a location continuation',
@@ -207,7 +207,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       parts: ['Call+1\u200e2125551234 / 12 Main St', '2125551234x567, Boston, MA'],
       checked: 'Call<PHONE_NUMBER> / <LOCATION>',
       hidden: ['2125551234', '12 Main St'],
-      expected: ['Call<PHONE_NUMBER> / <LOCATION>', '<US_BANK_NUMBER>x567, Boston, MA'],
+      expected: ['Call<PHONE_NUMBER> / <LOCATION>', '<US_BANK_NUMBER>'],
     },
     {
       description: 'a repeated phone number inside a location spanning both parts',
@@ -215,7 +215,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       parts: ['Call+1\u200e2125551234 / 12 Main St\u200e', 'call 2125551234x56 at 13 Elm St'],
       checked: 'Call<PHONE_NUMBER> / <LOCATION>',
       hidden: ['2125551234', '12 Main St', '13 Elm St'],
-      expected: ['Call<PHONE_NUMBER> / <LOCATION>\u200e', 'call <PHONE_NUMBER>x56 at <LOCATION>'],
+      expected: ['Call<PHONE_NUMBER> / <LOCATION>', '<LOCATION><PHONE_NUMBER><LOCATION>'],
     },
     {
       description: 'independently encoded SSNs in folded Base64',

@@ -28,7 +28,9 @@ const baseClientMock = () => {
   const normalizedString = [{ role: 'user', content: 'Tell me something' }];
 
   return {
-    extractLatestUserTextMessage: vi.fn().mockReturnValue(['latest user', 1]),
+    extractLatestUserTextMessage: vi.fn(
+      GuardrailsBaseClient.prototype.extractLatestUserTextMessage
+    ),
     runStageGuardrails: vi.fn(),
     applyPreflightModifications: vi.fn((payload) => payload),
     handleLlmResponse: vi.fn().mockResolvedValue({ result: 'handled' }),
@@ -80,7 +82,7 @@ describe('Chat resource', () => {
     expect(client.runStageGuardrails).toHaveBeenNthCalledWith(
       1,
       'pre_flight',
-      'latest user',
+      'hello',
       client.normalizeConversationHistory.mock.results[0].value,
       false,
       false
@@ -88,7 +90,7 @@ describe('Chat resource', () => {
     expect(client.runStageGuardrails).toHaveBeenNthCalledWith(
       2,
       'input',
-      'latest user',
+      'hello',
       client.normalizeConversationHistory.mock.results[0].value,
       false,
       false
@@ -181,23 +183,22 @@ describe('Responses resource', () => {
 // Keep selection and masking real; only guardrail results and transport are mocked.
 describe.each(['chat', 'responses'] as const)('%s preflight masking', (api) => {
   it.each(['string', 'text', 'input_text', 'output_text', 'summary_text'])(
-    'masks the selected original message with %s content after non-text history',
+    'masks earlier turns and %s content while preserving non-text history',
     async (type) => {
       const client = baseClientMock();
-      client.extractLatestUserTextMessage.mockImplementation(
-        GuardrailsBaseClient.prototype.extractLatestUserTextMessage
-      );
       client.applyPreflightModifications.mockImplementation(
         GuardrailsBaseClient.prototype.applyPreflightModifications
       );
-      client.runStageGuardrails
-        .mockResolvedValueOnce([
-          {
-            tripwireTriggered: false,
-            info: { detected_entities: { EMAIL: ['alice@example.com'] } },
-          },
-        ])
-        .mockResolvedValueOnce([]);
+      client.runStageGuardrails.mockImplementation(async (stage) =>
+        stage === 'pre_flight'
+          ? [
+              {
+                tripwireTriggered: false,
+                info: { detected_entities: { EMAIL: ['alice@example.com'] } },
+              },
+            ]
+          : []
+      );
       const image = { type: 'input_image', image_url: 'fixture' };
       const content =
         type === 'string'
@@ -212,6 +213,7 @@ describe.each(['chat', 'responses'] as const)('%s preflight masking', (api) => {
       ];
       const original = structuredClone(messages);
       const expected = [...messages];
+      expected[0] = { role: 'user', content: 'Earlier <EMAIL>' };
       expected[3] = {
         role: 'user',
         content: type === 'string' ? 'Contact <EMAIL>' : [{ type, text: 'Contact <EMAIL>' }, image],
@@ -236,14 +238,12 @@ describe.each(['chat', 'responses'] as const)('%s preflight masking', (api) => {
           undefined
         );
       }
-      expect(client.runStageGuardrails).toHaveBeenNthCalledWith(
-        1,
-        'pre_flight',
-        'Contact alice@example.com',
-        expect.any(Array),
-        false,
-        false
-      );
+      expect(client.runStageGuardrails.mock.calls.map(([stage, text]) => [stage, text])).toEqual([
+        ['pre_flight', 'Earlier alice@example.com'],
+        ['pre_flight', 'Contact alice@example.com'],
+        ['input', 'Earlier <EMAIL>'],
+        ['input', 'Contact <EMAIL>'],
+      ]);
       expect(messages).toEqual(original);
     }
   );

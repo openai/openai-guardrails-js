@@ -45,11 +45,15 @@ Or define manually:
 
 Guardrails use a **pipeline configuration** with 1 to 3 stages:
 
-- **Preflight** - Runs before the LLM call (e.g., mask PII, moderation)
-- **Input** - Runs in parallel with the LLM call (e.g., jailbreak detection)
+- **Preflight** checks the original user text and can mask PII.
+- **Input** checks the prepared text and conversation before the client sends the model request.
 - **Output** - Runs over the LLM generated content (e.g., fact checking, compliance)
 
 **Not all stages are required** - you can use just input, just output, or any combination.
+
+For Chat Completions and Responses, preflight and input checks finish before model dispatch, including when streaming. An unsuppressed tripwire in either stage prevents the model call. Input checks now add to request latency. Put remote checks in `input` if they must receive masked text, since checks within a single stage can run concurrently.
+
+Pass the body in the first argument to `create`. Request options can still supply headers, timeouts, retries and cancellation, but cannot override the checked body.
 
 ## Use as Drop-in Replacement
 
@@ -86,6 +90,8 @@ main();
 **That's it!** Your existing OpenAI code now includes automatic guardrail validation based on your pipeline configuration. The response object works exactly like the original OpenAI response with additional `guardrail_results` property.
 
 ## Multi-Turn Conversations
+
+Preflight and input checks run on each user message with text supplied in the request, in order. Checks that use conversation history run once per stage with the latest user text and the conversation. Resending earlier messages can increase remote check calls and cost. The client leaves your original messages intact. If you use preflight PII masking, store only sanitized text as shown in the [PII masking example](https://github.com/openai/openai-guardrails-js/blob/main/examples/basic/pii_mask_example.ts).
 
 When maintaining conversation history across multiple turns, **only append messages after guardrails pass**. This prevents blocked input messages from polluting your conversation context.
 
