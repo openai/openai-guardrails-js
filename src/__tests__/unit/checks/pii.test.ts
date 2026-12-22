@@ -4,8 +4,30 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _clearDeprecationWarnings, PIIConfig, PIIEntity, pii } from '../../../checks/pii';
+import { normalizePiiSource } from '../../../utils/pii';
 
 describe('pii guardrail', () => {
+  it.each([30, 127, 128, 129, 512])(
+    'preserves canonical ordering across %i marks and identifier boundaries',
+    async (count) => {
+      const tail = `a${'\u0315'.repeat(count)}\u0301`;
+      const marks = `${tail}\u034f\u0315\u0301\uFF9E\uFE0F\u{1D165}\u0300`;
+      expect(normalizePiiSource(marks)).toBe(marks.normalize('NFKC'));
+      const config = PIIConfig.parse({ entities: [PIIEntity.US_SSN], block: true });
+      const result = await pii({}, `123-45-6789${tail}`, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.checked_text).toBe(`<US_SSN>${tail}`);
+    }
+  );
+
+  it('preserves long combining sequences and masks the following identifier at its source offsets', async () => {
+    const marks = '\u0315'.repeat(8_000) + '\u0300'.repeat(8_000);
+    const prefix = `A\u0301 👩‍💻 x${marks}\u200b `;
+    const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], block: false });
+    const result = await pii({}, `${prefix}test@exam\u2063ple.org!`, config);
+    expect(result.info.checked_text).toBe(`${prefix}<EMAIL_ADDRESS>!`);
+  });
+
   it('keeps defaults independent when a parsed config or result metadata is mutated', async () => {
     const first = PIIConfig.parse({});
     const second = PIIConfig.parse({});

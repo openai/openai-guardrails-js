@@ -7,8 +7,50 @@ export interface ReplacementSpan {
   priority: number;
 }
 
+export function normalizePiiSource(text: string): string {
+  // Canonical reordering can be quadratic on long runs of out-of-order
+  // marks. Half-width voiced marks also decompose to combining marks.
+  const ordered = text.replace(/[\p{M}\uFF9E\uFF9F]{128,}/gu, (marks) => {
+    const result: string[] = [];
+    const run: string[] = [];
+    for (const char of marks) {
+      for (const mark of char.normalize('NFKD')) {
+        // Only a starter (class zero) keeps these two marks of classes
+        // 240 and 1 in descending order. Never sort across a starter.
+        const probe = `\u0345${mark}\u0334`;
+        if (probe.normalize('NFD') === probe) {
+          result.push(run.sort(compareMarks).join(''), mark);
+          run.length = 0;
+        } else {
+          run.push(mark);
+        }
+      }
+    }
+    result.push(run.sort(compareMarks).join(''));
+    return result.join('');
+  });
+  return ordered.normalize('NFKC');
+
+  // NFD on a pair of decomposed marks compares canonical combining
+  // classes. Stable sorting preserves the original order for ties.
+  function compareMarks(a: string, b: string) {
+    if (a === b) return 0;
+    if ((a + b).normalize('NFD') !== a + b) return 1;
+    return (b + a).normalize('NFD') !== b + a ? -1 : 0;
+  }
+}
+
+// Decomposition lengths add across code-point boundaries. There is no
+// need to reorder a whole message to compute the offsets.
+function decomposedLength(text: string) {
+  if (text.length <= 128) return text.normalize('NFD').length;
+  let length = 0;
+  for (const [chunk] of text.matchAll(/.{1,128}/gsu)) length += chunk.normalize('NFD').length;
+  return length;
+}
+
 export function normalizePii(text: string): string {
-  return text.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  return normalizePiiSource(text).replace(/\p{Default_Ignorable_Code_Point}/gu, '');
 }
 
 // Keep the original text outside masks, including emoji joiners, variation selectors
@@ -25,8 +67,8 @@ function sourceSpans(
   let cursor = 0;
   let decomposedOffset = 0;
   const decomposed = spans.map((span) => {
-    const start = decomposedOffset + normalized.slice(cursor, span.start).normalize('NFD').length;
-    decomposedOffset = start + normalized.slice(span.start, span.end).normalize('NFD').length;
+    const start = decomposedOffset + decomposedLength(normalized.slice(cursor, span.start));
+    decomposedOffset = start + decomposedLength(normalized.slice(span.start, span.end));
     cursor = span.end;
     return { ...span, start, end: decomposedOffset };
   });
@@ -35,7 +77,7 @@ function sourceSpans(
   let start = 0;
   let offset = 0;
   for (const { segment, index } of new Intl.Segmenter().segment(text)) {
-    const end = offset + normalizePii(segment).normalize('NFD').length;
+    const end = offset + decomposedLength(normalizePii(segment));
     while (mapped.length < decomposed.length) {
       const span = decomposed[mapped.length];
       if (span.start >= end) break;
@@ -60,7 +102,7 @@ function sourceSpans(
     }
     offset = end;
   }
-  return offset === normalized.normalize('NFD').length ? mapped : undefined;
+  return offset === decomposedLength(normalized) ? mapped : undefined;
 }
 
 function selectSpans(text: string, spans: ReplacementSpan[]): ReplacementSpan[] {
@@ -179,13 +221,14 @@ function isolateMappings(
   alternatives: (text: string, emit: EmitMatch) => void
 ) {
   if (!/[\u2066-\u2068]/.test(text)) return spans;
-  const raw = text.normalize('NFKC');
+  const raw = normalizePiiSource(text);
   const isolated = new Set<ReplacementSpan>();
   let cursor = 0;
   let end = 0;
   for (const match of raw.matchAll(/[\u2066-\u2068]([^\u2066-\u2069]+)\u2069/g)) {
-    const start = end + normalizePii(raw.slice(cursor, match.index)).length;
-    const value = normalizePii(match[1]);
+    const start =
+      end + raw.slice(cursor, match.index).replace(/\p{Default_Ignorable_Code_Point}/gu, '').length;
+    const value = match[1].replace(/\p{Default_Ignorable_Code_Point}/gu, '');
     end = start + value.length;
     cursor = match.index + match[0].length;
     const replacement = mappings[value];
@@ -282,10 +325,13 @@ export function maskPii(text: string, normalized: string, spans: ReplacementSpan
 
   const accepted = selectSpans(normalized, spans);
   const mapped = sourceSpans(text, normalized, accepted);
-  const source = mapped ? text : normalized;
+  return renderMasks(mapped ? text : normalized, mapped ?? accepted);
+}
+
+function renderMasks(source: string, spans: ReplacementSpan[]) {
   const chunks: string[] = [];
   let cursor = 0;
-  for (const span of mapped ?? accepted) {
+  for (const span of spans) {
     chunks.push(source.slice(cursor, span.start), span.replacement);
     cursor = span.end;
   }
@@ -330,6 +376,56 @@ export function piiMatcher(
   mappings: Record<string, string>
 ): (normalized: string, original?: string) => ReplacementSpan[] {
   return compilePiiMatcher(mappings).find;
+}
+
+// Keep folded encodings distinct from ordinary multiword entities without
+// exposing extra data on the public detected_entities object.
+export const foldedPii = new WeakMap<object, Record<string, string>>();
+
+// Resolve offsets and paired direction controls on the same joined reading
+// used for detection, before clipping each mask to the original text parts.
+export function maskFoldedParts(
+  parts: string[],
+  mappings: Record<string, string>,
+  findMatches: ReturnType<typeof piiMatcher>
+) {
+  const original = parts.join(' ');
+  const readings = parts.map(normalizePii);
+  const joined = readings.join(' ');
+  const candidates = piiMatcher(mappings)(joined, original);
+  // Keep independent per-part matches and the labels between them.
+  for (const span of candidates) span.priority = 0;
+  let start = 0;
+  for (const [i, reading] of readings.entries()) {
+    for (const span of findMatches(reading, parts[i])) {
+      candidates.push({ ...span, start: start + span.start, end: start + span.end });
+    }
+    start += reading.length + 1;
+  }
+
+  const accepted = selectSpans(joined, candidates);
+  const mapped = sourceSpans(original, joined, accepted);
+  const spans = mapped ?? accepted;
+  let offset = 0;
+  let cursor = 0;
+  return (mapped ? parts : readings).map((part) => {
+    const local: ReplacementSpan[] = [];
+    const end = offset + part.length;
+    while (cursor < spans.length && spans[cursor].start < end) {
+      const span = spans[cursor];
+      if (span.end > offset && part.length) {
+        local.push({
+          ...span,
+          start: Math.max(0, span.start - offset),
+          end: Math.min(part.length, span.end - offset),
+        });
+      }
+      if (span.end > end) break;
+      cursor++;
+    }
+    offset = end + 1;
+    return renderMasks(part, local);
+  });
 }
 
 export type PiiCoverage = Range & { firstSpace: number; lastSpace: number };

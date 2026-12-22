@@ -63,9 +63,11 @@ import { defaultSpecRegistry } from '../registry';
 import type { CheckFn, GuardrailResult } from '../types';
 import {
   canSplitMask,
+  foldedPii,
   isolatedLabelMatcher,
   maskPii,
   normalizePii,
+  normalizePiiSource,
   type PiiCoverage,
   type ReplacementSpan,
   repeatedPiiLiterals,
@@ -550,11 +552,11 @@ interface PiiReading {
 // example between an SSN and its label. Keep distinct readings, mapping all
 // hits back to the stripped text used by the client and sourceSpans.
 function _piiReadings(text: string): PiiReading[] {
-  const normalized = normalizePii(text);
+  const raw = normalizePiiSource(text);
+  const normalized = raw.replace(/\p{Default_Ignorable_Code_Point}/gu, '');
   const readings: PiiReading[] = [{ text: normalized }];
-  if (!/\p{Default_Ignorable_Code_Point}/u.test(text)) return readings;
+  if (raw === normalized) return readings;
 
-  const raw = text.normalize('NFKC');
   // Retain the earlier zero-width handling as well when an address or
   // number contains those characters inside a directional isolate.
   const legacy = raw.replace(/[\u200b-\u200d\u2060\ufeff]/g, '');
@@ -1567,6 +1569,15 @@ function _asResult(
 ): GuardrailResult {
   const mergedMapping = _mergeDetectionSets(detection.plainMapping, detection.encodedMapping);
   const detectedEntities = _convertSetsToArrays(mergedMapping);
+  let folded: Record<string, string> | undefined;
+  for (const [entity, values] of Object.entries(detection.encodedMapping)) {
+    for (const value of values) {
+      if (!value.includes(' ')) continue;
+      folded ??= {};
+      folded[value] = `<${entity}>`;
+    }
+  }
+  if (folded) foldedPii.set(detectedEntities, folded);
   const hasPii = Object.keys(detectedEntities).length > 0;
 
   const checkedText = maskPii(text, detection.normalizedText, detection.spans);

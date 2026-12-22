@@ -26,9 +26,12 @@ text.
   up to 1,024 UTF-16 code units each. Invalid or oversized configurations
   fail validation. Patterns run against the full input and individual
   whitespace-delimited tokens, so patterns such as `"label\\s+\\w+"` can
-  span words and anchored token patterns still work. A zero-width assertion
-  that matches only across tokens blocks the scan and masks the entire input
-  because it gives no range to redact.
+  span words and anchored token patterns still work. If a zero-width assertion
+  matches only across tokens or overlaps a full-text match, the check blocks
+  and masks the entire input because it cannot safely identify the range to redact.
+  The same precaution applies to a zero-width full-text match if its pattern
+  contains a vertical bar, even a literal one. Prefer a pattern that consumes
+  the credential itself.
 
 ## Implementation Notes
 
@@ -71,6 +74,8 @@ all surrounding text.
 
 The check accepts up to 1 MiB of UTF-8 text and reports up to 100,000
 redacted spans. Custom patterns share a 50 ms execution deadline per check.
+The total length of custom matches, including overlaps and token scans,
+is limited to 8,388,608 UTF-16 code units per check.
 The search for repeated credentials compares at most 8,388,608 UTF-16 code
 units. If a scan exceeds a limit or custom pattern execution fails, the
 tripwire triggers, `info.error` describes the failure, `masked_text` is

@@ -489,11 +489,31 @@ function markCustomMatches(
     }
   }
 
+  // A match can consume the next credential's label. Restart after its
+  // first character. Even a contained match may recur without its label.
+  // Bound repeated work even for greedy expressions under the VM deadline.
+  let remaining = MAX_REPEAT_COMPARISONS;
+  function* matches(regex: RegExp, input: string) {
+    regex.lastIndex = 0;
+    let covered = 0;
+    for (let match = regex.exec(input); match; match = regex.exec(input)) {
+      remaining -= match[0].length;
+      if (remaining < 0) throw new Error('Custom pattern scan limit exceeded');
+      yield { match, overlap: match.index < covered };
+      covered = Math.max(covered, regex.lastIndex);
+      regex.lastIndex = match.index + 1;
+    }
+  }
+
   for (const source of patterns) {
     const regex = new RegExp(source, 'g');
     const zeroWidth = new Set<number>();
-    for (const match of text.matchAll(regex)) {
+    for (const { match, overlap } of matches(regex, text)) {
       if (!match[0]) {
+        // An overlapping assertion or a different alternative at the
+        // same offset cannot establish a safe range. Treat any pipe as
+        // a potential alternative without trying to parse regex syntax.
+        if (overlap || source.includes('|')) return false;
         zeroWidth.add(match.index);
         continue;
       }
@@ -505,12 +525,12 @@ function markCustomMatches(
     for (const { 0: token, index } of text.matchAll(/\S+/g)) {
       let matched = false;
       for (const candidate of tokenVariants(token)) {
-        for (const match of candidate.matchAll(regex)) {
+        for (const { match, overlap } of matches(regex, candidate)) {
           matched = true;
           if (match[0]) {
             rememberMatchPart(match[0]);
-          } else if (candidate === token) {
-            // Only original offsets can resolve a full-text assertion.
+          } else if (!overlap && candidate === token) {
+            // Overlaps can add secrets but cannot relax the assertion check.
             zeroWidth.delete(index + match.index);
           }
         }

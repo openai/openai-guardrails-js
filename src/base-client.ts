@@ -24,7 +24,7 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { maskPii, normalizePii, piiMatcher } from './utils/pii';
+import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -204,10 +204,12 @@ export abstract class GuardrailsBaseClient {
     }
 
     const piiMappings: Record<string, string> = {};
+    const folded: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
+        Object.assign(folded, foldedPii.get(detected));
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
             piiMappings[entity] = `<${entityType}>`;
@@ -258,10 +260,21 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
+      const masks = Object.keys(folded).length
+        ? maskFoldedParts(
+            currentContent
+              .filter(ContentUtils.isText)
+              .map((part) => (part as TextContentPart).text ?? ''),
+            folded,
+            findMatches
+          )
+        : undefined;
+      let index = 0;
       modifiedContent = currentContent.map((part) => {
         if (ContentUtils.isText(part)) {
           const textPart = part as TextContentPart;
-          return { ...textPart, text: maskText(textPart.text) };
+          const text = masks ? masks[index++] : maskText(textPart.text);
+          return { ...textPart, text };
         }
         return part;
       });

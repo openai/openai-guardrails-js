@@ -75,10 +75,89 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
+  const suffix = `a${'\u0315'.repeat(180)}\u0301`;
+  const prefix = `A\u0308${'\u0315'.repeat(127)}\u0304`.repeat(3);
+  it('masks a folded email across text parts without altering other content', async () => {
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+      Response.json(api === 'chat' ? { choices: [] } : { output: [] })
+    );
+    const client = new PreflightClient(new OpenAI({ apiKey: 'test-key', fetch }), false);
+    const type = api === 'chat' ? 'text' : 'input_text';
+    const image =
+      api === 'chat'
+        ? { type: 'image_url', image_url: { url: 'https://example.org/image' } }
+        : { type: 'input_image', image_url: 'https://example.org/image', detail: 'auto' };
+    const content = [
+      { type, text: '  📬: Zm9vQGV4' },
+      image,
+      { type, text: 'YW1w' },
+      { type, text: 'bGUub3Jn!  ' },
+    ];
+    const messages = [{ role: 'user', content }];
+    const result =
+      api === 'chat'
+        ? await new Chat(client).completions.create({ model: 'test-model', messages })
+        : await new Responses(client).create({ model: 'test-model', input: messages });
+    expect(result.guardrail_results.preflight[0].info.checked_text).toBe(
+      '📬: <EMAIL_ADDRESS_ENCODED>!'
+    );
+    const request = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+    expect((api === 'chat' ? request.messages : request.input)[0].content).toEqual([
+      { type, text: '  📬: <EMAIL_ADDRESS>' },
+      image,
+      { type, text: '<EMAIL_ADDRESS>' },
+      { type, text: '<EMAIL_ADDRESS>!  ' },
+    ]);
+    expect(content[0].text).toBe('  📬: Zm9vQGV4');
+  });
+
   const ssns = ['123-45-6789 ', ' 111-22-3333', '444-55-6666 '].map((value) =>
     Buffer.from(value).toString('base64')
   );
   it.each([
+    {
+      description: 'a folded email next to a reordered accent',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['Zm9vQGV4', `YW1wbGUub3Jn${suffix}`],
+      checked: `<EMAIL_ADDRESS_ENCODED>${suffix}`,
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS>', `<EMAIL_ADDRESS>${suffix}`],
+    },
+    {
+      description: 'an isolated email after combining marks',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: [`${prefix}: USER\u2066foo@example.org\u2069!`, 'safe'],
+      checked: `${prefix}: USER\u2066<EMAIL_ADDRESS>\u2069! safe`,
+      hidden: ['foo@example.org'],
+      expected: [`${prefix}: USER\u2066<EMAIL_ADDRESS>\u2069!`, 'safe'],
+    },
+    {
+      description: 'one folded Base64 email',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      checked: '<EMAIL_ADDRESS_ENCODED>',
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS>', '<EMAIL_ADDRESS>'],
+    },
+    {
+      description: 'an isolated folded email after a repeated label',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['USERZm9vQGV4 YW1wbGUub3Jn | USER\u2066Zm9vQGV4', 'YW1wbGUub3Jn\u2069'],
+      checked: '<EMAIL_ADDRESS_ENCODED> | USER\u2066<EMAIL_ADDRESS_ENCODED>\u2069',
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS> | USER\u2066<EMAIL_ADDRESS>', '<EMAIL_ADDRESS>\u2069'],
+    },
+    ...[
+      ['Note: \u2066Zm9vQGV4', 'YW1w\u2069bGUub3Jn!'],
+      ['Note: Zm9v\u2066QGV4', 'YW1wbGUub3Jn\u2069!'],
+    ].map((parts) => ({
+      description: 'a partially isolated folded email',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts,
+      checked: 'Note: <EMAIL_ADDRESS_ENCODED>!',
+      hidden: ['Zm9v', 'bGUub3Jn'],
+      expected: ['Note: <EMAIL_ADDRESS>', '<EMAIL_ADDRESS>!'],
+    })),
     {
       description: 'street addresses',
       entities: [PIIEntity.LOCATION],
