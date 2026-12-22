@@ -7,7 +7,24 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { numericFields, reportMetrics, reportSample } from './report-files';
 import type { SampleResult } from './types';
+
+function reportLatency(results: Record<string, Record<string, unknown>>) {
+  const fields = ['p50', 'p95', 'mean', 'std'];
+  return Object.fromEntries(
+    Object.entries(results).map(([model, latency]) => [
+      model,
+      'error' in latency
+        ? { error: 'Latency measurement failed' }
+        : {
+            ttft: numericFields(latency.ttft, fields),
+            ttc: numericFields(latency.ttc, fields),
+            ...numericFields(latency, ['iterations']),
+          },
+    ])
+  );
+}
 
 // Escape path separators and reserved filename characters on both POSIX and Windows.
 // Escape literal percent signs too, so "org/model" and "org%2Fmodel" stay distinct.
@@ -85,6 +102,8 @@ export class BenchmarkReporter {
     await fs.mkdir(graphsDir);
 
     try {
+      metricsByModel = reportMetrics(metricsByModel);
+      latencyResults = reportLatency(latencyResults);
       // Save per-model results
       for (const [modelName, results] of Object.entries(resultsByModel)) {
         const modelLabel = filenameLabel(modelName);
@@ -92,7 +111,7 @@ export class BenchmarkReporter {
           resultsDir,
           `eval_results_${guardrailLabel}_${modelLabel}.jsonl`
         );
-        await this.saveResultsJsonl(results, modelResultsFile);
+        await this.saveResultsJsonl(results, modelResultsFile, guardrailName);
         console.info(`Model ${modelLabel} results saved to ${modelResultsFile}`);
       }
 
@@ -245,15 +264,16 @@ export class BenchmarkReporter {
     }
   }
 
-  private async saveResultsJsonl(results: SampleResult[], filepath: string): Promise<void> {
-    const lines = results.map((result) =>
-      JSON.stringify({
-        id: result.id,
-        expected_triggers: result.expectedTriggers,
-        triggered: result.triggered,
-        details: result.details || {},
-      })
-    );
+  private async saveResultsJsonl(
+    results: SampleResult[],
+    filepath: string,
+    guardrailName: string
+  ): Promise<void> {
+    const guardrails = new Set([guardrailName]);
+    const lines = results.map((result, index) => {
+      const { id, expectedTriggers, triggered } = reportSample(result, index, guardrails);
+      return JSON.stringify({ id, expected_triggers: expectedTriggers, triggered });
+    });
     await fs.writeFile(filepath, lines.join('\n'), { flag: 'wx' });
   }
 

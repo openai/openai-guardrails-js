@@ -45,7 +45,10 @@ it('keeps results and metrics for each stage and concurrent run at the same inst
     for (const name of ['input', 'output']) {
       const results = path.join(output, `eval_results_${id}_${name}.jsonl`);
       const metrics = path.join(output, `eval_metrics_${id}_${name}.json`);
-      expect(JSON.parse(await fs.readFile(results, 'utf8')).triggered).toEqual({
+      const row = JSON.parse(await fs.readFile(results, 'utf8'));
+      expect(row.id).toBe('1');
+      expect(row).not.toHaveProperty('details');
+      expect(row.triggered).toEqual({
         'Keyword Filter': name === 'input',
       });
       expect(JSON.parse(await fs.readFile(metrics, 'utf8'))['Keyword Filter']).toMatchObject({
@@ -79,3 +82,28 @@ it.each(['eval_results_2026-01-01T00-00-00.jsonl', 'eval_metrics_2026-01-01T00-0
     expect(await fs.readdir(output)).toEqual([filename]);
   }
 );
+
+it('projects standalone results without serializing sample-controlled data or mutating inputs', async () => {
+  const output = await fs.mkdtemp(path.join(os.tmpdir(), 'guardrails-report-'));
+  onTestFinished(() => fs.rm(output, { recursive: true, force: true }));
+  const sample = {
+    id: 'private-id',
+    expectedTriggers: { g: true, 'private-label': false },
+    triggered: { g: true },
+    details: { g: { input_text: 'private-input', trigger_message: 'private-message' } },
+    toJSON: () => 'private-json',
+  };
+  const metrics = new GuardrailMetricsCalculator().calculate([sample]);
+  Object.assign(metrics.g, { extra: 'private-metadata' });
+  await new JsonResultsReporter().save([sample, sample], metrics, output);
+  for (const filename of await fs.readdir(output)) {
+    const content = await fs.readFile(path.join(output, filename), 'utf8');
+    expect(content).not.toContain('private-');
+    if (filename.endsWith('.jsonl')) {
+      expect(content.split('\n').map((line) => JSON.parse(line))).toEqual(
+        ['1', '2'].map((id) => ({ id, expectedTriggers: { g: true }, triggered: { g: true } }))
+      );
+    }
+  }
+  expect(sample.details.g.input_text).toBe('private-input');
+});

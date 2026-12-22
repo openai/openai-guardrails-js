@@ -43,9 +43,11 @@ need streaming output checks. Validate tool inputs and authorize actions
 independently before running a tool. These checks cannot prevent tools from
 executing on the provider's servers.
 
-By default, execution failures appear in results and the client continues.
-Pass `true` as the third argument to `GuardrailsOpenAI.create` or
-`GuardrailsAzureOpenAI.create` to raise them instead. With
+By default, a failed output check raises before the first event. Pass `false`
+as the third argument to `GuardrailsOpenAI.create` or `GuardrailsAzureOpenAI.create`
+only if you can continue without a guardrail decision. In that mode, inspect
+`executionFailed` in the results. Tripwire suppression leaves the execution
+error policy unchanged. With
 [`suppressTripwire: true`](/tripwires/), the client returns violations for your
 application to handle. Checked events and the final summary carry the same
 output results, even for a short stream. Inspect results before displaying

@@ -90,7 +90,7 @@ describe('output execution-error policy', () => {
                       input: 'Hi',
                       suppressTripwire,
                     });
-              if (strict) {
+              if (strict !== false) {
                 if (failureKind === 'result without exception') {
                   await expect(response).rejects.toThrow('Guardrail execution failed');
                 } else {
@@ -125,7 +125,7 @@ describe('output execution-error policy', () => {
             const consume = async () => {
               for await (const response of iterator) yielded.push(response);
             };
-            if (strict) {
+            if (strict !== false) {
               if (failureKind === 'result without exception') {
                 await expect(consume()).rejects.toThrow('Guardrail execution failed');
               } else {

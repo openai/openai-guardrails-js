@@ -50,11 +50,13 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     fetch: typeof globalThis.fetch,
     name: string,
     config: Record<string, unknown>,
-    suppressTripwire = false
+    suppressTripwire = false,
+    raiseGuardrailErrors?: boolean
   ) {
     const client = await GuardrailsOpenAI.create(
       { version: 1, output: { guardrails: [{ name, config }] } },
-      { apiKey: 'test', fetch, maxRetries: 0 }
+      { apiKey: 'test', fetch, maxRetries: 0 },
+      raiseGuardrailErrors
     );
     const params = { model: 'fixture', suppressTripwire };
     return api === 'chat'
@@ -65,16 +67,14 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       : client.guardrails.responses.create({ ...params, input: goal });
   }
 
-  it('blocks PII in nested function arguments on textless output', async () => {
+  it('prioritizes the empty text PII error and still blocks nested PII in reporting mode', async () => {
     const fetch = vi.fn(async () => Response.json(fixture(api, null)));
-    await expect(
-      check(fetch, 'Contains PII', {
-        entities: ['EMAIL_ADDRESS'],
-        block: true,
-        detect_encoded_pii: false,
-      })
-    ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    const config = { entities: ['EMAIL_ADDRESS'], block: true, detect_encoded_pii: false };
+    await expect(check(fetch, 'Contains PII', config)).rejects.toThrow('Text cannot be empty');
+    await expect(check(fetch, 'Contains PII', config, false, false)).rejects.toBeInstanceOf(
+      GuardrailTripwireTriggered
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('checks prose and all arguments per choice without mutating the response', async () => {
