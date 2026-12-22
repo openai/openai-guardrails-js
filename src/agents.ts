@@ -1164,6 +1164,15 @@ function createOutputGuardrailsFromStage(
           throw result.originalException ?? new Error('Guardrail execution failed');
         }
 
+        // The SDK embeds outputInfo verbatim in its tripwire message. Do
+        // not expose newly checked sibling fields or matches through errors.
+        if (typeof agentOutput !== 'string' && result.tripwireTriggered) {
+          return {
+            outputInfo: { guardrail_name: guardrail.definition.name },
+            tripwireTriggered: true,
+          };
+        }
+
         return {
           outputInfo: {
             ...(result.info || {}),

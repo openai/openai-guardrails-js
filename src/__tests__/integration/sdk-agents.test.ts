@@ -502,7 +502,10 @@ describe('GuardrailAgent boundaries', () => {
         { model, outputType },
         false
       );
-      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      const blocked = runner.run(agent, 'Question');
+      await expect(blocked).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      await expect(blocked).rejects.toThrow(/Secret Keys/);
+      await expect(blocked).rejects.not.toThrow(/pin-aaaa/);
       await expect(runner.run(agent, 'Question')).resolves.toMatchObject({
         finalOutput: output('ok'),
       });
