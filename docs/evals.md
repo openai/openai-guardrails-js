@@ -142,7 +142,9 @@ unchanged. The same invocation and work limits apply to each direct call to
 
 Saved evaluation and benchmark JSONL rows use one-based string IDs in file order.
 Join by row number within the same ordered dataset. Each row contains only that
-ID and boolean expected and actual outcomes for the evaluated checks. Sample
+ID and boolean expected and actual outcomes. Evaluation mode keeps all measured
+checks. Benchmark mode keeps only the target (the first check in the stage).
+Benchmark targets separately or use evaluation mode for all outcomes. Sample
 IDs, other dataset labels, inputs, guardrail details and errors stay out of these
 files. Benchmark latency reports include aggregate statistics and generic failure
 indicators. Custom metrics and raw timings are omitted. In-memory results are
