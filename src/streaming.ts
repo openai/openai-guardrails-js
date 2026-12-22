@@ -3,11 +3,7 @@ import type { GuardrailsBaseClient, GuardrailsResponse, OpenAIResponseType } fro
 import { GuardrailExecutionError } from './exceptions';
 import { StreamOutput } from './streaming-output';
 import type { GuardrailResult } from './types';
-import {
-  type NormalizedConversationEntry,
-  outputSignals,
-  outputStarts,
-} from './utils/conversation';
+import { type NormalizedConversationEntry, outputStarts, streamChecks } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -52,10 +48,10 @@ async function validateStream(
   if (stream.controller?.signal.aborted) throw new APIUserAbortError();
   const choices = output.finish();
   const results = await Promise.all(
-    choices.map(({ text, entries }) => {
+    choices.map(({ text, entries, textFields }) => {
       const conversation = history.concat(entries);
       outputStarts.set(conversation, history.length);
-      outputSignals.set(conversation, signal);
+      streamChecks.set(conversation, { signal, textFields });
       return client.runStageGuardrails('output', text, conversation, true, false);
     })
   );

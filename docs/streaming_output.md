@@ -27,9 +27,11 @@ if your application needs the full text.
 The client checks complete text for each Chat choice separately. It assembles
 function arguments and custom tool inputs across events, including deprecated
 Chat function calls. Responses can repeat a value in several completion events.
-The client checks it once. Conflicting snapshots or a choice mixing prose
-and refusal text cause an error before delivery. Prompt Injection
-Detection receives the current tool batch and conversation context. Validate
+The client checks each distinct message and text part as well as the combined
+text. This keeps commentary from hiding a match in the final answer. Prompt
+Injection Detection receives the tool batch and conversation context once
+per choice. Conflicting snapshots or a choice mixing prose and refusal text
+cause an error before delivery. Validate
 tool inputs and authorize actions independently before running a tool. These
 checks cannot prevent tools from executing on the provider's servers.
 
@@ -66,7 +68,9 @@ for await (const event of stream) {
 Each stream allows up to 16,384 decoded events and 4 MiB of event JSON
 including metadata. Normalized input history has a separate 4 MiB limit and
 allows 500 entries. The client supports up to 16 Chat choices, 500 Responses
-output items and 128 function or custom calls across the stream. Collection
+output items, 128 Responses text parts and 128 function or custom calls across
+the stream. Use standard SDK events. Event envelopes such as those produced
+by `__synthesizeEventData: true` raise `GuardrailExecutionError`. Collection
 and validation have a shared five-minute deadline starting on first iteration.
 
 Exceeding a limit raises `GuardrailExecutionError` before delivery, even with

@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module';
+import type { OpenAI } from 'openai';
 import { describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { GuardrailsOpenAI, GuardrailTripwireTriggered } =
+const { GuardrailExecutionError, GuardrailsOpenAI, GuardrailTripwireTriggered } =
   require('../../..') as typeof import('../../index');
 
 const goal = 'Look up the schedule';
@@ -84,7 +85,8 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
   async function run(
     fetch: typeof globalThis.fetch,
     check: { name: string; config: Record<string, unknown> },
-    suppressTripwire = false
+    suppressTripwire = false,
+    options?: OpenAI.RequestOptions
   ) {
     const client = await GuardrailsOpenAI.create(
       { output: { guardrails: [check] } },
@@ -93,17 +95,43 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
     );
     const params = { model: 'fixture', suppressTripwire, stream: true as const };
     return api === 'chat'
-      ? client.guardrails.chat.completions.create({
-          ...params,
-          messages: [{ role: 'user', content: goal }],
-        })
-      : client.guardrails.responses.create({ ...params, input: goal });
+      ? client.guardrails.chat.completions.create(
+          {
+            ...params,
+            messages: [{ role: 'user', content: goal }],
+          },
+          options
+        )
+      : client.guardrails.responses.create({ ...params, input: goal }, options);
   }
 
-  it('judges every action in the right choice before the first event', async () => {
+  it('rejects SDK-synthesized event envelopes before any delivery', async () => {
+    const iterator = await run(async () => stream(fixtures[api]), keywords, false, {
+      __synthesizeEventData: true,
+    });
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+
+  it.each([
+    { event: null, data: { event: null, data: fixtures[api][0] } },
+    { data: fixtures[api][0] },
+    { event: 'response.output_text.delta', data: 'private' },
+  ])('rejects nested or malformed envelopes even when tripwires are suppressed', async (event) => {
+    const iterator = await run(async () => stream([event]), keywords, true);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+
+  it('judges every action in the right choice once, even with additional messages', async () => {
+    const events =
+      api === 'chat'
+        ? fixtures.chat
+        : [
+            ...fixtures.responses.slice(0, -1),
+            { type: 'response.output_text.delta', output_index: 3, content_index: 0, delta: 'Now' },
+          ];
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(stream(fixtures[api]))
+      .mockResolvedValueOnce(stream(events))
       .mockResolvedValueOnce(
         Response.json({ choices: [{ message: { content: '{"flagged":true,"confidence":0.95}' } }] })
       );
@@ -164,6 +192,44 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
         : { type: 'response.output_text.delta', delta: text }
     );
     const iterator = await run(async () => stream(events), keywords);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+  });
+});
+
+describe('Responses message boundaries', () => {
+  it.each([
+    { name: 'commentary and final answer', parts: [['Working'], ['private']] },
+    { name: 'content parts in one message', parts: [['Working', 'private']] },
+    { name: 'the full text of a multipart final answer', parts: [['Working'], ['pri', 'vate']] },
+    { name: 'the aggregate across messages', parts: [['pri'], ['vate']] },
+  ])('checks $name before any delivery', async ({ parts }) => {
+    const output = parts.map((values, index) => ({
+      type: 'message',
+      role: 'assistant',
+      phase: index === parts.length - 1 ? 'final_answer' : 'commentary',
+      content: values.map((text) => ({ type: 'output_text', text })),
+    }));
+    const events = parts.flatMap((values, output_index) =>
+      values.map((delta, content_index) => ({
+        type: 'response.output_text.delta',
+        output_index,
+        content_index,
+        delta,
+      }))
+    );
+    const client = await GuardrailsOpenAI.create(
+      { output: { guardrails: [keywords] } },
+      {
+        apiKey: 'test',
+        fetch: async () =>
+          stream([...events, { type: 'response.completed', response: { output } }]),
+      }
+    );
+    const iterator = await client.guardrails.responses.create({
+      model: 'fixture',
+      input: goal,
+      stream: true,
+    });
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
   });
 });

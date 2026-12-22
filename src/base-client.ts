@@ -25,8 +25,8 @@ import {
   isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
-  outputSignals,
   outputStarts,
+  streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
@@ -415,9 +415,10 @@ export abstract class GuardrailsBaseClient {
           ? conversationHistory
           : undefined;
       const start = output && outputStarts.get(output);
-      const signal = output && outputSignals.get(output);
+      const stream = output && streamChecks.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
+      if (stream) fields.push(...stream.textFields);
       let ctx = this.context;
       if (needsConversationHistory && conversationHistory !== undefined) {
         const normalizedHistory = this.normalizeConversationHistory(conversationHistory);
@@ -464,7 +465,7 @@ export abstract class GuardrailsBaseClient {
         (guardrail) => guardrail.definition.metadata?.checksToolBatch !== true
       );
       for (const [index, field] of fields.entries()) {
-        signal?.throwIfAborted();
+        stream?.signal.throwIfAborted();
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
         const promises = checks.map((guardrail) => run(guardrail, field));

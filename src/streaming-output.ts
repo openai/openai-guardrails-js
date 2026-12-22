@@ -8,6 +8,7 @@ type ToolType = 'function_call' | 'custom_tool_call';
 
 const MAX_CHOICES = 16;
 const MAX_CALLS = 128;
+const MAX_TEXT_PARTS = 128;
 const MAX_RESPONSE_ITEMS = 500;
 
 function invalid(): never {
@@ -78,6 +79,7 @@ class Choice {
   readonly items = new Map<number, Message | Tool>();
 
   private refusal: boolean | undefined;
+  private textPartCount = 0;
 
   textPart(index: number, part: number, value: string, refusal = false, snapshot = false) {
     // Combining a refusal with prose could hide an exact match on either field.
@@ -88,14 +90,21 @@ class Choice {
     const message = this.items.get(index) ?? new Map<number, Field>();
     if (message instanceof Tool) invalid();
     this.items.set(index, message);
-    const field = message.get(part) ?? new Field();
-    message.set(part, field);
+    let field = message.get(part);
+    if (!field) {
+      if (++this.textPartCount > MAX_TEXT_PARTS) {
+        throw new GuardrailExecutionError('Streaming text part limit exceeded');
+      }
+      field = new Field();
+      message.set(part, field);
+    }
     field.add(value, snapshot);
   }
 
   finish() {
     const entries: NormalizedConversationEntry[] = [];
     const callIds = new Set<string>();
+    const textFields = new Set<string>();
     let text = '';
     for (const [, item] of ordered(this.items)) {
       if (item instanceof Tool) {
@@ -105,14 +114,18 @@ class Choice {
         }
         entries.push(item.entry());
       } else {
-        const content = ordered(item)
-          .map(([, part]) => part.value)
-          .join('');
+        // A whole-word or anchored match can disappear when distinct
+        // parts or messages (e.g. commentary and final answer) are joined.
+        const parts = ordered(item).map(([, part]) => part.value);
+        const content = parts.join('');
+        textFields.add(content);
+        for (const part of parts) textFields.add(part);
         text += content;
         entries.push({ role: 'assistant', content });
       }
     }
-    return { text, entries };
+    textFields.delete(text);
+    return { text, entries, textFields: [...textFields] };
   }
 }
 
@@ -213,10 +226,21 @@ export class StreamOutput {
   }
 
   add(event: ChatChunk | ResponseEvent) {
+    // SDK event envelopes (including __synthesizeEventData) would otherwise
+    // reach the consumer with unchecked output inside the data property.
+    if (
+      !event ||
+      typeof event !== 'object' ||
+      Array.isArray(event) ||
+      'event' in event ||
+      'data' in event
+    )
+      invalid();
     if ('choices' in event) {
       if ('type' in event) invalid();
       return this.chat(event);
     }
+    if (typeof event.type !== 'string') invalid();
     const choice = this.choice(0);
     const index =
       'output_index' in event

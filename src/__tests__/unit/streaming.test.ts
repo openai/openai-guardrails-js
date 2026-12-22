@@ -266,6 +266,19 @@ describe('guarded streaming', () => {
   it.each([
     ['metadata', { type: 'response.created', extra: '😀'.repeat(1024 * 1024) }],
     ['output items', { ...delta('a'), output_index: 500 }],
+    [
+      'text parts',
+      {
+        type: 'response.output_item.done',
+        item: {
+          type: 'message',
+          content: Array.from({ length: 129 }, (_, i) => ({
+            type: 'output_text',
+            text: String(i),
+          })),
+        },
+      },
+    ],
     ['choices', { choices: Array.from({ length: 17 }, (_, index) => ({ index, delta: {} })) }],
     [
       'calls',
