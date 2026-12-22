@@ -51,19 +51,19 @@ export function parseConversationInput(rawInput: unknown, maxJsonNesting?: numbe
     if (!trimmed) {
       return [];
     }
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed);
+      const parsed = JSON.parse(trimmed);
+      if (maxJsonNesting !== undefined) checkNesting(parsed, maxJsonNesting);
+      const messages = parseConversationInput(parsed, maxJsonNesting);
+      if (messages.length > 0) return messages;
     } catch (error) {
-      if (!(error instanceof SyntaxError)) {
+      // Preserve the original plain-text fallback for callers without a limit.
+      // A bounded check must distinguish a failed traversal from non-JSON text.
+      if (maxJsonNesting !== undefined && !(error instanceof SyntaxError)) {
         throw error;
       }
-      // Plain user text need not be valid JSON.
-      return [{ role: 'user', content: trimmed }];
     }
-    if (maxJsonNesting !== undefined) checkNesting(parsed, maxJsonNesting);
-    const messages = parseConversationInput(parsed, maxJsonNesting);
-    return messages.length > 0 ? messages : [{ role: 'user', content: trimmed }];
+    return [{ role: 'user', content: trimmed }];
   }
 
   if (typeof rawInput === 'object') {
