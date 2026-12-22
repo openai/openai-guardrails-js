@@ -10,6 +10,8 @@
  *   validateJson: Validates and parses JSON strings using a schema.
  */
 
+import { z } from 'zod';
+
 /**
  * A predefined empty JSON schema with strict settings.
  */
@@ -174,63 +176,197 @@ export function resolveRef(
   return resolved;
 }
 
+const jsonType = z.enum(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
+const unique = (names: string[]) => new Set(names).size === names.length;
+
+// Validate the keywords at each level. Walk property maps ourselves so even
+// names such as "__proto__" are preserved and checked as ordinary JSON keys.
+const schemaKeywords = z.strictObject({
+  type: z.union([jsonType, z.array(jsonType).min(1).refine(unique)]).optional(),
+  properties: z.custom<Record<string, unknown>>(isDict).optional(),
+  required: z.array(z.string()).refine(unique).optional(),
+  additionalProperties: z.unknown().optional(),
+  items: z.unknown().optional(),
+  enum: z.array(z.unknown()).min(1).optional(),
+  const: z.unknown().optional(),
+  $schema: z.literal('https://json-schema.org/draft/2020-12/schema').optional(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  default: z.unknown().optional(),
+  examples: z.array(z.unknown()).optional(),
+  $comment: z.string().optional(),
+  readOnly: z.boolean().optional(),
+  writeOnly: z.boolean().optional(),
+  deprecated: z.boolean().optional(),
+});
+
+// Bound both the schema walk and comparisons against literal enum/const values.
+function checkSchemaJson(value: unknown, depth = 0, deepest = new WeakMap<object, number>()): void {
+  if (depth > 100) throw new TypeError('JSON schema exceeds maximum depth of 100');
+  // Revisit shared branches only on a deeper path. Cycles still hit the depth limit.
+  if (value !== null && typeof value === 'object') {
+    if ((deepest.get(value) ?? -1) >= depth) return;
+    deepest.set(value, depth);
+  }
+  if (isList(value)) {
+    for (const item of value) checkSchemaJson(item, depth + 1, deepest);
+  } else if (isDict(value)) {
+    const prototype = Object.getPrototypeOf(value);
+    // A plain object from another realm has a different Object.prototype.
+    if (
+      prototype !== null &&
+      (Object.getPrototypeOf(prototype) !== null ||
+        !Object.getOwnPropertyDescriptor(prototype, 'isPrototypeOf'))
+    ) {
+      throw new TypeError('Expected a plain JSON schema object');
+    }
+    for (const child of Object.values(value)) checkSchemaJson(child, depth + 1, deepest);
+  } else if (
+    value !== null &&
+    typeof value !== 'string' &&
+    typeof value !== 'boolean' &&
+    !Number.isFinite(value)
+  ) {
+    throw new TypeError('Invalid JSON schema value');
+  }
+}
+
+// Enumerate each object once, even when comparing many items to the same enum.
+function keysFor(value: object, cache: WeakMap<object, string[]>): string[] {
+  let keys = cache.get(value);
+  if (!keys) {
+    keys = Object.keys(value);
+    cache.set(value, keys);
+  }
+  return keys;
+}
+
+// JSON object order and the sign of zero have no bearing on enum or const.
+function equalJson(value: unknown, expected: unknown, keys: WeakMap<object, string[]>): boolean {
+  if (isList(expected)) {
+    return (
+      isList(value) &&
+      value.length === expected.length &&
+      expected.every((item, index) => equalJson(value[index], item, keys))
+    );
+  }
+  if (isDict(expected)) {
+    return (
+      isDict(value) &&
+      keysFor(value, keys).length === keysFor(expected, keys).length &&
+      keysFor(expected, keys).every(
+        (key) =>
+          Object.getOwnPropertyDescriptor(value, key) && equalJson(value[key], expected[key], keys)
+      )
+    );
+  }
+  return value === expected;
+}
+
+type Validator = (value: unknown) => void;
+
+// Check every subschema before looking at data, including absent properties and
+// items of empty arrays. No code or regular expressions are generated from input.
+function validatorFor(schema: unknown, cache = new Map<unknown, Validator>()): Validator {
+  const cached = cache.get(schema);
+  if (cached) return cached;
+
+  if (typeof schema === 'boolean') {
+    return () => {
+      if (!schema) throw new Error('Value forbidden by schema');
+    };
+  }
+
+  const result = schemaKeywords.safeParse(schema, { jitless: true });
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const keyword = issue.code === 'unrecognized_keys' ? issue.keys[0] : issue.path[0];
+    throw new TypeError(
+      `Invalid or unsupported JSON schema${keyword ? `: ${String(keyword)}` : ''}`
+    );
+  }
+
+  const {
+    type,
+    properties,
+    required,
+    additionalProperties,
+    items,
+    enum: allowed,
+    const: fixed,
+  } = result.data;
+  const types = isList(type) ? type : type && [type];
+  const fields = new Map(
+    Object.entries(properties ?? {}).map(([key, child]) => [key, validatorFor(child, cache)])
+  );
+  const extra =
+    additionalProperties === undefined ? undefined : validatorFor(additionalProperties, cache);
+  const item = items === undefined ? undefined : validatorFor(items, cache);
+  const literalKeys = new WeakMap<object, string[]>();
+
+  const validate: Validator = (value) => {
+    const actual = value === null ? 'null' : isList(value) ? 'array' : typeof value;
+    if (
+      types &&
+      !types.some((expected) => {
+        if (expected === 'integer') return Number.isInteger(value);
+        if (expected === 'number') return Number.isFinite(value);
+        return actual === expected;
+      })
+    ) {
+      throw new Error(`Expected ${types.join(' or ')}, got ${actual}`);
+    }
+
+    if (allowed && !allowed.some((choice) => equalJson(value, choice, literalKeys))) {
+      throw new Error('Value is not in enum');
+    }
+    if (fixed !== undefined && !equalJson(value, fixed, literalKeys)) {
+      throw new Error('Value does not match const');
+    }
+
+    if (item && isList(value)) {
+      for (const entry of value) item(entry);
+    }
+    if (isDict(value)) {
+      for (const name of required ?? []) {
+        if (!Object.getOwnPropertyDescriptor(value, name)) {
+          throw new Error(`Missing required property: ${name}`);
+        }
+      }
+      for (const [key, child] of Object.entries(value)) {
+        const field = fields.get(key);
+        if (!field && additionalProperties === false) {
+          throw new Error(`Unexpected property: ${key}`);
+        }
+        (field ?? extra)?.(child);
+      }
+    }
+  };
+  cache.set(schema, validate);
+  return validate;
+}
+
 /**
- * Validates and parses a JSON string using a schema.
+ * Parse JSON without coercion and check a subset of JSON Schema 2020-12.
+ * Supports type, properties, required, additionalProperties, items, enum and const.
+ * Accepts the 2020-12 $schema URI and the annotations title, description, default,
+ * examples, $comment, readOnly, writeOnly and deprecated.
  *
- * @param jsonStr - The JSON string to validate and parse.
- * @param schema - The schema to validate against.
- * @param partial - Whether to allow partial JSON parsing.
- * @returns The parsed and validated object.
+ * Invalid schemas, unsupported keywords (including $ref and pattern), and schema
+ * JSON nested beyond 100 levels throw even when the affected field is absent.
  */
 export function validateJson(jsonStr: string, schema: Record<string, unknown>): unknown {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(jsonStr);
-
-    // Basic schema validation (in a full implementation, you might use a library like Ajv)
-    if (schema.type === 'object' && typeof parsed !== 'object') {
-      throw new Error(`Expected object, got ${typeof parsed}`);
-    }
-
-    if (schema.type === 'array' && !Array.isArray(parsed)) {
-      throw new Error(`Expected array, got ${typeof parsed}`);
-    }
-
-    if (schema.type === 'string' && typeof parsed !== 'string') {
-      throw new Error(`Expected string, got ${typeof parsed}`);
-    }
-
-    if (schema.type === 'number' && typeof parsed !== 'number') {
-      throw new Error(`Expected number, got ${typeof parsed}`);
-    }
-
-    if (schema.type === 'boolean' && typeof parsed !== 'boolean') {
-      throw new Error(`Expected boolean, got ${typeof parsed}`);
-    }
-
-    // Check required properties for objects
-    if (schema.type === 'object' && schema.required && Array.isArray(schema.required)) {
-      for (const requiredProp of schema.required) {
-        if (typeof requiredProp === 'string' && !(requiredProp in parsed)) {
-          throw new Error(`Missing required property: ${requiredProp}`);
-        }
-      }
-    }
-
-    // Check additional properties
-    if (schema.type === 'object' && schema.additionalProperties === false) {
-      const allowedProps = new Set(Object.keys(schema.properties || {}));
-      for (const prop of Object.keys(parsed)) {
-        if (!allowedProps.has(prop)) {
-          throw new Error(`Unexpected property: ${prop}`);
-        }
-      }
-    }
-
-    return parsed;
+    parsed = JSON.parse(jsonStr);
   } catch (error) {
     if (error instanceof SyntaxError) {
       throw new Error(`Invalid JSON: ${error.message}`);
     }
     throw error;
   }
+
+  checkSchemaJson(schema);
+  validatorFor(schema)(parsed);
+  return parsed;
 }

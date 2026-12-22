@@ -139,19 +139,15 @@ export class OutputSchema {
     }
 
     if (typeof type === 'object' && type !== null) {
-      const properties: Record<string, unknown> = {};
-      const required: string[] = [];
-
-      for (const [key, value] of Object.entries(type)) {
-        properties[key] = this.generateJsonSchema(value);
-        // Assume all properties are required for now
-        required.push(key);
-      }
+      // Define every key as an own property, including "__proto__".
+      const properties = Object.fromEntries(
+        Object.entries(type).map(([key, value]) => [key, this.generateJsonSchema(value)])
+      );
 
       return {
         type: 'object',
         properties,
-        required,
+        required: Object.keys(properties),
         additionalProperties: false,
       };
     }
