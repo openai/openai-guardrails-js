@@ -201,16 +201,21 @@ const schemaKeywords = z.strictObject({
 });
 
 // Bound both the schema walk and comparisons against literal enum/const values.
-function checkSchemaJson(value: unknown, depth = 0): void {
+function checkSchemaJson(value: unknown, depth = 0, deepest = new WeakMap<object, number>()): void {
   if (depth > 100) throw new TypeError('JSON schema exceeds maximum depth of 100');
+  // Revisit shared branches only on a deeper path. Cycles still hit the depth limit.
+  if (value !== null && typeof value === 'object') {
+    if ((deepest.get(value) ?? -1) >= depth) return;
+    deepest.set(value, depth);
+  }
   if (isList(value)) {
-    for (const item of value) checkSchemaJson(item, depth + 1);
+    for (const item of value) checkSchemaJson(item, depth + 1, deepest);
   } else if (isDict(value)) {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
       throw new TypeError('Expected a plain JSON schema object');
     }
-    for (const child of Object.values(value)) checkSchemaJson(child, depth + 1);
+    for (const child of Object.values(value)) checkSchemaJson(child, depth + 1, deepest);
   } else if (
     value !== null &&
     typeof value !== 'string' &&
@@ -247,7 +252,10 @@ type Validator = (value: unknown) => void;
 
 // Check every subschema before looking at data, including absent properties and
 // items of empty arrays. No code or regular expressions are generated from input.
-function validatorFor(schema: unknown): Validator {
+function validatorFor(schema: unknown, cache = new Map<unknown, Validator>()): Validator {
+  const cached = cache.get(schema);
+  if (cached) return cached;
+
   if (typeof schema === 'boolean') {
     return () => {
       if (!schema) throw new Error('Value forbidden by schema');
@@ -274,12 +282,13 @@ function validatorFor(schema: unknown): Validator {
   } = result.data;
   const types = isList(type) ? type : type && [type];
   const fields = new Map(
-    Object.entries(properties ?? {}).map(([key, child]) => [key, validatorFor(child)])
+    Object.entries(properties ?? {}).map(([key, child]) => [key, validatorFor(child, cache)])
   );
-  const extra = additionalProperties === undefined ? undefined : validatorFor(additionalProperties);
-  const item = items === undefined ? undefined : validatorFor(items);
+  const extra =
+    additionalProperties === undefined ? undefined : validatorFor(additionalProperties, cache);
+  const item = items === undefined ? undefined : validatorFor(items, cache);
 
-  return (value) => {
+  const validate: Validator = (value) => {
     const actual = value === null ? 'null' : isList(value) ? 'array' : typeof value;
     if (
       types &&
@@ -317,6 +326,8 @@ function validatorFor(schema: unknown): Validator {
       }
     }
   };
+  cache.set(schema, validate);
+  return validate;
 }
 
 /**

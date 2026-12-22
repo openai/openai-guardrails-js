@@ -277,6 +277,31 @@ describe('schema utilities', () => {
       expect(() => validateJson('{}', schema)).toThrow('Invalid or unsupported JSON schema');
     });
 
+    it('checks a shared subschema once per call regardless of the number of paths', () => {
+      let reads = 0;
+      const leaf = {
+        get type() {
+          reads++;
+          return 'integer';
+        },
+      };
+      validateJson('1', leaf);
+      const directReads = reads;
+      reads = 0;
+
+      let schema: Record<string, unknown> = leaf;
+      for (let i = 0; i < 8; i++) schema = { properties: { left: schema, right: schema } };
+      expect(validateJson('{}', schema)).toEqual({});
+      expect(reads).toBe(directReads);
+    });
+
+    it('applies the depth limit even when a branch was already checked on a shorter path', () => {
+      const shared = { type: 'integer' };
+      let deep: Record<string, unknown> = shared;
+      for (let i = 0; i < 98; i++) deep = { items: deep };
+      expect(() => validateJson('{}', { properties: { shared, deep } })).toThrow('maximum depth');
+    });
+
     it('rejects cyclic schemas without overflowing the stack', () => {
       const schema: Record<string, unknown> = { type: 'array' };
       schema.items = schema;

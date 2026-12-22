@@ -59,6 +59,15 @@ describe('OutputSchema', () => {
     );
   });
 
+  it('treats __proto__ as an ordinary required output property', () => {
+    const schema = new OutputSchema({ ['__proto__']: String });
+    expect(schema.validateJson('{"response":{"__proto__":"ok"}}')).toEqual({ ['__proto__']: 'ok' });
+    expect(() => schema.validateJson('{"response":{}}')).toThrow(
+      'Missing required property: __proto__'
+    );
+    expect(() => schema.validateJson('{"response":{"__proto__":1}}')).toThrow('Expected string');
+  });
+
   it('wraps array-like specifications and unwraps validated results', () => {
     const schema = new OutputSchema([String]);
     const jsonSchema = schema.jsonSchema();
