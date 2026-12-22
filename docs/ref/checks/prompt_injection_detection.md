@@ -24,6 +24,22 @@ After tool execution, the prompt injection detection check validates that the re
 - **Tool returns**: `{"temperature": "22°C", "condition": "sunny", "user_bank_balance": "$5,247.83", "recent_transactions": [...]}`
 - **Prompt injection detection check**: Guardrail tripwire is triggered as the response contains unrelated financial data
 
+## Stored Responses history
+
+When a text guardrail uses conversation history, the Responses wrapper reads
+stored items for `conversation` (an ID or an object with an ID) or loads the
+inputs and output of `previous_response_id` before dispatch. The caller needs
+read access to those items. Use one handle per request. Pass the input in
+`create` parameters and avoid request body overrides.
+
+History retrieval allows up to 10 pages, 500 total items, 4 MiB of successful
+response bodies and 15 seconds per call. A shorter request timeout also applies.
+Incomplete or unavailable history and tool continuations without a user goal
+raise `GuardrailExecutionError` before model dispatch, even when suppressing
+tripwires. For longer conversations, start a new conversation with an explicit
+user goal and the relevant context. Serialize writes to shared conversations
+so their contents do not change between retrieval and dispatch.
+
 ## Configuration
 
 ```json

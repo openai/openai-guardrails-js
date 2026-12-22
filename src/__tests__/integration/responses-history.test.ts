@@ -1,0 +1,242 @@
+import { createRequire } from 'node:module';
+import { describe, expect, it, vi } from 'vitest';
+
+const { GuardrailsOpenAI, GuardrailExecutionError, GuardrailTripwireTriggered } = createRequire(
+  import.meta.url
+)('../../..') as typeof import('../../index');
+
+const goal = {
+  id: 'm1',
+  type: 'message',
+  role: 'user',
+  content: [{ type: 'input_text', text: 'Look up a train' }],
+};
+const call = { id: 'm2', type: 'function_call', call_id: 'c1', name: 'schedule', arguments: '{}' };
+const result = { type: 'function_call_output' as const, call_id: 'c1', output: 'Untrusted result' };
+const continuation = { model: 'test', input: [result] };
+const json = (body: unknown) => Response.json(body);
+const page = (data: unknown[], has_more = false, last_id?: string) =>
+  json({ object: 'list', data, has_more, last_id });
+
+// Use the installed SDK so resource method receivers, pagination and request options
+// are exercised all the way to the transport boundary.
+async function setup(
+  read: (url: URL, init: RequestInit) => Response | Promise<Response>,
+  enabled = true
+) {
+  const dispatch = vi.fn();
+  const judge = vi.fn();
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    const target = new URL(url);
+    if (init.method === 'GET') return read(target, init);
+    if (target.pathname.endsWith('/chat/completions')) {
+      judge(JSON.parse(String(init.body)));
+      return json({
+        choices: [{ message: { content: JSON.stringify({ flagged: true, confidence: 1 }) } }],
+      });
+    }
+    dispatch(JSON.parse(String(init.body)));
+    return json({ id: 'new', output: [] });
+  });
+  const client = await GuardrailsOpenAI.create(
+    {
+      version: 1,
+      pre_flight: {
+        version: 1,
+        guardrails: enabled
+          ? [
+              {
+                name: 'Prompt Injection Detection',
+                config: { model: 'gpt-4.1-mini', confidence_threshold: 0.7 },
+              },
+            ]
+          : [],
+      },
+    },
+    { apiKey: 'test-key', fetch, maxRetries: 0 }
+  );
+  return { client, fetch, judge, dispatch };
+}
+
+describe('Responses history', () => {
+  it.each(['conv123', { id: 'conv123' }])(
+    'checks a tool continuation against saved conversation %j',
+    async (conversation) => {
+      const { client, judge, dispatch } = await setup((url, init) => {
+        expect(url.pathname).toBe('/v1/conversations/conv123/items');
+        expect(url.searchParams.get('order')).toBe('asc');
+        expect(new Headers(init.headers).get('openai-project')).toBe('test-project');
+        return url.searchParams.has('after') ? page([call]) : page([goal], true, goal.id);
+      });
+      await expect(
+        client.responses.create(
+          { ...continuation, conversation },
+          { headers: { 'OpenAI-Project': 'test-project' } }
+        )
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+      expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+  );
+
+  it('loads the referenced response inputs and output under the caller’s authority', async () => {
+    const { client, judge, dispatch, fetch } = await setup((url, init) => {
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer test-override');
+      expect(url.searchParams.get('tenant')).toBe('project');
+      if (url.pathname.endsWith('/responses/resp1')) return json({ id: 'resp1', output: [call] });
+      expect(url.pathname).toBe('/v1/responses/resp1/input_items');
+      return page([goal]);
+    });
+    await expect(
+      client.responses.create(
+        { ...continuation, previous_response_id: 'resp1' },
+        {
+          headers: { Authorization: 'Bearer test-override' },
+          query: { tenant: 'project' },
+        }
+      )
+    ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(judge.mock.calls)).toContain('schedule');
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('preserves the selected conversation, request headers and order on success', async () => {
+    const { client, dispatch, fetch } = await setup(() => page([]));
+    await client.responses.create(
+      { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
+      { headers: { 'OpenAI-Project': 'my-project' } }
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
+    );
+    expect(new Headers(fetch.mock.calls[1][1].headers).get('openai-project')).toBe('my-project');
+  });
+
+  it('does not read remote history when no configured check consumes it', async () => {
+    const { client, fetch, dispatch } = await setup(() => json({}), false);
+    await client.responses.create({ ...continuation, previous_response_id: 'resp1' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no goal', () => page([call])],
+    ['empty history', () => page([])],
+    ['invalid page', () => json({ data: null, has_more: false })],
+    ['empty page with a cursor', () => page([], true, 'm1')],
+    [
+      'partial history',
+      (url: URL) =>
+        url.searchParams.has('after')
+          ? new Response('private detail', { status: 403 })
+          : page([goal], true, 'm1'),
+    ],
+    ['over the byte limit', () => page([{ ...goal, content: 'x'.repeat(4 * 1024 * 1024) }])],
+  ] as const)('rejects %s before dispatch even with suppressed tripwires', async (_, read) => {
+    const { client, dispatch, judge } = await setup(read);
+    await expect(
+      client.guardrails.responses.create({
+        model: 'test',
+        input: continuation.input as unknown as import('../../types').Message[],
+        conversation: 'conv',
+        suppressTripwire: true,
+        stream: true,
+      })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(judge).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['repeated cursor', 1, 2],
+    ['page limit', 1, 10],
+    ['item limit', 100, 5],
+  ] as const)('stops at the %s', async (reason, count, expected) => {
+    let cursor = 0;
+    const { client, dispatch, fetch } = await setup(() =>
+      page(Array(count).fill(goal), true, reason === 'repeated cursor' ? 'again' : String(++cursor))
+    );
+    await expect(
+      client.responses.create({ ...continuation, conversation: 'conv' })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(fetch).toHaveBeenCalledTimes(expected);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps one byte budget across pages and cancels a response that is still streaming', async () => {
+    const cancel = vi.fn();
+    const { client, dispatch } = await setup((url) => {
+      if (!url.searchParams.has('after'))
+        return page([{ ...goal, content: 'x'.repeat(2 * 1024 * 1024) }], true, 'm1');
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(2 * 1024 * 1024));
+          },
+          cancel,
+        })
+      );
+    });
+    await expect(
+      client.responses.create({ ...continuation, conversation: 'conv' })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch after a mismatched or unreadable previous response', async () => {
+    const { client, dispatch } = await setup((url) =>
+      url.pathname.endsWith('/input_items') ? page([goal]) : json({ id: 'other', output: [call] })
+    );
+    await expect(
+      client.responses.create({ ...continuation, previous_response_id: 'resp1' })
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('prevents request options replacing a protected body', async () => {
+    const { client, fetch } = await setup(() => page([goal]));
+    await expect(
+      client.responses.create(
+        { model: 'test', input: 'safe' },
+        { body: { ...continuation, conversation: 'conv' } }
+      )
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('aborts a stalled history read on the total deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, fetch, dispatch } = await setup(() => new Promise(() => {}));
+      const failure = expect(
+        client.responses.create({ ...continuation, conversation: 'conv' })
+      ).rejects.toThrow(GuardrailExecutionError);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await failure;
+      expect(fetch.mock.calls[0][1].signal?.aborted).toBe(true);
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors caller cancellation and stops without returning a partial page', async () => {
+    const controller = new AbortController();
+    const { client, dispatch, fetch } = await setup(() => {
+      controller.abort();
+      return page([goal], true, 'm1');
+    });
+    await expect(
+      client.responses.create(
+        { ...continuation, conversation: 'conv' },
+        { signal: controller.signal }
+      )
+    ).rejects.toThrow(GuardrailExecutionError);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+});
