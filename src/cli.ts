@@ -42,7 +42,6 @@ interface CliArgs {
   stages?: string[];
   models?: string[];
   latencyIterations?: number;
-  apiKey?: string | null;
   baseUrl?: string | null;
   azureEndpoint?: string | null;
   azureApiVersion?: string;
@@ -56,6 +55,12 @@ interface CliArgs {
  * @returns Parsed arguments.
  */
 function parseArgs(argv: string[]): CliArgs {
+  // Reject the retired flag before any parser branch can consume or echo its value.
+  if (argv.slice(2).some((arg) => arg === '--api-key' || arg.startsWith('--api-key='))) {
+    throw new Error(
+      'Pass credentials via OPENAI_API_KEY or GUARDRAILS_EVAL_API_KEY in the environment.'
+    );
+  }
   const args: CliArgs = { command: '' };
 
   for (let i = 2; i < argv.length; i++) {
@@ -120,12 +125,14 @@ function parseArgs(argv: string[]): CliArgs {
         process.exit(1);
       }
       args.latencyIterations = value;
-    } else if (arg === '--api-key') {
-      args.apiKey = argv[++i];
-    } else if (arg === '--base-url') {
-      args.baseUrl = argv[++i];
-    } else if (arg === '--azure-endpoint') {
-      args.azureEndpoint = argv[++i];
+    } else if (arg === '--base-url' || arg === '--azure-endpoint') {
+      const endpoint = argv[++i];
+      if (!endpoint?.trim() || endpoint.startsWith('-'))
+        throw new Error('Missing provider endpoint.');
+      if (arg === '--base-url') args.baseUrl = endpoint;
+      else args.azureEndpoint = endpoint;
+    } else if (arg.startsWith('--base-url=') || arg.startsWith('--azure-endpoint=')) {
+      throw new Error('Separate the endpoint option and its URL with a space.');
     } else if (arg === '--azure-api-version') {
       args.azureApiVersion = argv[++i];
     } else if (!args.configFile && !arg.startsWith('-')) {
@@ -205,7 +212,7 @@ function showHelp(): void {
   );
   console.log('API Configuration:');
   console.log(
-    '  --api-key <key>                               API key for OpenAI, Azure OpenAI, or OpenAI-compatible API'
+    '  Set OPENAI_API_KEY for OpenAI or GUARDRAILS_EVAL_API_KEY for an explicit endpoint.'
   );
   console.log(
     '  --base-url <url>                              Base URL for OpenAI-compatible API (e.g., http://localhost:11434/v1)'
@@ -228,7 +235,7 @@ function showHelp(): void {
     '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --models gpt-5.6-sol gpt-5.6-terra'
   );
   console.log(
-    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --api-key your-key --models my-chat-deployment my-mini-deployment'
+    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --models my-chat-deployment my-mini-deployment'
   );
   console.log('  guardrails validate-dataset dataset.jsonl');
 }
@@ -297,8 +304,9 @@ async function handleEvalCommand(args: CliArgs): Promise<void> {
     process.exit(1);
   }
 
-  if (args.azureEndpoint && !args.apiKey) {
-    console.error('❌ Error: --api-key is required when using --azure-endpoint');
+  const apiKey = args.azureEndpoint || args.baseUrl ? process.env.GUARDRAILS_EVAL_API_KEY : null;
+  if ((args.azureEndpoint || args.baseUrl) && !apiKey?.trim()) {
+    console.error('Set GUARDRAILS_EVAL_API_KEY for the selected provider.');
     process.exit(1);
   }
 
@@ -309,7 +317,7 @@ async function handleEvalCommand(args: CliArgs): Promise<void> {
       stages: args.stages || null,
       batchSize: args.batchSize || 32,
       outputDir: args.outputDir || 'results',
-      apiKey: args.apiKey || null,
+      apiKey: apiKey || null,
       baseUrl: args.baseUrl || null,
       azureEndpoint: args.azureEndpoint || null,
       azureApiVersion: args.azureApiVersion || '2025-01-01-preview',
