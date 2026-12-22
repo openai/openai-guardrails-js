@@ -105,6 +105,14 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 
+  it('checks empty arguments even alongside other tools and prose', async () => {
+    const fetch = vi.fn(async () => Response.json(fixture(api, 'prose', '')));
+    const response = await check(fetch, 'Secret Keys', { custom_regex: ['^$'] }, true);
+    const results = response.guardrail_results.output.map((result) => result.tripwireTriggered);
+    const expected = [false, false, false, true];
+    expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
+  });
+
   it('judges the entire current action batch even with max_turns=1 and trailing text', async () => {
     const fetch = vi
       .fn()

@@ -143,7 +143,7 @@ export interface StageGuardrails {
 function outputFields(text: string, output: NormalizedConversationEntry[]): string[] {
   const parts = text ? [text] : [];
   for (const entry of output) {
-    if (!isToolCall(entry) || !entry.arguments) continue;
+    if (!isToolCall(entry) || entry.arguments == null) continue;
     const input = entry.arguments;
     parts.push(input);
     if (entry.type === 'function_call' && input.includes('\\')) {
