@@ -329,6 +329,13 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(spy).toHaveBeenCalled();
     });
 
+    it('keeps structured client history independent of the JSON fallback nesting limit', () => {
+      const content = JSON.parse(`${'['.repeat(65)}"hello"${']'.repeat(65)}`);
+      expect(client.normalizeConversationHistory([{ role: 'user', content }])).toEqual([
+        { role: 'user', content: 'hello' },
+      ]);
+    });
+
     it('exposes conversation history via getters and properties for conversation-aware guardrails', async () => {
       let capturedContext: GuardrailLLMContext | undefined;
       const guardrail = createGuardrail(

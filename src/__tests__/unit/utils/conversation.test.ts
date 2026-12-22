@@ -111,5 +111,11 @@ describe('conversation utilities', () => {
     it('falls back to empty array for unsupported payloads', () => {
       expect(parseConversationInput(123)).toEqual([]);
     });
+
+    it('preserves plain text for uncapped callers when JSON wrappers are too deep', () => {
+      const input = `${'{"messages":'.repeat(12_000)}{}${'}'.repeat(12_000)}`;
+      expect(parseConversationInput(input)).toEqual([{ role: 'user', content: input }]);
+      expect(() => parseConversationInput(input, 64)).toThrow(RangeError);
+    });
   });
 });

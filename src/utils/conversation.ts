@@ -10,6 +10,17 @@ const POSSIBLE_CONVERSATION_KEYS = [
   'outputs',
 ] as const;
 
+// Check decoded JSON before walking wrappers, message arrays or content recursively.
+function checkNesting(value: unknown, limit: number, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth > limit) {
+    throw new RangeError(`Conversation nesting exceeds ${limit} levels`);
+  }
+  for (const child of Object.values(value)) {
+    checkNesting(child, limit, depth + 1);
+  }
+}
+
 export interface NormalizedConversationEntry {
   role?: string;
   content?: string | null;
@@ -26,7 +37,7 @@ export interface NormalizedConversationEntry {
  * Accepts raw JSON strings, arrays, or objects that embed conversation arrays under
  * several common keys. Returns an empty array when no conversation data is found.
  */
-export function parseConversationInput(rawInput: unknown): unknown[] {
+export function parseConversationInput(rawInput: unknown, maxJsonNesting?: number): unknown[] {
   if (Array.isArray(rawInput)) {
     return rawInput;
   }
@@ -42,19 +53,17 @@ export function parseConversationInput(rawInput: unknown): unknown[] {
     }
     try {
       const parsed = JSON.parse(trimmed);
-      const parsedConversation = parseConversationInput(parsed);
-      if (parsedConversation.length > 0) {
-        return parsedConversation;
+      if (maxJsonNesting !== undefined) checkNesting(parsed, maxJsonNesting);
+      const messages = parseConversationInput(parsed, maxJsonNesting);
+      if (messages.length > 0) return messages;
+    } catch (error) {
+      // Preserve the original plain-text fallback for callers without a limit.
+      // A bounded check must distinguish a failed traversal from non-JSON text.
+      if (maxJsonNesting !== undefined && !(error instanceof SyntaxError)) {
+        throw error;
       }
-    } catch {
-      // fall through to treat as plain user message
     }
-    return [
-      {
-        role: 'user',
-        content: trimmed,
-      },
-    ];
+    return [{ role: 'user', content: trimmed }];
   }
 
   if (typeof rawInput === 'object') {
@@ -64,7 +73,7 @@ export function parseConversationInput(rawInput: unknown): unknown[] {
         return value;
       }
       if (value && typeof value === 'object') {
-        const nested = parseConversationInput(value);
+        const nested = parseConversationInput(value, maxJsonNesting);
         if (nested.length > 0) {
           return nested;
         }
