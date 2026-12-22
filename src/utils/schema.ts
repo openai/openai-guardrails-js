@@ -226,22 +226,32 @@ function checkSchemaJson(value: unknown, depth = 0, deepest = new WeakMap<object
   }
 }
 
+// Enumerate each object once, even when comparing many items to the same enum.
+function keysFor(value: object, cache: WeakMap<object, string[]>): string[] {
+  let keys = cache.get(value);
+  if (!keys) {
+    keys = Object.keys(value);
+    cache.set(value, keys);
+  }
+  return keys;
+}
+
 // JSON object order and the sign of zero have no bearing on enum or const.
-function equalJson(value: unknown, expected: unknown): boolean {
+function equalJson(value: unknown, expected: unknown, keys: WeakMap<object, string[]>): boolean {
   if (isList(expected)) {
     return (
       isList(value) &&
       value.length === expected.length &&
-      expected.every((item, index) => equalJson(value[index], item))
+      expected.every((item, index) => equalJson(value[index], item, keys))
     );
   }
   if (isDict(expected)) {
     return (
       isDict(value) &&
-      Object.keys(value).length === Object.keys(expected).length &&
-      Object.entries(expected).every(
-        ([key, child]) =>
-          Object.getOwnPropertyDescriptor(value, key) && equalJson(value[key], child)
+      keysFor(value, keys).length === keysFor(expected, keys).length &&
+      keysFor(expected, keys).every(
+        (key) =>
+          Object.getOwnPropertyDescriptor(value, key) && equalJson(value[key], expected[key], keys)
       )
     );
   }
@@ -287,6 +297,7 @@ function validatorFor(schema: unknown, cache = new Map<unknown, Validator>()): V
   const extra =
     additionalProperties === undefined ? undefined : validatorFor(additionalProperties, cache);
   const item = items === undefined ? undefined : validatorFor(items, cache);
+  const literalKeys = new WeakMap<object, string[]>();
 
   const validate: Validator = (value) => {
     const actual = value === null ? 'null' : isList(value) ? 'array' : typeof value;
@@ -301,10 +312,10 @@ function validatorFor(schema: unknown, cache = new Map<unknown, Validator>()): V
       throw new Error(`Expected ${types.join(' or ')}, got ${actual}`);
     }
 
-    if (allowed && !allowed.some((choice) => equalJson(value, choice))) {
+    if (allowed && !allowed.some((choice) => equalJson(value, choice, literalKeys))) {
       throw new Error('Value is not in enum');
     }
-    if (fixed !== undefined && !equalJson(value, fixed)) {
+    if (fixed !== undefined && !equalJson(value, fixed, literalKeys)) {
       throw new Error('Value does not match const');
     }
 

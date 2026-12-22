@@ -277,6 +277,25 @@ describe('schema utilities', () => {
       expect(() => validateJson('{}', schema)).toThrow('Invalid or unsupported JSON schema');
     });
 
+    it('does not re-enumerate object choices for each array item', () => {
+      let reads = 0;
+      const choice = new Proxy(
+        { kind: 'restricted' },
+        {
+          ownKeys(target) {
+            reads++;
+            return Reflect.ownKeys(target);
+          },
+        }
+      );
+      const schema = { items: { enum: [choice, {}] } };
+      validateJson('[{}]', schema);
+      const singleReads = reads;
+      reads = 0;
+      validateJson('[{}, {}, {}, {}]', schema);
+      expect(reads).toBe(singleReads);
+    });
+
     it('checks a shared subschema once per call regardless of the number of paths', () => {
       let reads = 0;
       const leaf = {
