@@ -22,6 +22,7 @@ import type {
 } from '@openai/agents';
 import { z } from 'zod';
 import * as checks from './checks';
+import { blocksStructuredSecretPattern } from './checks/secret-keys';
 import {
   type ConfiguredGuardrail,
   instantiateGuardrails,
@@ -499,7 +500,12 @@ function resolveInputText(input: unknown, history: NormalizedConversationEntry[]
 const jsonOutput = z.json();
 const MAX_SECRET_FIELDS = 128;
 
-function resolveOutputText(agentOutput: unknown, secretFields?: Set<string>): string | undefined {
+interface SecretFields {
+  tokens: string[];
+  values: Set<string>;
+}
+
+function resolveOutputText(agentOutput: unknown, secretFields?: SecretFields): string | undefined {
   if (typeof agentOutput === 'string') {
     return agentOutput;
   }
@@ -513,8 +519,7 @@ function resolveOutputText(agentOutput: unknown, secretFields?: Set<string>): st
     const snapshot = structuredClone(agentOutput);
     // Quotes and colons can push a normal identifier over the entropy
     // threshold. Score original names and scalar values as separate tokens.
-    const tokens: string[] | undefined = secretFields ? [] : undefined;
-    const json = JSON.stringify(snapshot, function (key, value) {
+    return JSON.stringify(snapshot, function (key, value) {
       // Zod skips __proto__ in records. Read that field from the snapshot
       // since the replacer's value may already be the result of toJSON().
       if (key === '__proto__') jsonOutput.parse(this[key]);
@@ -522,16 +527,16 @@ function resolveOutputText(agentOutput: unknown, secretFields?: Set<string>): st
       if (Array.isArray(value) && Object.keys(value).some((name, i) => name !== String(i))) {
         throw new TypeError('Expected a JSON array without additional properties');
       }
-      if (tokens && secretFields) {
+      if (secretFields) {
+        const { tokens, values } = secretFields;
         if (key && !Array.isArray(this)) tokens.push(key);
         if (value === null || typeof value !== 'object') tokens.push(String(value));
-        if (typeof value === 'string' && secretFields.size <= MAX_SECRET_FIELDS) {
-          secretFields.add(value);
+        if (typeof value === 'string' && values.size <= MAX_SECRET_FIELDS) {
+          values.add(value);
         }
       }
       return value;
     });
-    return tokens ? tokens.join('\n') : json;
   } catch {
     return undefined;
   }
@@ -734,9 +739,14 @@ function preflightInput(args: InputGuardrailFunctionArgs) {
   if (!run || !Array.isArray(args.input) || !run.state.pendingInput.length) return args.input;
   // Before any response the server can resend the full input. The public
   // history view trims messages before compaction, even for managed runs.
-  const prior = run.rawResponses.length ? run.history : run.input;
-  const original = typeof prior === 'string' ? [{ role: 'user' as const, content: prior }] : prior;
-  return [...original, ...args.input];
+  if (run.rawResponses.length) return [...run.history, ...args.input];
+  const original =
+    typeof run.input === 'string' ? [{ role: 'user' as const, content: run.input }] : run.input;
+  // A timed-out request can already have admitted an earlier retry's input.
+  const admitted = run.newItems.flatMap((item) =>
+    item.type === 'input_item' ? [item.rawItem] : []
+  );
+  return [...original, ...admitted, ...args.input];
 }
 
 // All blocking preflight checks receive the same input. Capture it once and
@@ -1231,10 +1241,12 @@ function createOutputGuardrailsFromStage(
       try {
         const guardContext = ensureGuardrailContext(context, agentContext);
 
-        const secretFields =
-          guardrail.definition.name === 'Secret Keys' ? new Set<string>() : undefined;
+        const secretFields: SecretFields | undefined =
+          guardrail.definition.name === 'Secret Keys' && typeof agentOutput !== 'string'
+            ? { tokens: [], values: new Set() }
+            : undefined;
         const outputText = resolveOutputText(agentOutput, secretFields);
-        if (secretFields && secretFields.size > MAX_SECRET_FIELDS) {
+        if (secretFields && secretFields.values.size > MAX_SECRET_FIELDS) {
           return {
             tripwireTriggered: true,
             outputInfo: {
@@ -1253,6 +1265,20 @@ function createOutputGuardrailsFromStage(
             },
           };
         }
+        // Keep existing patterns spanning JSON names and values. The regular
+        // detector separately scores the decoded fields without delimiters.
+        if (
+          secretFields &&
+          blocksStructuredSecretPattern(
+            outputText,
+            (guardrail.config as checks.SecretKeysConfig).custom_regex
+          )
+        ) {
+          return {
+            tripwireTriggered: true,
+            outputInfo: { guardrail_name: guardrail.definition.name },
+          };
+        }
         const normalizedItems = normalizeAgentOutput(outputText);
         let ctxWithConversation: GuardrailLLMContext;
 
@@ -1266,7 +1292,10 @@ function createOutputGuardrailsFromStage(
           ctxWithConversation = guardContext;
         }
 
-        let result: GuardrailResult = await guardrail.run(ctxWithConversation, outputText);
+        let result: GuardrailResult = await guardrail.run(
+          ctxWithConversation,
+          secretFields?.tokens.join('\n') ?? outputText
+        );
 
         // JSON escapes can hide a word boundary, e.g. a newline becomes a
         // literal "n" before the next word. Also check the text as consumed.
@@ -1285,7 +1314,7 @@ function createOutputGuardrailsFromStage(
         // JSON punctuation changes token boundaries and anchored patterns.
         // Check the original strings locally without multiplying judge calls.
         if (secretFields) {
-          for (const field of secretFields) {
+          for (const field of secretFields.values) {
             if (result.tripwireTriggered || result.executionFailed) break;
             const checked = await guardrail.run(ctxWithConversation, field);
             if (checked.tripwireTriggered || checked.executionFailed) result = checked;

@@ -18,7 +18,7 @@ export * from './nsfw';
 export * from './hallucination-detection';
 export * from './competitors';
 export * from './jailbreak';
-export * from './secret-keys';
+export { SecretKeysConfig, SecretKeysContext, secretKeysCheck } from './secret-keys';
 export * from './topical-alignment';
 export * from './user-defined-llm';
 export * from './prompt_injection_detection';

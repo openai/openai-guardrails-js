@@ -172,7 +172,8 @@ schema when reading the result, so keep transforms deterministic. An explicit
 trusted and avoid returning raw model responses.
 
 [Secret Keys](/ref/checks/secret_keys/) scores field names and scalar values
-without JSON quotes and punctuation. It also checks each distinct string
+without JSON quotes and punctuation. Custom patterns still apply to the
+compact JSON representation. The check also scans each distinct string
 value separately to preserve custom patterns that match an entire value. To bound local
 regex work, more than 128 distinct string values stop the run, even in
 reporting mode. Split larger results before this check.

@@ -271,6 +271,30 @@ describe('GuardrailAgent boundaries', () => {
     }
   );
 
+  it('keeps admitted input across two first-call timeouts', async () => {
+    const model = new ScriptedModel([
+      { type: 'error', error: new ModelTimeoutError({ timeoutMs: 100 }) },
+      { type: 'error', error: new ModelTimeoutError({ timeoutMs: 100 }) },
+      [assistantMessage('Done')],
+    ]);
+    const agent = await createAgent({ pre_flight }, { model });
+    const first = runner.run(agent, 'Flights');
+    await expect(first).rejects.toThrow(ModelTimeoutError);
+    const state = await first.catch((error) => error.state);
+    state.addInput('To Berlin');
+    const second = runner.run(agent, state);
+    await expect(second).rejects.toThrow(ModelTimeoutError);
+    const retry = await second.catch((error) => error.state);
+    retry.addInput('Only nonstop');
+    await expect(runner.run(agent, retry)).resolves.toMatchObject({ finalOutput: 'Done' });
+    expect(model.calls[2].request.input).toMatchObject([
+      { role: 'user', content: 'Flights' },
+      { role: 'user', content: 'To Berlin' },
+      { role: 'user', content: 'Only nonstop' },
+    ]);
+    model.assertComplete();
+  });
+
   it('rechecks a rejected first turn when pending input passes the built-in filter', async () => {
     const model = new ScriptedModel([[assistantMessage('Unexpected')]]);
     const agent = await createAgent(
@@ -974,6 +998,28 @@ describe('GuardrailAgent boundaries', () => {
     );
     await expect(runner.run(agent, 'Question')).resolves.toMatchObject({ finalOutput: clean });
     await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    model.assertComplete();
+  });
+
+  it('retains custom Secret Keys patterns spanning compact JSON keys and values', async () => {
+    const outputType = z.object({ pin: z.string() });
+    const model = new ScriptedModel([
+      [assistantMessage('{"pin":"1234"}')],
+      [assistantMessage('{"pin":"none"}')],
+    ]);
+    const agent = await createAgent(
+      {
+        output: {
+          guardrails: [{ name: 'Secret Keys', config: { custom_regex: ['"pin":"[0-9]{4}"'] } }],
+        },
+      },
+      { model, outputType },
+      false
+    );
+    await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+    await expect(runner.run(agent, 'Question')).resolves.toMatchObject({
+      finalOutput: { pin: 'none' },
+    });
     model.assertComplete();
   });
 
