@@ -236,7 +236,7 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
   });
 });
 
-describe('Azure asynchronous Chat annotations', () => {
+describe('Chat completion boundaries and Azure annotations', () => {
   const annotation = {
     index: 0,
     finish_reason: null,
@@ -244,7 +244,7 @@ describe('Azure asynchronous Chat annotations', () => {
     content_filter_offsets: { check_offset: 0, start_offset: 0, end_offset: 3 },
   };
   const chunk = (content: string) => ({ choices: [{ index: 0, delta: { content } }] });
-  async function run(events: unknown[]) {
+  async function run(events: unknown[], suppressTripwire = false) {
     const client = await GuardrailsOpenAI.create(
       { output: { guardrails: [keywords] } },
       { apiKey: 'test', fetch: async () => stream(events) }
@@ -253,8 +253,41 @@ describe('Azure asynchronous Chat annotations', () => {
       model: 'fixture',
       messages: [{ role: 'user', content: goal }],
       stream: true,
+      suppressTripwire,
     });
   }
+
+  it.each([false, true])(
+    'rejects delta extensions to a finished tool choice, suppression=%s',
+    async (suppress) => {
+      const events = [
+        chatEvent({
+          index: 0,
+          id: 't',
+          type: 'custom',
+          custom: { name: 'script', input: 'private' },
+        }),
+        { choices: [{ index: 1, delta: {}, finish_reason: 'tool_calls' }] },
+        chatEvent({ index: 0, custom: { input: 'x' } }),
+      ];
+      const iterator = await run(events, suppress);
+      await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+    }
+  );
+
+  it('preserves annotations, usage and other choices after a choice finishes', async () => {
+    const events = [
+      chunk('hello'),
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      { choices: [annotation] },
+      { choices: [{ index: 1, delta: { content: 'world' }, finish_reason: 'stop' }] },
+      { choices: [], usage: { total_tokens: 12 } },
+    ];
+    const iterator = await run(events);
+    const delivered = [];
+    for await (const event of iterator) delivered.push(event);
+    expect(delivered.slice(0, -1)).toMatchObject(events);
+  });
 
   it('replays annotations in place after checking the whole answer', async () => {
     const events = [chunk('hel'), { choices: [annotation] }, chunk('lo')];

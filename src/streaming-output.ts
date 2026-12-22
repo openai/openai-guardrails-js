@@ -135,6 +135,7 @@ class Reasoning {
 }
 
 class Choice {
+  finished = false;
   readonly transcript = new Field();
   readonly items = new Map<number, TextParts | Reasoning | Tool>();
 
@@ -248,6 +249,10 @@ export class StreamOutput {
       if ('message' in item || 'text' in item) invalid();
       const { index, delta } = item;
       const choice = this.choice(position(index));
+      // A consumer can dispatch at finish_reason. Do not let a later delta
+      // change the value checked for a choice that has already finished.
+      if (choice.finished && delta != null && Object.keys(delta).length) invalid();
+      if (item.finish_reason != null) choice.finished = true;
       // Azure asynchronous filtering interleaves annotations without a delta.
       // Only skip metadata. A message or tool payload must never be skipped.
       if (delta == null) {
