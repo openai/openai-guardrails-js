@@ -68,6 +68,37 @@ describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
     }
   );
 
+  it('retains the original conversation for history-aware preflight checks', async () => {
+    const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.model !== 'preflight-check') return completion('unexpected');
+      const { conversation } = JSON.parse(body.messages[1].content.split('\n\n')[1]);
+      const flagged = conversation[0].content === conversation[1].content;
+      return completion(JSON.stringify({ flagged, confidence: 1 }));
+    });
+    const client = await GuardrailsOpenAI.create(
+      {
+        version: 1,
+        pre_flight: {
+          guardrails: [
+            ...pre_flight.guardrails,
+            { name: 'Jailbreak', config: { model: 'preflight-check' } },
+          ],
+        },
+      },
+      { apiKey: 'test-key', fetch, maxRetries: 0 }
+    );
+    const message = { role: 'user' as const, content: 'same@example.org' };
+    const messages = [message, message];
+    const request =
+      api === 'chat'
+        ? client.chat.completions.create({ model, messages })
+        : client.responses.create({ model, input: messages });
+    await expect(request).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).model).toBe('preflight-check');
+  });
+
   it('uses the same masked turns for remote input checks, dispatch and output history', async () => {
     const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));

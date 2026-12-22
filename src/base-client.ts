@@ -715,12 +715,13 @@ export async function prepareRequest(
   // Preserve the single stage call for string or textless requests.
   turns.push({ text: latestText, index: latestIndex });
 
+  const preflightHistory = history();
   const preflightResults: GuardrailResult[] = [];
   for (const { text, index } of turns) {
     const results = await client.runStageGuardrails(
       'pre_flight',
       text,
-      index === latestIndex ? history() : earlierUserTurn,
+      index === latestIndex ? preflightHistory : earlierUserTurn,
       suppressTripwire,
       client.raiseGuardrailErrors
     );
