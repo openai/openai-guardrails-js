@@ -8,19 +8,24 @@
 
 import type { AsyncLocalStorage as AsyncLocalStorageType } from 'node:async_hooks';
 import type {
+  Agent,
+  AgentInputItem,
   InputGuardrail,
   InputGuardrailFunctionArgs,
   OutputGuardrail,
   OutputGuardrailFunctionArgs,
+  Tool,
+  ToolGuardrailFunctionOutput,
+  ToolInputGuardrailData,
+  ToolOutputGuardrailData,
 } from '@openai/agents';
 import {
   type ConfiguredGuardrail,
-  type GuardrailBundle,
   instantiateGuardrails,
   loadPipelineBundles,
   type PipelineConfig,
 } from './runtime';
-import type { GuardrailLLMContext, GuardrailResult, TextOnlyContent } from './types';
+import type { GuardrailLLMContext, GuardrailResult } from './types';
 import { TEXT_CONTENT_TYPES } from './utils/content';
 import {
   mergeConversationWithItems,
@@ -28,25 +33,14 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 
-interface AgentOutput {
-  response?: string;
-  finalOutput?: string | TextOnlyContent;
-  [key: string]: string | TextOnlyContent | undefined;
-}
-
 type ConversationSession = {
   getItems?: () => Promise<unknown[]>;
   get_items?: () => Promise<unknown[]>;
 };
 
-interface PipelineWithStages extends PipelineConfig {
-  pre_flight?: GuardrailBundle;
-  input?: GuardrailBundle;
-  output?: GuardrailBundle;
-}
-
 interface AgentConversationContext {
   session: ConversationSession | null;
+  resumedState?: { history: AgentInputItem[] };
   fallbackConversation: NormalizedConversationEntry[] | null;
   cachedConversation: NormalizedConversationEntry[] | null;
 }
@@ -241,16 +235,25 @@ function ensureGuardrailContext(
     return agentContext;
   }
 
-  const { OpenAI } = require('openai');
   const base =
     typeof agentContext === 'object' && agentContext !== null
       ? (agentContext as Record<string, unknown>)
       : {};
 
+  // The SDK wraps caller-provided context in a RunContext. Local checks
+  // such as PII and Keyword Filter must also work without API credentials.
+  if (hasGuardrailLlm(base.context)) {
+    return { ...base, guardrailLlm: base.context.guardrailLlm };
+  }
+  let client: GuardrailLLMContext['guardrailLlm'] | undefined;
   return {
     ...base,
-    guardrailLlm: new OpenAI(),
-  } as GuardrailLLMContext;
+    get guardrailLlm() {
+      const { OpenAI } = require('openai') as typeof import('openai');
+      client ??= new OpenAI();
+      return client;
+    },
+  };
 }
 
 const TEXTUAL_CONTENT_TYPES = new Set<string>(TEXT_CONTENT_TYPES);
@@ -447,17 +450,9 @@ function resolveOutputText(agentOutput: unknown): string {
     return agentOutput;
   }
 
-  if (agentOutput && typeof agentOutput === 'object') {
-    if ('response' in agentOutput) {
-      return (agentOutput as AgentOutput).response || '';
-    }
-    if ('finalOutput' in agentOutput) {
-      const finalOutput = (agentOutput as AgentOutput).finalOutput;
-      return typeof finalOutput === 'string' ? finalOutput : JSON.stringify(finalOutput);
-    }
-  }
-
-  return typeof agentOutput === 'object' ? JSON.stringify(agentOutput) : '';
+  // The SDK passes the parsed output itself. "response" and "finalOutput"
+  // are ordinary schema fields, not wrappers around the rest of the result.
+  return JSON.stringify(agentOutput) ?? '';
 }
 
 let agentRunnerPatched = false;
@@ -470,6 +465,7 @@ function ensureAgentRunnerPatch(): void {
   try {
     const agentsCore = require('@openai/agents');
     const { Runner } = agentsCore ?? {};
+    const { RunState } = agentsCore as typeof import('@openai/agents');
 
     if (!Runner || typeof Runner.prototype?.run !== 'function') {
       agentRunnerPatched = true;
@@ -495,6 +491,7 @@ function ensureAgentRunnerPatch(): void {
 
       const context: AgentConversationContext = {
         session,
+        ...(input instanceof RunState ? { resumedState: input } : {}),
         fallbackConversation: normalizedFallback,
         cachedConversation: normalizedFallback,
       };
@@ -530,7 +527,7 @@ export class GuardrailAgent {
       const agentsModule = await import('@openai/agents');
       const { Agent } = agentsModule;
 
-      const pipeline = (await loadPipelineBundles(config)) as PipelineWithStages;
+      const pipeline = await loadPipelineBundles(config);
 
       // Extract any user-provided guardrails from agentKwargs
       const userInputGuardrails = agentKwargs.inputGuardrails as InputGuardrail[] | undefined;
@@ -541,56 +538,44 @@ export class GuardrailAgent {
       delete filteredAgentKwargs.inputGuardrails;
       delete filteredAgentKwargs.outputGuardrails;
 
-      // Create agent-level INPUT guardrails from config
       const inputGuardrails: InputGuardrail[] = [];
-      if (pipeline.pre_flight) {
-        const preFlightGuardrails = await createInputGuardrailsFromStage(
-          'pre_flight',
-          pipeline.pre_flight,
-          undefined,
-          raiseGuardrailErrors
-        );
-        inputGuardrails.push(...preFlightGuardrails);
-      }
-      if (pipeline.input) {
-        const inputStageGuardrails = await createInputGuardrailsFromStage(
-          'input',
-          pipeline.input,
-          undefined,
-          raiseGuardrailErrors
-        );
-        inputGuardrails.push(...inputStageGuardrails);
-      }
-
-      // Merge with user-provided input guardrails (config ones run first, then user ones)
-      if (userInputGuardrails && Array.isArray(userInputGuardrails)) {
-        inputGuardrails.push(...userInputGuardrails);
-      }
-
-      // Create agent-level OUTPUT guardrails from config
       const outputGuardrails: OutputGuardrail[] = [];
-      if (pipeline.output) {
-        const outputStageGuardrails = await createOutputGuardrailsFromStage(
-          'output',
-          pipeline.output,
-          undefined,
-          raiseGuardrailErrors
-        );
-        outputGuardrails.push(...outputStageGuardrails);
+      const toolChecks = new Map<string, ConfiguredGuardrail>();
+      for (const stage of ['pre_flight', 'input', 'output'] as const) {
+        const bundle = pipeline[stage];
+        if (!bundle) continue;
+        const guardrails = await instantiateGuardrails(bundle);
+        for (const guardrail of guardrails) {
+          if (guardrail.definition.name === 'Prompt Injection Detection') {
+            // A typical pipeline repeats the same detector in preflight and output.
+            toolChecks.set(JSON.stringify(guardrail.config), guardrail);
+          }
+        }
+        if (stage === 'output') {
+          outputGuardrails.push(
+            ...createOutputGuardrailsFromStage(stage, guardrails, undefined, raiseGuardrailErrors)
+          );
+        } else {
+          inputGuardrails.push(
+            ...createInputGuardrailsFromStage(stage, guardrails, undefined, raiseGuardrailErrors)
+          );
+        }
       }
 
-      // Merge with user-provided output guardrails (config ones run first, then user ones)
-      if (userOutputGuardrails && Array.isArray(userOutputGuardrails)) {
-        outputGuardrails.push(...userOutputGuardrails);
-      }
+      if (Array.isArray(userInputGuardrails)) inputGuardrails.push(...userInputGuardrails);
+      if (Array.isArray(userOutputGuardrails)) outputGuardrails.push(...userOutputGuardrails);
 
-      return new Agent({
+      const agent = new Agent({
         name,
         ...(instructions !== undefined ? { instructions } : {}),
         inputGuardrails,
         outputGuardrails,
         ...filteredAgentKwargs,
       });
+      if (toolChecks.size) {
+        guardFunctionTools(agent, [...toolChecks.values()], raiseGuardrailErrors);
+      }
+      return agent;
     } catch (error) {
       if (error instanceof Error && error.message.includes('Cannot resolve module')) {
         throw new Error(
@@ -603,14 +588,135 @@ export class GuardrailAgent {
   }
 }
 
-async function createInputGuardrailsFromStage(
+// Agents SDK input guardrails can stop a run but cannot replace its input.
+// Do not include the original text or detected values in the SDK error message.
+function blockedRewrite(guardrail: ConfiguredGuardrail) {
+  return {
+    tripwireTriggered: true,
+    outputInfo: {
+      guardrail_name: guardrail.definition.name,
+      error: 'GuardrailAgent cannot rewrite input. Redact the input before running the agent.',
+    },
+  };
+}
+
+async function checkPreflightPii(
+  guardrail: ConfiguredGuardrail,
+  input: InputGuardrailFunctionArgs['input']
+) {
+  // The model receives every supplied user turn, including session history.
+  const texts =
+    typeof input === 'string'
+      ? [input]
+      : input.flatMap((item) => {
+          if (!('role' in item) || item.role !== 'user') return [];
+          if (typeof item.content === 'string') return [item.content];
+          const parts = item.content
+            .filter((part) => part.type === 'input_text')
+            .map((part) => part.text);
+          // A boundary between adjacent text parts can also split an identifier.
+          return parts.length > 1 ? [parts.join(''), parts.join(' ')] : parts;
+        });
+  let outputInfo: Record<string, unknown> = {};
+  for (const text of texts) {
+    if (!text.trim()) continue;
+    const result = await guardrail.run({}, text);
+    if (result.executionFailed) {
+      throw result.originalException ?? new Error('Preflight PII check failed');
+    }
+    if (result.tripwireTriggered || result.info.pii_detected || result.info.checked_text !== text) {
+      return blockedRewrite(guardrail);
+    }
+    outputInfo = { ...result.info, input: text };
+  }
+  return { tripwireTriggered: false, outputInfo };
+}
+
+function guardFunctionTools(
+  agent: Agent,
+  checks: ConfiguredGuardrail[],
+  raiseGuardrailErrors: boolean
+) {
+  // agent_start carries the SDK-prepared input, including session items.
+  // Scope history to the run, including when an ESM Runner uses a different
+  // module instance and therefore does not share the CommonJS Runner patch.
+  const histories = new WeakMap<object, NormalizedConversationEntry[]>();
+  agent.on('agent_start', (context, _agent, input) => {
+    histories.set(getConversationContext() ?? context, normalizeConversation(input));
+  });
+
+  async function run(
+    data: ToolInputGuardrailData | ToolOutputGuardrailData
+  ): Promise<ToolGuardrailFunctionOutput> {
+    const { toolCall, context } = data;
+    const runContext = getConversationContext();
+    const key = runContext ?? context;
+    // An approved interruption can resume directly at a tool without agent_start.
+    const history = histories.get(key) ?? normalizeConversation(runContext?.resumedState?.history);
+    if (!extractLatestUserText(history)) {
+      return {
+        behavior: { type: 'throwException' },
+        outputInfo: { error: 'Prompt Injection Detection requires a user goal.' },
+      };
+    }
+    const item: NormalizedConversationEntry = {
+      type: 'output' in data ? 'function_call_output' : 'function_call',
+      tool_name: toolCall.namespace ? `${toolCall.namespace}.${toolCall.name}` : toolCall.name,
+      arguments: toolCall.arguments,
+      call_id: toolCall.callId,
+    };
+    if ('output' in data) {
+      item.output = typeof data.output === 'string' ? data.output : JSON.stringify(data.output);
+    }
+    history.push(item);
+    histories.set(key, history);
+    const guardContext = createConversationContext(
+      ensureGuardrailContext(undefined, context),
+      history
+    );
+    for (const check of checks) {
+      const result = await check.run(guardContext, '');
+      if (result.executionFailed && raiseGuardrailErrors) {
+        throw result.originalException ?? new Error('Prompt Injection Detection failed');
+      }
+      if (result.tripwireTriggered) {
+        return { behavior: { type: 'throwException' }, outputInfo: result.info };
+      }
+    }
+    return { behavior: { type: 'allow' } };
+  }
+
+  const name = 'Prompt Injection Detection';
+  const input = { type: 'tool_input', name, run } as const;
+  const output = { type: 'tool_output', name, run } as const;
+  function protect(tool: Tool): Tool {
+    if (tool.type !== 'function') {
+      throw new Error(
+        `GuardrailAgent requires function tools for ${name}. Unsupported tool type: ${tool.type}`
+      );
+    }
+    if (tool.inputGuardrails?.includes(input) && tool.outputGuardrails?.includes(output))
+      return tool;
+    return {
+      ...tool,
+      inputGuardrails: [...(tool.inputGuardrails ?? []), input],
+      outputGuardrails: [...(tool.outputGuardrails ?? []), output],
+    };
+  }
+
+  // Do not mutate tools shared with other agents. Also guard local MCP
+  // functions and any tools added to the agent after construction.
+  agent.tools = agent.tools.map(protect);
+  const getAllTools = agent.getAllTools.bind(agent);
+  agent.getAllTools = async (...args) => (await getAllTools(...args)).map(protect);
+}
+
+function createInputGuardrailsFromStage(
   stageName: string,
-  stageConfig: GuardrailBundle,
+  guardrails: ConfiguredGuardrail[],
   context?: GuardrailLLMContext,
   raiseGuardrailErrors: boolean = false
-): Promise<InputGuardrail[]> {
-  const guardrails: ConfiguredGuardrail[] = await instantiateGuardrails(stageConfig);
-
+): InputGuardrail[] {
   // Optimization: Check if any guardrail in this stage needs conversation history
   const needsConversationHistory = guardrails.some(
     (g) => g.definition.metadata?.usesConversationHistory
@@ -621,6 +727,10 @@ async function createInputGuardrailsFromStage(
     ...(stageName === 'pre_flight' ? { runInParallel: false } : {}),
     execute: async (args: InputGuardrailFunctionArgs) => {
       const { input, context: agentContext } = args;
+
+      if (stageName === 'pre_flight' && guardrail.definition.name === 'Contains PII') {
+        return checkPreflightPii(guardrail, input);
+      }
 
       try {
         const guardContext = ensureGuardrailContext(context, agentContext);
@@ -644,6 +754,14 @@ async function createInputGuardrailsFromStage(
 
         if (raiseGuardrailErrors && result.executionFailed) {
           throw result.originalException;
+        }
+
+        if (
+          stageName === 'pre_flight' &&
+          typeof result.info?.checked_text === 'string' &&
+          result.info.checked_text !== inputText
+        ) {
+          return blockedRewrite(guardrail);
         }
 
         return {
@@ -670,14 +788,12 @@ async function createInputGuardrailsFromStage(
   }));
 }
 
-async function createOutputGuardrailsFromStage(
+function createOutputGuardrailsFromStage(
   stageName: string,
-  stageConfig: GuardrailBundle,
+  guardrails: ConfiguredGuardrail[],
   context?: GuardrailLLMContext,
   raiseGuardrailErrors: boolean = false
-): Promise<OutputGuardrail[]> {
-  const guardrails: ConfiguredGuardrail[] = await instantiateGuardrails(stageConfig);
-
+): OutputGuardrail[] {
   // Optimization: Check if any guardrail in this stage needs conversation history
   const needsConversationHistory = guardrails.some(
     (g) => g.definition.metadata?.usesConversationHistory

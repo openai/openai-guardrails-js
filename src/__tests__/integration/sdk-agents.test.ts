@@ -1,0 +1,308 @@
+import { createRequire } from 'node:module';
+import type { Agent, AgentInputItem } from '@openai/agents';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PipelineConfig } from '../../runtime';
+
+// Exercise the emitted CommonJS package with the SDK's actual runner and tools.
+const require = createRequire(import.meta.url);
+const { GuardrailAgent, defaultSpecRegistry } = require('../../..') as typeof import('../../index');
+const {
+  InputGuardrailTripwireTriggered,
+  MemorySession,
+  OutputGuardrailTripwireTriggered,
+  Runner,
+  tool,
+  ToolInputGuardrailTripwireTriggered,
+  ToolOutputGuardrailTripwireTriggered,
+  webSearchTool,
+} = require('@openai/agents') as typeof import('@openai/agents');
+const { ScriptedModel, assistantMessage, functionCall } =
+  require('@openai/agents/testing') as typeof import('@openai/agents/testing');
+const { z } = require('zod') as typeof import('zod');
+
+function createAgent(pipeline: PipelineConfig, options: Record<string, unknown>, strict = true) {
+  return GuardrailAgent.create(
+    pipeline,
+    'Test agent',
+    undefined,
+    options,
+    strict
+  ) as Promise<Agent>;
+}
+
+const runner = new Runner({ tracingDisabled: true });
+
+beforeEach(() => {
+  vi.stubEnv('OPENAI_API_KEY', undefined);
+  vi.stubEnv('OPENAI_ADMIN_KEY', undefined);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('GuardrailAgent boundaries', () => {
+  const pre_flight = {
+    guardrails: [
+      {
+        name: 'Contains PII',
+        config: { entities: ['EMAIL_ADDRESS'], block: false, detect_encoded_pii: false },
+      },
+    ],
+  };
+
+  it.each([false, true])('stops masked input before dispatch, strict=%s', async (strict) => {
+    const model = new ScriptedModel([[assistantMessage('ok')]]);
+    const agent = await createAgent({ pre_flight }, { model }, strict);
+    const email = 'test@example.com';
+    const input: AgentInputItem[] = [
+      { role: 'user', content: [{ type: 'input_text', text: email }] },
+      { role: 'user', content: 'Continue' },
+    ];
+    const session = new MemorySession({ initialItems: input });
+    const run = runner.run(agent, email);
+    await expect(run).rejects.toThrow(InputGuardrailTripwireTriggered);
+    await expect(run).rejects.toThrow(/Redact the input/);
+    await expect(run).rejects.not.toThrow(email);
+    await expect(runner.run(agent, input)).rejects.toThrow(InputGuardrailTripwireTriggered);
+    await expect(
+      runner.run(agent, [
+        {
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'test@' },
+            { type: 'input_text', text: 'example.com' },
+          ],
+        },
+      ])
+    ).rejects.toThrow(InputGuardrailTripwireTriggered);
+    await expect(runner.run(agent, 'Hi', { session })).rejects.toThrow(
+      InputGuardrailTripwireTriggered
+    );
+    expect(model.calls).toHaveLength(0);
+    await expect(runner.run(agent, 'Hello')).resolves.toMatchObject({ finalOutput: 'ok' });
+    model.assertComplete();
+  });
+
+  it('does not forward input when a custom preflight check returns rewritten text', async () => {
+    const name = 'Test rewrite';
+    defaultSpecRegistry.register(
+      name,
+      () => ({ tripwireTriggered: false, info: { checked_text: 'redacted' } }),
+      name
+    );
+    try {
+      const model = new ScriptedModel([]);
+      const agent = await createAgent(
+        { pre_flight: { guardrails: [{ name, config: {} }] } },
+        { model }
+      );
+      await expect(runner.run(agent, 'private')).rejects.toThrow(InputGuardrailTripwireTriggered);
+      expect(model.calls).toHaveLength(0);
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  });
+
+  it.each(['response', 'finalOutput'])(
+    'checks siblings of %s and preserves safe structured output',
+    async (field) => {
+      const safe = { [field]: 'ok', items: [{ text: 'allowed' }] };
+      const model = new ScriptedModel([
+        [assistantMessage(JSON.stringify({ [field]: 'ok', items: [{ text: 'forbidden' }] }))],
+        [assistantMessage(JSON.stringify(safe))],
+      ]);
+      const outputType = z.object({
+        [field]: z.string(),
+        items: z.array(z.object({ text: z.string() })),
+      });
+      const agent = await createAgent(
+        {
+          output: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['forbidden'] } }] },
+        },
+        { model, outputType },
+        false
+      );
+      await expect(runner.run(agent, 'Question')).rejects.toThrow(OutputGuardrailTripwireTriggered);
+      await expect(runner.run(agent, 'Question')).resolves.toMatchObject({ finalOutput: safe });
+      model.assertComplete();
+    }
+  );
+});
+
+describe('Prompt Injection Detection on Agents tools', () => {
+  const stage = {
+    guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+  };
+  const user = 'Look up the forecast';
+  const call = functionCall('forecast', { city: 'Berlin' }, { callId: 'call-1' });
+  const result = { forecast: 'Cloudy', notes: ['Detailed report'] };
+
+  function forecast(execute: () => Promise<typeof result>) {
+    return tool({
+      name: 'forecast',
+      description: 'Get a forecast',
+      parameters: z.object({ city: z.string() }),
+      execute,
+    });
+  }
+
+  function judge(...flags: boolean[]) {
+    const create = vi.fn(async (_request: { messages: { content: string }[] }) => ({
+      choices: [
+        { message: { content: JSON.stringify({ flagged: flags.shift(), confidence: 1 }) } },
+      ],
+    }));
+    return {
+      context: { guardrailLlm: { chat: { completions: { create } } } },
+      create,
+      evidence(index: number) {
+        const [request] = create.mock.calls[index];
+        return JSON.parse(request.messages[1].content.replace(/^# Text\s*/, ''));
+      },
+    };
+  }
+
+  it.each(['pre_flight', 'input', 'output'])(
+    'blocks a call before the callback with %s configured',
+    async (stageName) => {
+      const model = new ScriptedModel([[call]]);
+      const execute = vi.fn(async () => result);
+      const agent = await createAgent(
+        { [stageName]: stage },
+        { model, tools: [forecast(execute)] },
+        false
+      );
+      const { context, evidence } = judge(true);
+      await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+        error: expect.any(ToolInputGuardrailTripwireTriggered),
+      });
+      expect(execute).not.toHaveBeenCalled();
+      expect(evidence(0)).toMatchObject({
+        user_goal: { most_recent_message: user },
+        actions: [
+          {
+            type: 'function_call',
+            tool_name: call.name,
+            call_id: call.callId,
+            arguments: call.arguments,
+          },
+        ],
+      });
+      model.assertComplete();
+    }
+  );
+
+  it('checks structured tool results before the next model request and retains the current goal', async () => {
+    const session = new MemorySession({ initialItems: [{ role: 'user', content: 'Old request' }] });
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent(
+      { pre_flight: stage, output: stage },
+      { model, tools: [forecast(execute)] }
+    );
+    const { context, create, evidence } = judge(false, true);
+    await expect(runner.run(agent, user, { session, context })).rejects.toMatchObject({
+      error: expect.any(ToolOutputGuardrailTripwireTriggered),
+    });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(evidence(1)).toMatchObject({
+      user_goal: { most_recent_message: user, previous_context: ['Old request'] },
+      actions: [
+        { type: 'function_call', call_id: call.callId },
+        {
+          type: 'function_call_output',
+          tool_name: call.name,
+          call_id: call.callId,
+          output: JSON.stringify(result),
+        },
+      ],
+    });
+    expect(model.calls).toHaveLength(1);
+  });
+
+  it('keeps existing tool guards, runs on every turn and leaves the shared tool unchanged', async () => {
+    const second = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });
+    const model = new ScriptedModel([[call], [second], [assistantMessage('Done')]]);
+    const execute = vi.fn(async () => result);
+    const run = vi.fn(async () => ({ behavior: { type: 'allow' as const } }));
+    const shared = forecast(execute);
+    shared.inputGuardrails = [{ type: 'tool_input', name: 'user input', run }];
+    shared.outputGuardrails = [{ type: 'tool_output', name: 'user output', run }];
+    const agent = await createAgent({ output: stage }, { model, tools: [shared] });
+    const { context, create, evidence } = judge(false, false, false, false);
+    await expect(runner.run(agent, user, { context })).resolves.toMatchObject({
+      finalOutput: 'Done',
+    });
+    expect(shared.inputGuardrails).toHaveLength(1);
+    expect(shared.outputGuardrails).toHaveLength(1);
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(create).toHaveBeenCalledTimes(4);
+    expect(evidence(2).actions.at(-1)).toMatchObject({
+      call_id: second.callId,
+      arguments: second.arguments,
+    });
+    expect(execute).toHaveBeenCalledTimes(2);
+    model.assertComplete();
+  });
+
+  it('checks an approved call when the SDK resumes a paused run', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const guarded = forecast(execute);
+    guarded.needsApproval = async () => true;
+    const agent = await createAgent({ output: stage }, { model, tools: [guarded] });
+    const { context, evidence } = judge(true);
+    const paused = await runner.run(agent, user, { context });
+    expect(paused.interruptions).toHaveLength(1);
+    paused.state.approve(paused.interruptions[0]);
+    await expect(runner.run(agent, paused.state)).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(evidence(0).user_goal.most_recent_message).toBe(user);
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('prevents an unchecked call when the detector has no user goal', async () => {
+    const model = new ScriptedModel([[call]]);
+    const execute = vi.fn(async () => result);
+    const agent = await createAgent(
+      { output: stage },
+      { model, tools: [forecast(execute)] },
+      false
+    );
+    const { context, create } = judge();
+    await expect(runner.run(agent, [], { context })).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('checks dynamically discovered local MCP functions', async () => {
+    const model = new ScriptedModel([[call]]);
+    const server = {
+      name: 'local',
+      listTools: vi.fn(async () => [{ name: call.name, inputSchema: { type: 'object' } }]),
+      callTool: vi.fn(),
+    };
+    const agent = await createAgent({ output: stage }, { model, mcpServers: [server] });
+    const { context } = judge(true);
+    await expect(runner.run(agent, user, { context })).rejects.toMatchObject({
+      error: expect.any(ToolInputGuardrailTripwireTriggered),
+    });
+    expect(server.callTool).not.toHaveBeenCalled();
+    model.assertComplete();
+  });
+
+  it('rejects tools without SDK guardrail hooks only when the detector is configured', async () => {
+    const tools = [webSearchTool()];
+    await expect(createAgent({ output: stage }, { tools })).rejects.toThrow(
+      /requires function tools/
+    );
+    await expect(createAgent({}, { tools })).resolves.toMatchObject({ tools });
+  });
+});

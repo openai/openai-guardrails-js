@@ -78,7 +78,11 @@ An execution failure while masking user text or an incomplete encoded analysis p
 
 Each encoded candidate has a **10,000-byte decoded limit**. A larger candidate triggers a tripwire in either mode, even if no plaintext PII was found. The result retains plaintext findings and includes `encoded_analysis_incomplete: true` and an `error` message. Treat that result as incomplete even if `pii_detected` is false.
 
-**Stage-specific behavior is critical:**
+**Agents SDK exception** — [GuardrailAgent](/agents_sdk_integration/#input-and-output-checks)
+cannot rewrite input. It blocks preflight detections in either mode. Redact
+user text and session history before running the agent.
+
+**Stage-specific behavior for Chat Completions and Responses:**
 
 - **Pre-flight stage**: Use `block=false` (default) for automatic PII masking of user input
 - **Output stage**: Use `block=true` to prevent PII exposure in LLM responses

@@ -8,8 +8,8 @@ Our Guardrails can easily be integrated with OpenAI's Agents SDK using the **Gua
 
 - Drop-in replacement for Agents SDK's `Agent` class
 - Automatically configures guardrails from your pipeline configuration 
-- Returns a regular `Agent` instance that works with all Agents SDK features
-- **Prompt Injection Detection runs at the tool level** - checks EACH tool call and output
+- Returns a regular `Agent` instance
+- **Prompt Injection Detection checks function calls and results** using the SDK’s tool guardrails
 - Other guardrails run at the agent level for efficiency
 - Keep your existing pipeline configuration - no need to rewrite
 - Use Agents SDK's native exception handling for guardrail violations
@@ -104,6 +104,48 @@ const agent = await GuardrailAgent.create(
   { /* additional agent options */ }
 );
 ```
+
+## Input and output checks
+
+Use `pre_flight` for checks that must finish before the agent calls its model.
+The SDK can run the `input` stage in parallel with that request.
+
+**Redact sensitive user text before calling the Runner.** Agents SDK input
+guardrails cannot replace the submitted messages. If preflight detects PII
+in any supplied user turn, including session history, `GuardrailAgent` raises
+`InputGuardrailTripwireTriggered` even with `block: false`. A custom preflight
+check that returns a different `checked_text` also stops dispatch. To continue,
+redact the affected messages and start a new run with clean history. For
+automatic preflight masking, use the [Chat Completions or Responses wrappers](/ref/checks/pii/).
+
+Other preflight checks can see the original input. Keep remote checks that
+should run only after preflight in the `input` stage. Avoid logging raw SDK
+errors, run state, or guardrail results because they can contain sensitive data.
+
+For structured agent outputs, checks receive the entire JSON object, including
+fields alongside `response` or `finalOutput`. Plain string outputs stay strings.
+The SDK returns the original typed result after checks pass.
+
+## Function tools
+
+Enabling [Prompt Injection Detection](/ref/checks/prompt_injection_detection/)
+in any pipeline stage adds checks before each local function executes and after
+it returns, before the agent can reuse the result. This includes local MCP tools
+that the SDK exposes as functions. Each distinct detector configuration can
+add two judge requests per tool invocation. The judge receives the user goal,
+recent context, tool name, arguments and result when available. Supply a text
+user goal or the tool call will be blocked. Parallel calls are checked
+individually, so a tripwire cannot undo an already executed sibling call.
+
+Agents SDK 0.17 reports a tool tripwire as a `ToolCallError` whose `error`
+is a `ToolInputGuardrailTripwireTriggered` or `ToolOutputGuardrailTripwireTriggered`.
+Keep independent authorization and approval checks on privileged tools.
+
+Tools without function guardrail hooks, including hosted tools, are rejected
+when this detector is configured. Wrap them as local function tools where
+possible, or run them separately with their own protections. These checks
+apply to the agent returned by `GuardrailAgent.create`. Configure handoff
+targets and other agents separately.
 
 ## Next Steps
 
