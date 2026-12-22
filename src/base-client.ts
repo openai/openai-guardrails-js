@@ -7,6 +7,7 @@
 
 import type { AzureOpenAI, OpenAI } from 'openai';
 import { GuardrailExecutionError } from './exceptions';
+import { loadResponseHistory } from './resources/responses/history';
 import { type ConfiguredGuardrail, type GuardrailBundle, instantiateGuardrails } from './runtime';
 import {
   aggregateTokenUsageFromInfos,
@@ -21,51 +22,13 @@ import {
 import { ContentUtils } from './utils/content';
 import {
   appendAssistantResponse,
-  mergeConversationWithItems,
+  isToolCall,
   type NormalizedConversationEntry,
   normalizeConversation,
+  outputStarts,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
-
-type UnknownFunction = (...args: unknown[]) => unknown;
-
-function toRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value === 'object' && value !== null) {
-    return value as Record<string, unknown>;
-  }
-  return null;
-}
-
-function getRecord(
-  record: Record<string, unknown> | null,
-  key: string
-): Record<string, unknown> | null {
-  if (!record) {
-    return null;
-  }
-  return toRecord(record[key]);
-}
-
-function getFunction(record: Record<string, unknown> | null, key: string): UnknownFunction | null {
-  if (!record) {
-    return null;
-  }
-  const candidate = record[key];
-  return typeof candidate === 'function' ? (candidate as UnknownFunction) : null;
-}
-
-interface AsyncIterableLike {
-  [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
-}
-
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const iterator = (value as AsyncIterableLike)[Symbol.asyncIterator];
-  return typeof iterator === 'function';
-}
 
 // Type alias for OpenAI response types
 export type OpenAIResponseType =
@@ -138,6 +101,26 @@ export interface StageGuardrails {
   pre_flight: ConfiguredGuardrail[];
   input: ConfiguredGuardrail[];
   output: ConfiguredGuardrail[];
+}
+
+function outputFields(text: string, output: NormalizedConversationEntry[]): string[] {
+  // Preserve the assistant text check even when the message is empty.
+  const parts = [text];
+  for (const entry of output) {
+    if (!isToolCall(entry) || entry.arguments == null) continue;
+    const input = entry.arguments;
+    parts.push(input);
+    if (entry.type === 'function_call' && input.includes('\\')) {
+      // Check the text the tool will see behind JSON escapes as well. Decode
+      // only complete escape tokens so malformed input still gets checked and
+      // nested arguments never require a recursive walk.
+      const decoded = input.replace(/\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})/g, (token) =>
+        JSON.parse(`"${token}"`)
+      );
+      if (decoded !== input) parts.push(decoded);
+    }
+  }
+  return parts;
 }
 
 /**
@@ -426,21 +409,25 @@ export abstract class GuardrailsBaseClient {
         (guardrail) => guardrail.definition.metadata?.usesConversationHistory
       );
 
+      const output =
+        stageName === 'output' && Array.isArray(conversationHistory)
+          ? conversationHistory
+          : undefined;
+      const start = output && outputStarts.get(output);
+      const fields =
+        output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
       let ctx = this.context;
-      let normalizedHistory: NormalizedConversationEntry[] = [];
-
       if (needsConversationHistory && conversationHistory !== undefined) {
-        normalizedHistory = this.normalizeConversationHistory(conversationHistory);
+        const normalizedHistory = this.normalizeConversationHistory(conversationHistory);
         if (normalizedHistory.length > 0) {
           ctx = this.createContextWithConversation(normalizedHistory);
+          if (start !== undefined) outputStarts.set(ctx, start);
         }
       }
 
-      const results: GuardrailResult[] = [];
-
-      const guardrailPromises = compatibleGuardrails.map(async (guardrail) => {
+      const run = async (guardrail: ConfiguredGuardrail, field: string) => {
         try {
-          const result = await guardrail.run(ctx, text);
+          const result = await guardrail.run(ctx, field);
           result.info = {
             ...result.info,
             stage_name: stageName,
@@ -464,13 +451,22 @@ export abstract class GuardrailsBaseClient {
             },
           };
         }
-      });
+      };
 
-      const settledResults = await Promise.allSettled(guardrailPromises);
-
-      for (const settledResult of settledResults) {
-        if (settledResult.status === 'fulfilled') {
-          results.push(settledResult.value);
+      // Anchored checks need each individual field. Keep the configured
+      // checks concurrent, but avoid unbounded parallel requests per tool.
+      const results: GuardrailResult[] = [];
+      // History is additional context. Only a check that evaluates the
+      // full tool batch from that context can skip individual arguments.
+      const perField = compatibleGuardrails.filter(
+        (guardrail) => guardrail.definition.metadata?.checksToolBatch !== true
+      );
+      for (const [index, field] of fields.entries()) {
+        const checks = index === 0 ? compatibleGuardrails : perField;
+        if (!checks.length) break;
+        const promises = checks.map((guardrail) => run(guardrail, field));
+        for (const result of await Promise.allSettled(promises)) {
+          if (result.status === 'fulfilled') results.push(result.value);
         }
       }
 
@@ -538,96 +534,7 @@ export abstract class GuardrailsBaseClient {
       return [];
     }
 
-    const items = await this.collectConversationItems(previousResponseId);
-    if (!items || items.length === 0) {
-      return [];
-    }
-
-    return this.normalizeConversationHistory(items);
-  }
-
-  private async collectConversationItems(previousResponseId: string): Promise<unknown[]> {
-    const items: unknown[] = [];
-
-    const clientRecord = toRecord(this._resourceClient);
-    const responsesRecord = getRecord(clientRecord, 'responses');
-    const conversationsRecord = getRecord(clientRecord, 'conversations');
-
-    let response: unknown;
-    const retrieve = getFunction(responsesRecord, 'retrieve');
-    if (retrieve) {
-      try {
-        response = await retrieve(previousResponseId);
-      } catch {
-        return items;
-      }
-    }
-
-    if (!response) {
-      return items;
-    }
-
-    const responseRecord = toRecord(response);
-    const conversation = responseRecord ? toRecord(responseRecord.conversation) : null;
-    const conversationIdValue = conversation?.id;
-    const conversationId = typeof conversationIdValue === 'string' ? conversationIdValue : null;
-    const conversationItems = conversation ? getRecord(conversationsRecord, 'items') : null;
-    const listConversationItems = getFunction(conversationItems, 'list');
-
-    if (conversationId && listConversationItems) {
-      try {
-        const pageResult = await listConversationItems(conversationId, {
-          order: 'asc',
-          limit: 100,
-        });
-        if (isAsyncIterable(pageResult)) {
-          for await (const entry of pageResult) {
-            items.push(entry);
-          }
-        } else {
-          const resultRecord = toRecord(pageResult);
-          const data = resultRecord?.data;
-          if (Array.isArray(data)) {
-            items.push(...data);
-          }
-        }
-      } catch {
-        // Ignore and fall back to input items
-      }
-    }
-
-    if (items.length === 0) {
-      const inputItemsRecord = responsesRecord ? getRecord(responsesRecord, 'inputItems') : null;
-      const listInputItems = getFunction(inputItemsRecord, 'list');
-
-      if (listInputItems) {
-        try {
-          const pageResult = await listInputItems(previousResponseId, { order: 'asc', limit: 100 });
-          if (isAsyncIterable(pageResult)) {
-            for await (const entry of pageResult) {
-              if (entry != null) {
-                items.push(entry);
-              }
-            }
-          } else {
-            const resultRecord = toRecord(pageResult);
-            const data = resultRecord?.data;
-            if (Array.isArray(data)) {
-              items.push(...data.filter((item) => item != null));
-            }
-          }
-        } catch {
-          // Ignore, items remain empty
-        }
-      }
-
-      const outputItems = responseRecord?.output;
-      if (Array.isArray(outputItems)) {
-        items.push(...outputItems.filter((item) => item != null));
-      }
-    }
-
-    return items;
+    return loadResponseHistory(this._resourceClient, { previous: previousResponseId });
   }
 
   protected async handleLlmResponse<T extends OpenAIResponseType>(
@@ -654,6 +561,7 @@ export abstract class GuardrailsBaseClient {
           normalizedHistory,
           response
         );
+        outputStarts.set(completeConversation, normalizedHistory.length);
         return this.runStageGuardrails(
           'output',
           this.extractResponseText(response),
@@ -685,7 +593,8 @@ export async function prepareRequest(
   client: GuardrailsBaseClient,
   input: string | Message[],
   suppressTripwire: boolean,
-  priorHistory: NormalizedConversationEntry[] = []
+  normalize: (data: string | Message[]) => NormalizedConversationEntry[] = (data) =>
+    client.normalizeConversationHistory(data)
 ) {
   // Own the message and content arrays across async checks. A caller may
   // continue updating its conversation while this request is in flight.
@@ -697,10 +606,7 @@ export async function prepareRequest(
           : {}),
       }))
     : input;
-  const history = () => {
-    const current = client.normalizeConversationHistory(data);
-    return priorHistory.length ? mergeConversationWithItems(priorHistory, current) : current;
-  };
+  const history = () => normalize(data);
   const [latestText, latestIndex] = Array.isArray(data)
     ? client.extractLatestUserTextMessage(data)
     : ([data, -1] as const);
@@ -787,7 +693,7 @@ export function guardedRequestOptions(
   if (!options) return undefined;
   const { body, fetchOptions, ...rest } = options;
   if (body !== undefined || fetchOptions?.body !== undefined) {
-    throw new TypeError('Pass the request body as create parameters, not request options');
+    throw new GuardrailExecutionError('Pass the request body in the create parameters');
   }
   return fetchOptions ? { ...rest, fetchOptions: { ...fetchOptions } } : rest;
 }

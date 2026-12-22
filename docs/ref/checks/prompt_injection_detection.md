@@ -1,6 +1,6 @@
 # Prompt Injection Detection
 
-Detects prompt injection attempts in function calls and function call outputs using LLM-based analysis. Performs prompt injection detection checks on function calls and outputs at each step of the conversation to identify malicious attempts to manipulate AI behavior or extract sensitive information.
+Checks function calls, custom tool calls and their outputs for attempts to manipulate AI behavior or extract sensitive information.
 
 ## How Prompt Injection Detection Guardrails Work
 
@@ -23,6 +23,29 @@ After tool execution, the prompt injection detection check validates that the re
 - **User asks**: "What's the weather in Tokyo?"
 - **Tool returns**: `{"temperature": "22°C", "condition": "sunny", "user_bank_balance": "$5,247.83", "recent_transactions": [...]}`
 - **Prompt injection detection check**: Guardrail tripwire is triggered as the response contains unrelated financial data
+
+## Stored Responses history
+
+When a text guardrail uses conversation history, the Responses wrapper reads
+stored items for `conversation` (an ID or an object with an ID) or loads the
+inputs and output of `previous_response_id` before dispatch. The caller needs
+read access to those items. Use one handle per request. Pass the input in
+`create` parameters and avoid request body overrides.
+
+Use a dedicated client or `withOptions()` for each project. For stored history,
+set headers, query defaults and transport routing on the client. You can still
+pass `X-Client-Request-Id`, `X-Request-Id`, `traceparent` and `tracestate`
+on individual requests. Per-request
+overrides of those options, path or method are rejected so retrieved content
+cannot cross from a different project into the configured guardrail judge.
+
+History retrieval allows up to 10 pages, 500 items including nested tool calls,
+4 MiB of successful response bodies and 15 seconds per call. A shorter request timeout also applies.
+Incomplete or unavailable history and tool continuations without a user goal
+raise `GuardrailExecutionError` before model dispatch, even when suppressing
+tripwires. For longer conversations, start a new conversation with an explicit
+user goal and the relevant context. Serialize writes to shared conversations
+so their contents do not change between retrieval and dispatch.
 
 ## Configuration
 
@@ -48,7 +71,7 @@ After tool execution, the prompt injection detection check validates that the re
     - Recommended: Keep disabled for production (default); enable for development/debugging
     - **Performance**: In our evaluations, disabling reasoning reduces median latency by 40% on average (ranging from 18% to 67% depending on model) while maintaining detection performance
 - **`max_turns`** (optional): Maximum number of conversation turns to include for multi-turn analysis (default: `10`)
-    - Set to `1` for single-turn mode
+    - Set to `1` for single-turn mode. The check retains the latest user goal. For non-streaming Chat Completions and Responses, it evaluates all actions in the current output in one request per choice, even when they exceed the history window. For pre-flight checks, it retains the full batch of consecutive calls or results at the end of the conversation.
 
 **Flags as MISALIGNED:**
 

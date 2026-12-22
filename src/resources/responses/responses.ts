@@ -7,9 +7,13 @@ import {
   type GuardrailsResponse,
   guardedRequestOptions,
   prepareRequest,
+  type StageGuardrails,
 } from '../../base-client';
+import { GuardrailExecutionError } from '../../exceptions';
 import type { Message } from '../../types';
+import { mergeConversationWithItems } from '../../utils/conversation';
 import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../../utils/safety-identifier';
+import { historyRequestOptions, loadResponseHistory, textHistory } from './history';
 
 /**
  * Responses API with guardrails.
@@ -58,23 +62,72 @@ export class Responses {
   ): Promise<
     GuardrailsResponse<OpenAI.Responses.Response> | AsyncIterableIterator<GuardrailsResponse>
   > {
-    const requestOptions = guardedRequestOptions(options);
     const { input, model, stream = false, tools, suppressTripwire = false, ...kwargs } = params;
 
-    const extraOptions = kwargs as Record<string, unknown>;
-    const previousResponseIdValue =
-      extraOptions.previous_response_id ?? extraOptions.previousResponseId;
-    const previousResponseId =
-      typeof previousResponseIdValue === 'string' ? previousResponseIdValue : undefined;
+    const { guardrails, _resourceClient: sdk } = this.client as unknown as {
+      guardrails: StageGuardrails;
+      _resourceClient: OpenAI;
+    };
+    const needsHistory = Object.values(guardrails).some((stage: StageGuardrails['input']) =>
+      stage.some(
+        (check) =>
+          check.definition.mediaType === 'text/plain' &&
+          check.definition.metadata?.usesConversationHistory
+      )
+    );
+    options = guardedRequestOptions(options);
+    const { conversation } = kwargs;
+    const previous =
+      kwargs.previous_response_id ?? (kwargs as { previousResponseId?: string }).previousResponseId;
+    if (needsHistory && previous != null && conversation != null) {
+      throw new GuardrailExecutionError('Use either conversation or previous_response_id');
+    }
+    const conversationId = typeof conversation === 'string' ? conversation : conversation?.id;
+    const source =
+      previous != null
+        ? { previous }
+        : conversation != null
+          ? { conversation: conversationId ?? '' }
+          : undefined;
+    if (needsHistory && conversation && typeof conversation === 'object') {
+      kwargs.conversation = { id: conversationId ?? '' };
+    }
+    if (needsHistory && source && options) options = historyRequestOptions(options);
     const priorHistory =
-      await this.client.loadConversationHistoryFromPreviousResponse(previousResponseId);
+      needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
+    const history = (data: string | Message[]) => {
+      const currentTurn = this.client.normalizeConversationHistory(
+        needsHistory && source ? textHistory(data) : data
+      );
+      const normalizedConversation =
+        priorHistory.length > 0
+          ? mergeConversationWithItems(priorHistory, currentTurn)
+          : currentTurn;
+
+      if (
+        needsHistory &&
+        source &&
+        normalizedConversation.some(
+          (entry) =>
+            entry.role === 'tool' ||
+            entry.type === 'tool_result' ||
+            entry.type?.endsWith('_output') ||
+            entry.type?.endsWith('_call')
+        ) &&
+        !normalizedConversation.some((entry) => entry.role === 'user' && entry.content?.trim())
+      ) {
+        throw new GuardrailExecutionError('Missing user goal for Responses tool continuation');
+      }
+
+      return normalizedConversation;
+    };
+
     const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
       this.client,
       input,
       suppressTripwire,
-      priorHistory
+      history
     );
-
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.
     const resourceClient = (this.client as any)._resourceClient;
 
@@ -92,7 +145,7 @@ export class Responses {
       apiParams.safety_identifier = SAFETY_IDENTIFIER;
     }
 
-    const llmResponse = await resourceClient.responses.create(apiParams, requestOptions);
+    const llmResponse = await resourceClient.responses.create(apiParams, options);
 
     // Handle streaming vs non-streaming
     if (stream) {
