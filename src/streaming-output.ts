@@ -13,6 +13,14 @@ const MAX_CHOICES = 16;
 const MAX_CALLS = 128;
 const MAX_TEXT_PARTS = 128;
 const MAX_RESPONSE_ITEMS = 500;
+const CHAT_ANNOTATION_KEYS = new Set([
+  'index',
+  'delta',
+  'finish_reason',
+  'logprobs',
+  'content_filter_results',
+  'content_filter_offsets',
+]);
 const UNSUPPORTED_ACTIONS = [
   'mcp_approval_request',
   'local_shell_call',
@@ -234,10 +242,23 @@ export class StreamOutput {
   }
 
   private chat(chunk: ChatChunk) {
-    for (const { index, delta } of chunk.choices) {
+    for (const item of chunk.choices) {
+      const { index, delta } = item;
       const choice = this.choice(position(index));
+      // Azure asynchronous filtering interleaves annotations without a delta.
+      // Only skip metadata. A message or tool payload must never be skipped.
+      if (delta == null) {
+        if (
+          'content_filter_results' in item &&
+          'content_filter_offsets' in item &&
+          Object.keys(item).every((key) => CHAT_ANNOTATION_KEYS.has(key))
+        ) {
+          continue;
+        }
+        invalid();
+      }
+      if (typeof delta !== 'object' || Array.isArray(delta)) invalid();
       // Keep prose and the deprecated single function separate from indexed calls.
-      if (!delta) invalid();
       choice.textPart(-2, 0, delta.content ?? '');
       if (delta.refusal != null) choice.textPart(-2, 0, delta.refusal, true);
       // ChatCompletionStream accumulates this field, but Choice.Delta omits it.

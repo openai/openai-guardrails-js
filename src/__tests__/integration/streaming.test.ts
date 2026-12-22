@@ -236,6 +236,46 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
   });
 });
 
+describe('Azure asynchronous Chat annotations', () => {
+  const annotation = {
+    index: 0,
+    finish_reason: null,
+    content_filter_results: { hate: { filtered: false, severity: 'safe' } },
+    content_filter_offsets: { check_offset: 0, start_offset: 0, end_offset: 3 },
+  };
+  const chunk = (content: string) => ({ choices: [{ index: 0, delta: { content } }] });
+  async function run(events: unknown[]) {
+    const client = await GuardrailsOpenAI.create(
+      { output: { guardrails: [keywords] } },
+      { apiKey: 'test', fetch: async () => stream(events) }
+    );
+    return client.guardrails.chat.completions.create({
+      model: 'fixture',
+      messages: [{ role: 'user', content: goal }],
+      stream: true,
+    });
+  }
+
+  it('replays annotations in place after checking the whole answer', async () => {
+    const events = [chunk('hel'), { choices: [annotation] }, chunk('lo')];
+    const iterator = await run(events);
+    const delivered = [];
+    for await (const event of iterator) delivered.push(event);
+    expect(delivered.slice(0, -1)).toMatchObject(events);
+    expect(delivered.at(-1)).toMatchObject({ accumulated_text: 'hello' });
+  });
+
+  it('detects a blocked word split around an annotation before replay', async () => {
+    const iterator = await run([chunk('pri'), { choices: [annotation] }, chunk('vate')]);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+  });
+
+  it('rejects choices that mix an annotation and an unchecked message', async () => {
+    const iterator = await run([{ choices: [{ ...annotation, message: { content: 'private' } }] }]);
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
+});
+
 describe('Responses message boundaries', () => {
   it.each([
     { name: 'commentary and final answer', parts: [['Working'], ['private']] },
