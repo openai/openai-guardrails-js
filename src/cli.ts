@@ -42,7 +42,6 @@ interface CliArgs {
   stages?: string[];
   models?: string[];
   latencyIterations?: number;
-  apiKey?: string | null;
   baseUrl?: string | null;
   azureEndpoint?: string | null;
   azureApiVersion?: string;
@@ -56,10 +55,23 @@ interface CliArgs {
  * @returns Parsed arguments.
  */
 function parseArgs(argv: string[]): CliArgs {
+  // Reject the retired flag before any parser branch can consume or echo its value.
+  if (argv.slice(2).some((arg) => arg === '--api-key' || arg.startsWith('--api-key='))) {
+    throw new Error(
+      'Pass credentials via OPENAI_API_KEY or GUARDRAILS_EVAL_API_KEY in the environment.'
+    );
+  }
   const args: CliArgs = { command: '' };
 
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
+    function valueForOption(): string {
+      const value = argv[++i];
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error('Missing value for an option. Check provider and evaluation arguments.');
+      }
+      return value;
+    }
 
     if (arg === '--help' || arg === '-h') {
       args.help = true;
@@ -71,33 +83,33 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === 'eval') {
       args.command = 'eval';
     } else if (arg === '-m' || arg === '--media-type') {
-      args.mediaType = argv[++i];
+      args.mediaType = valueForOption();
     } else if (arg === '--config-path') {
-      args.configPath = argv[++i];
+      args.configPath = valueForOption();
     } else if (arg === '--dataset-path') {
-      args.datasetPath = argv[++i];
+      args.datasetPath = valueForOption();
     } else if (arg === '--batch-size') {
-      args.batchSize = parseInt(argv[++i], 10);
+      args.batchSize = parseInt(valueForOption(), 10);
     } else if (arg === '--output-dir') {
-      args.outputDir = argv[++i];
+      args.outputDir = valueForOption();
     } else if (arg === '--multi-turn') {
       args.multiTurn = true;
     } else if (arg === '--max-parallel-models') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: max-parallel-models must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.maxParallelModels = value;
     } else if (arg === '--benchmark-chunk-size') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: benchmark-chunk-size must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.benchmarkChunkSize = value;
     } else if (arg === '--mode') {
-      const mode = argv[++i];
+      const mode = valueForOption();
       if (mode !== 'evaluate' && mode !== 'benchmark') {
         console.error(`❌ Error: Invalid mode: ${mode}. Must be 'evaluate' or 'benchmark'`);
         process.exit(1);
@@ -114,20 +126,24 @@ function parseArgs(argv: string[]): CliArgs {
         args.models.push(argv[++i]);
       }
     } else if (arg === '--latency-iterations') {
-      const value = parseInt(argv[++i], 10);
+      const value = parseInt(valueForOption(), 10);
       if (Number.isNaN(value) || value <= 0) {
         console.error(`❌ Error: latency-iterations must be positive, got: ${argv[i]}`);
         process.exit(1);
       }
       args.latencyIterations = value;
-    } else if (arg === '--api-key') {
-      args.apiKey = argv[++i];
-    } else if (arg === '--base-url') {
-      args.baseUrl = argv[++i];
-    } else if (arg === '--azure-endpoint') {
-      args.azureEndpoint = argv[++i];
+    } else if (arg === '--base-url' || arg === '--azure-endpoint') {
+      if (args.baseUrl || args.azureEndpoint)
+        throw new Error('Specify only one provider endpoint.');
+      const endpoint = valueForOption();
+      if (!endpoint?.trim() || endpoint.startsWith('-'))
+        throw new Error('Missing provider endpoint.');
+      if (arg === '--base-url') args.baseUrl = endpoint;
+      else args.azureEndpoint = endpoint;
+    } else if (arg.startsWith('--base-url=') || arg.startsWith('--azure-endpoint=')) {
+      throw new Error('Separate the endpoint option and its URL with a space.');
     } else if (arg === '--azure-api-version') {
-      args.azureApiVersion = argv[++i];
+      args.azureApiVersion = valueForOption();
     } else if (!args.configFile && !arg.startsWith('-')) {
       args.configFile = arg;
     }
@@ -205,7 +221,7 @@ function showHelp(): void {
   );
   console.log('API Configuration:');
   console.log(
-    '  --api-key <key>                               API key for OpenAI, Azure OpenAI, or OpenAI-compatible API'
+    '  Set OPENAI_API_KEY for OpenAI or GUARDRAILS_EVAL_API_KEY for an explicit endpoint.'
   );
   console.log(
     '  --base-url <url>                              Base URL for OpenAI-compatible API (e.g., http://localhost:11434/v1)'
@@ -228,7 +244,7 @@ function showHelp(): void {
     '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --models gpt-5.6-sol gpt-5.6-terra'
   );
   console.log(
-    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --api-key your-key --models my-chat-deployment my-mini-deployment'
+    '  guardrails eval --config-path config.json --dataset-path dataset.jsonl --mode benchmark --azure-endpoint https://your-resource.openai.azure.com --models my-chat-deployment my-mini-deployment'
   );
   console.log('  guardrails validate-dataset dataset.jsonl');
 }
@@ -290,15 +306,9 @@ async function handleEvalCommand(args: CliArgs): Promise<void> {
     );
   }
 
-  if (args.azureEndpoint && args.baseUrl) {
-    console.error(
-      '❌ Error: Cannot specify both --azure-endpoint and --base-url. Choose one provider.'
-    );
-    process.exit(1);
-  }
-
-  if (args.azureEndpoint && !args.apiKey) {
-    console.error('❌ Error: --api-key is required when using --azure-endpoint');
+  const apiKey = args.azureEndpoint || args.baseUrl ? process.env.GUARDRAILS_EVAL_API_KEY : null;
+  if ((args.azureEndpoint || args.baseUrl) && !apiKey?.trim()) {
+    console.error('Set GUARDRAILS_EVAL_API_KEY for the selected provider.');
     process.exit(1);
   }
 
@@ -309,7 +319,7 @@ async function handleEvalCommand(args: CliArgs): Promise<void> {
       stages: args.stages || null,
       batchSize: args.batchSize || 32,
       outputDir: args.outputDir || 'results',
-      apiKey: args.apiKey || null,
+      apiKey: apiKey || null,
       baseUrl: args.baseUrl || null,
       azureEndpoint: args.azureEndpoint || null,
       azureApiVersion: args.azureApiVersion || '2025-01-01-preview',

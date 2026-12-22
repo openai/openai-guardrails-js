@@ -126,48 +126,21 @@ describe('moderation guardrail', () => {
     expect(result.tripwireTriggered).toBe(false);
   });
 
-  it('falls back to default client for third-party providers', async () => {
-    // Track whether fallback client was used
-    let fallbackUsed = false;
+  it.each([404, 500])('never retries another provider on HTTP %i', async (status) => {
+    const error = Object.assign(new Error('Provider unavailable'), { status });
+    const create = vi.fn().mockRejectedValue(error);
+    const ctx = { guardrailLlm: { moderations: { create } } };
+    const result = await moderationCheck(ctx, 'test text', ModerationConfig.parse({}));
+    expect(create).toHaveBeenCalledOnce();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(result.executionFailed).toBe(true);
+    expect(result.originalException).toBe(error);
+  });
 
-    // The default mock from vi.mock will be used for the fallback
-    createMock.mockImplementation(async () => {
-      fallbackUsed = true;
-      return {
-        results: [
-          {
-            categories: {
-              [Category.HATE]: false,
-            },
-          },
-        ],
-      };
-    });
-
-    // Create a context client that simulates a third-party provider
-    // When moderation is called, it should raise a 404 error
-    const contextCreateMock = vi.fn().mockRejectedValue({
-      status: 404,
-      message: '404 page not found',
-    });
-
-    const OpenAI = (await import('openai')).default;
-    const thirdPartyClient = new OpenAI({
-      apiKey: 'third-party-key',
-      baseURL: 'https://localhost:8080/v1',
-    });
-    thirdPartyClient.moderations = {
-      create: contextCreateMock,
-    } as unknown as typeof thirdPartyClient.moderations;
-
-    const ctx = { guardrailLlm: thirdPartyClient };
-    const cfg = ModerationConfig.parse({ categories: [Category.HATE] });
-    const result = await moderationCheck(ctx, 'test text', cfg);
-
-    // Verify the fallback client was used (not the third-party one)
-    expect(contextCreateMock).toHaveBeenCalled();
-    expect(fallbackUsed).toBe(true);
-    expect(result.tripwireTriggered).toBe(false);
+  it('treats an empty moderation response as a failed check', async () => {
+    createMock.mockResolvedValue({ results: [] });
+    const result = await moderationCheck({}, 'test text', ModerationConfig.parse({}));
+    expect(result.executionFailed).toBe(true);
   });
 });
 

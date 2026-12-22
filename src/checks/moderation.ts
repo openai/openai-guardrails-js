@@ -80,16 +80,6 @@ export const ModerationContext = z.object({
 export type ModerationContext = z.infer<typeof ModerationContext>;
 
 /**
- * Check if an error is a 404 Not Found error from the OpenAI API.
- *
- * @param error The error to check
- * @returns True if the error is a 404 error
- */
-function isNotFoundError(error: unknown): boolean {
-  return !!(error && typeof error === 'object' && 'status' in error && error.status === 404);
-}
-
-/**
  * Ensure a value is an Error instance.
  * Converts non-Error values to Error instances with a string representation.
  *
@@ -132,7 +122,7 @@ function callModerationAPI(
  * configured categories are detected. Returns a result containing flagged
  * categories, details, and tripwire status.
  *
- * @param ctx Runtime context (unused)
+ * @param ctx Runtime context with optional moderation client
  * @param data User or model text to analyze
  * @param config Moderation config specifying categories to flag
  * @returns GuardrailResult indicating if tripwire was triggered, and details of flagged categories
@@ -149,70 +139,12 @@ export const moderationCheck: CheckFn<ModerationContext, string, ModerationConfi
   const configObj = actualConfig as Record<string, unknown>;
   const categories = (configObj.categories as string[]) || Object.values(Category);
 
-  // Get client from context if available
-  let client: OpenAI | null = null;
-  if (ctx) {
-    const contextObj = ctx as Record<string, unknown>;
-    const candidate = contextObj.guardrailLlm;
-    // Just use whatever is provided, let the try-catch handle validation
-    if (candidate) {
-      client = candidate as OpenAI;
-    }
-  }
-
   try {
-    // Try the context client first, fall back if moderation endpoint doesn't exist
-    let resp: Awaited<ReturnType<typeof callModerationAPI>>;
-    if (client !== null) {
-      try {
-        resp = await callModerationAPI(client, data);
-      } catch (error) {
-        // Moderation endpoint doesn't exist on this provider (e.g., third-party)
-        // Fall back to the OpenAI client
-        if (isNotFoundError(error)) {
-          try {
-            resp = await callModerationAPI(new OpenAI(), data);
-          } catch (fallbackError) {
-            // If fallback fails, return execution failure
-            // This allows runGuardrails to handle based on raiseGuardrailErrors flag
-            const errorObj = ensureError(fallbackError);
-            return {
-              tripwireTriggered: false,
-              executionFailed: true,
-              originalException: errorObj,
-              info: {
-                error: errorObj.message,
-              },
-            };
-          }
-        } else {
-          // Non-404 error from context client - return execution failure
-          // This allows runGuardrails to handle based on raiseGuardrailErrors flag
-          const errorObj = ensureError(error);
-          return {
-            tripwireTriggered: false,
-            executionFailed: true,
-            originalException: errorObj,
-            info: {
-              error: errorObj.message,
-            },
-          };
-        }
-      }
-    } else {
-      // No context client, use fallback
-      resp = await callModerationAPI(new OpenAI(), data);
-    }
-
+    // A configured provider owns this decision, including a missing endpoint.
+    const client = ctx?.guardrailLlm ?? new OpenAI();
+    const resp = await callModerationAPI(client as OpenAI, data);
     const results = resp.results || [];
-    if (!results.length) {
-      return {
-        tripwireTriggered: false,
-        info: {
-          error: 'No moderation results returned',
-        },
-      };
-    }
+    if (!results.length) throw new Error('No moderation results returned');
 
     const outcome = results[0];
     const moderationCategories = outcome.categories || {};
@@ -244,7 +176,6 @@ export const moderationCheck: CheckFn<ModerationContext, string, ModerationConfi
       },
     };
   } catch (error) {
-    console.warn('AI-based moderation failed:', error);
     const errorObj = ensureError(error);
     return {
       tripwireTriggered: false,

@@ -29,7 +29,6 @@ The evals tool is included with the TypeScript package. No additional dependenci
 | `--batch-size` | ❌ | Parallel processing batch size (default: 32) |
 | `--output-dir` | ❌ | Results directory (default: `results/`) |
 | `--multi-turn` | ❌ | Process conversation-aware guardrails turn-by-turn (default: single-pass) |
-| `--api-key` | ❌ | API key for OpenAI, Azure OpenAI, or compatible API |
 | `--base-url` | ❌ | Base URL for OpenAI-compatible API (e.g., Ollama, vLLM) |
 | `--azure-endpoint` | ❌ | Azure OpenAI endpoint URL |
 | `--azure-api-version` | ❌ | Azure OpenAI API version (default: 2025-01-01-preview) |
@@ -194,9 +193,23 @@ results/
 
 The evaluation tool supports OpenAI, Azure OpenAI, and any OpenAI-compatible API.
 
+Inject credentials with your secret manager for each invocation. The CLI rejects
+`--api-key` because arguments can be visible in process listings and shell history.
+
+- Use `OPENAI_API_KEY` for the default OpenAI endpoint.
+- For `--azure-endpoint` or `--base-url` set `GUARDRAILS_EVAL_API_KEY` to a key
+  scoped to that provider for this run. Confirm the destination before switching
+  providers. Use HTTPS for remote services. Keep credentials out of URLs.
+- In code, pass an explicit `apiKey` alongside `baseUrl` or `azureEndpoint`.
+  Replace implicit `OPENAI_BASE_URL` routing with an explicit endpoint. Clear
+  `OPENAI_CUSTOM_HEADERS` for custom providers. Redirects are disabled for them.
+
+Moderation uses the selected provider. A missing endpoint (HTTP 404) now
+returns a failed check. Choose a provider supporting the configured checks.
+
 ### OpenAI (Default)
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --api-key sk-...
+npm run eval -- --config-path config.json --dataset-path data.jsonl
 ```
 
 ### Azure OpenAI
@@ -204,14 +217,14 @@ npm run eval -- --config-path config.json --dataset-path data.jsonl --api-key sk
 Replace `my-chat-deployment` and `my-mini-deployment` with the deployment names from your Azure resource.
 
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --api-key your-azure-key --azure-api-version 2025-01-01-preview --mode benchmark --models my-chat-deployment my-mini-deployment
+npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --azure-api-version 2025-01-01-preview --mode benchmark --models my-chat-deployment my-mini-deployment
 ```
 
 ### Ollama (Local Models)
-Any model which supports the OpenAI interface can be used with `--base-url` and `--api-key`.
+Any model which supports the OpenAI interface can be used with `--base-url`. For an unauthenticated local server use a disposable placeholder for `GUARDRAILS_EVAL_API_KEY`.
 
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --base-url http://localhost:11434/v1 --api-key fake-key --mode benchmark --models llama3 mistral
+npm run eval -- --config-path config.json --dataset-path data.jsonl --base-url http://localhost:11434/v1 --mode benchmark --models llama3 mistral
 ```
 
 ## Features

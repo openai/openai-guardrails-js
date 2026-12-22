@@ -7,7 +7,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { OpenAI } from 'openai';
+import { AzureOpenAI, OpenAI } from 'openai';
 import { defaultSpecRegistry } from '../registry';
 import {
   type GuardrailBundle,
@@ -62,7 +62,7 @@ export class GuardrailEval {
    * @param stages - Specific stages to evaluate (pre_flight, input, output)
    * @param batchSize - Number of samples to process in parallel
    * @param outputDir - Directory to save evaluation results
-   * @param apiKey - API key for OpenAI, Azure OpenAI, or OpenAI-compatible API
+   * @param apiKey - Explicit key required for Azure and custom endpoints. Only default OpenAI may use OPENAI_API_KEY.
    * @param baseUrl - Base URL for OpenAI-compatible API (e.g., http://localhost:11434/v1)
    * @param azureEndpoint - Azure OpenAI endpoint (e.g., https://your-resource.openai.azure.com)
    * @param azureApiVersion - Azure OpenAI API version (e.g., 2025-01-01-preview)
@@ -442,55 +442,57 @@ export class GuardrailEval {
   }
 
   private _createContext(): Context {
-    // Azure OpenAI
-    if (this.azureEndpoint) {
-      // Validate API key availability
+    if (this.azureEndpoint !== null && this.baseUrl !== null) {
+      throw new Error('Choose either baseUrl or azureEndpoint.');
+    }
+    const endpoint = this.azureEndpoint ?? this.baseUrl;
+    if (endpoint === null) {
+      if (process.env.OPENAI_BASE_URL?.trim()) {
+        throw new Error(
+          'Set baseUrl and a provider-specific apiKey explicitly instead of OPENAI_BASE_URL.'
+        );
+      }
       const apiKey = this.apiKey || process.env.OPENAI_API_KEY;
-      if (!apiKey) {
-        throw new Error(
-          'API key is required for Azure OpenAI. Please provide --api-key or set OPENAI_API_KEY environment variable.'
-        );
-      }
+      if (!apiKey?.trim()) throw new Error('OPENAI_API_KEY environment variable is required.');
+      return { guardrailLlm: new OpenAI({ apiKey, baseURL: 'https://api.openai.com/v1' }) };
+    }
 
-      const azureKwargs: Record<string, string> = {
-        azureEndpoint: this.azureEndpoint,
-        apiVersion: this.azureApiVersion,
+    if (!this.apiKey?.trim()) {
+      throw new Error('An explicit provider-specific apiKey is required for custom endpoints.');
+    }
+    // The SDK automatically merges OPENAI_CUSTOM_HEADERS into outgoing requests.
+    if (process.env.OPENAI_CUSTOM_HEADERS?.trim()) {
+      throw new Error('Unset OPENAI_CUSTOM_HEADERS before evaluating a custom endpoint.');
+    }
+    const url = new URL(endpoint);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) {
+      throw new Error('Use an HTTP(S) provider URL without credentials, query or fragment.');
+    }
+    const options = {
+      apiKey: this.apiKey,
+      adminAPIKey: null,
+      organization: null,
+      project: null,
+      webhookSecret: null,
+      fetchOptions: { redirect: 'error' as const },
+    };
+    if (this.azureEndpoint !== null) {
+      if (url.protocol !== 'https:') throw new Error('Azure endpoints require HTTPS.');
+      return {
+        guardrailLlm: new AzureOpenAI({
+          ...options,
+          apiVersion: this.azureApiVersion,
+          baseURL: `${url.href.replace(/\/$/, '')}/openai`,
+        }),
       };
-      if (this.apiKey) {
-        azureKwargs.apiKey = this.apiKey;
-      }
-
-      // Note: Azure OpenAI client creation would need AzureOpenAI import
-      // For now, fall back to regular OpenAI with base URL
-      const openaiClient = new OpenAI({
-        apiKey: apiKey,
-        baseURL: `https://${this.azureEndpoint.replace(/^https?:\/\//, '')}/openai/deployments`,
-      });
-      console.info(`event="client_created" type="azure" endpoint="${this.azureEndpoint}"`);
-      return { guardrailLlm: openaiClient };
     }
-    // OpenAI or OpenAI-compatible API
-    else {
-      const openaiKwargs: Record<string, string> = {};
-      if (this.apiKey) {
-        openaiKwargs.apiKey = this.apiKey;
-      } else if (process.env.OPENAI_API_KEY) {
-        openaiKwargs.apiKey = process.env.OPENAI_API_KEY;
-      } else {
-        throw new Error(
-          'OPENAI_API_KEY environment variable is required. Please set it with: export OPENAI_API_KEY="your-api-key-here"'
-        );
-      }
-      if (this.baseUrl) {
-        openaiKwargs.baseURL = this.baseUrl;
-        console.info(`event="client_created" type="openai_compatible" base_url="${this.baseUrl}"`);
-      } else {
-        console.info(`event="client_created" type="openai"`);
-      }
-
-      const openaiClient = new OpenAI(openaiKwargs);
-      return { guardrailLlm: openaiClient };
-    }
+    return { guardrailLlm: new OpenAI({ ...options, baseURL: url.href }) };
   }
 
   private _isValidStage(pipelineBundles: PipelineConfig, stage: string): boolean {
@@ -836,8 +838,8 @@ export async function runEvaluationCLI(args: {
     args.batchSize || DEFAULT_BATCH_SIZE,
     args.outputDir || 'results',
     args.apiKey || null,
-    args.baseUrl || null,
-    args.azureEndpoint || null,
+    args.baseUrl ?? null,
+    args.azureEndpoint ?? null,
     args.azureApiVersion || '2025-01-01-preview',
     args.mode || 'evaluate',
     args.models || null,
