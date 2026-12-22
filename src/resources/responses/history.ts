@@ -18,8 +18,9 @@ const item = z
 // Only text parts can supply a goal. In particular, an image-only user entry
 // must neither become the goal nor hide the preceding tool result.
 export function textHistory(
-  items: ReadonlyArray<{ role?: string | undefined; content?: unknown }>
+  items: string | ReadonlyArray<{ role?: string | undefined; content?: unknown }>
 ) {
+  if (typeof items === 'string') return items.trim() ? items : [];
   return items.flatMap((entry) => {
     if (entry.role !== 'user') return [entry];
     const value = entry.content;
@@ -97,6 +98,9 @@ async function collect(
 
   const request = {
     timeout: Math.min(options.timeout ?? client.timeout, MAX_DURATION_MS),
+    ...(options.fetchOptions?.redirect === 'error' && {
+      fetchOptions: { redirect: 'error' as const },
+    }),
     maxRetries: 0,
     signal,
   };
@@ -202,6 +206,7 @@ export function historyRequestOptions(options: OpenAI.RequestOptions): OpenAI.Re
     'duplex',
     'highWaterMark',
   ]);
+  if (transport.redirect === 'error') safeOptions.add('redirect');
   const allowed = new Set(['x-client-request-id', 'x-request-id', 'traceparent', 'tracestate']);
   if (
     names.some((name) => typeof name !== 'string' || !allowed.has(name.toLowerCase())) ||

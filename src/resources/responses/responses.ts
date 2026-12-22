@@ -98,7 +98,7 @@ export class Responses {
     const priorHistory =
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
     const currentTurn = this.client.normalizeConversationHistory(
-      needsHistory && source && Array.isArray(input) ? textHistory(input) : input
+      needsHistory && source ? textHistory(input) : input
     );
     const normalizedConversation =
       priorHistory.length > 0 ? mergeConversationWithItems(priorHistory, currentTurn) : currentTurn;

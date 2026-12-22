@@ -106,9 +106,15 @@ describe('Responses history', () => {
       .withOptions({ project: 'my-project' })
       .responses.create(
         { model: 'test', input: 'First user goal', conversation: { id: 'conv' } },
-        { timeout: 3000, headers: { 'X-Client-Request-Id': 'trace' }, query: {}, fetchOptions: {} }
+        {
+          timeout: 3000,
+          headers: { 'X-Client-Request-Id': 'trace' },
+          query: {},
+          fetchOptions: { redirect: 'error' },
+        }
       );
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls.map(([, request]) => request.redirect)).toEqual(['error', 'error']);
     expect(new Headers(fetch.mock.calls[1][1].headers).get('x-client-request-id')).toBe('trace');
     expect(dispatch).toHaveBeenCalledWith(
       expect.objectContaining({ conversation: { id: 'conv' }, input: 'First user goal' })
@@ -127,6 +133,16 @@ describe('Responses history', () => {
       value === null ? null : 'initial'
     );
     expect(fetch.mock.calls[1][1].cache).toBe('no-store');
+  });
+
+  it.each(['', '  '])('checks saved tool results after blank input %j', async (input) => {
+    const { client, dispatch, judge } = await setup(() => page([goal, call, result]));
+    await expect(
+      client.responses.create({ model: 'test', conversation: 'conv', input })
+    ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+    expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('prevents a continuation with stored tool activity and no text goal', async () => {
