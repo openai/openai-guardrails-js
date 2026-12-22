@@ -75,10 +75,52 @@ describe.each(['OpenAI', 'Azure'] as const)('%s PII size rejection in preflight'
 });
 
 describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
+  it('masks a folded email across text parts without altering other content', async () => {
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+      Response.json(api === 'chat' ? { choices: [] } : { output: [] })
+    );
+    const client = new PreflightClient(new OpenAI({ apiKey: 'test-key', fetch }), false);
+    const type = api === 'chat' ? 'text' : 'input_text';
+    const image =
+      api === 'chat'
+        ? { type: 'image_url', image_url: { url: 'https://example.org/image' } }
+        : { type: 'input_image', image_url: 'https://example.org/image', detail: 'auto' };
+    const content = [
+      { type, text: '  📬: Zm9vQGV4' },
+      image,
+      { type, text: 'YW1w' },
+      { type, text: 'bGUub3Jn!  ' },
+    ];
+    const messages = [{ role: 'user', content }];
+    const result =
+      api === 'chat'
+        ? await new Chat(client).completions.create({ model: 'test-model', messages })
+        : await new Responses(client).create({ model: 'test-model', input: messages });
+    expect(result.guardrail_results.preflight[0].info.checked_text).toBe(
+      '📬: <EMAIL_ADDRESS_ENCODED>!'
+    );
+    const request = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+    expect((api === 'chat' ? request.messages : request.input)[0].content).toEqual([
+      { type, text: '  📬: <EMAIL_ADDRESS>' },
+      image,
+      { type, text: '<EMAIL_ADDRESS>' },
+      { type, text: '<EMAIL_ADDRESS>!  ' },
+    ]);
+    expect(content[0].text).toBe('  📬: Zm9vQGV4');
+  });
+
   const ssns = ['123-45-6789 ', ' 111-22-3333', '444-55-6666 '].map((value) =>
     Buffer.from(value).toString('base64')
   );
   it.each([
+    {
+      description: 'one folded Base64 email',
+      entities: [PIIEntity.EMAIL_ADDRESS],
+      parts: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      checked: '<EMAIL_ADDRESS_ENCODED>',
+      hidden: ['Zm9vQGV4', 'YW1wbGUub3Jn'],
+      expected: ['<EMAIL_ADDRESS>', '<EMAIL_ADDRESS>'],
+    },
     {
       description: 'street addresses',
       entities: [PIIEntity.LOCATION],

@@ -71,6 +71,8 @@ all surrounding text.
 
 The check accepts up to 1 MiB of UTF-8 text and reports up to 100,000
 redacted spans. Custom patterns share a 50 ms execution deadline per check.
+The total length of custom matches, including overlaps and token scans,
+is limited to 8,388,608 UTF-16 code units per check.
 The search for repeated credentials compares at most 8,388,608 UTF-16 code
 units. If a scan exceeds a limit or custom pattern execution fails, the
 tripwire triggers, `info.error` describes the failure, `masked_text` is

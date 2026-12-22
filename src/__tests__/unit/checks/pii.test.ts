@@ -6,6 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _clearDeprecationWarnings, PIIConfig, PIIEntity, pii } from '../../../checks/pii';
 
 describe('pii guardrail', () => {
+  it('preserves long combining sequences and masks the following identifier at its source offsets', async () => {
+    const marks = '\u0315'.repeat(8_000) + '\u0300'.repeat(8_000);
+    const prefix = 'A\u0301 👩‍💻 x' + marks + '\u200b ';
+    const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], block: false });
+    const result = await pii({}, prefix + 'test@exam\u2063ple.org!', config);
+    expect(result.info.checked_text).toBe(prefix + '<EMAIL_ADDRESS>!');
+  });
+
   it('keeps defaults independent when a parsed config or result metadata is mutated', async () => {
     const first = PIIConfig.parse({});
     const second = PIIConfig.parse({});

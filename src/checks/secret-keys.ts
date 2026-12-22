@@ -489,10 +489,32 @@ function markCustomMatches(
     }
   }
 
+  // A match can consume the next credential's label. Restart after its
+  // first character and keep overlaps that extend the covered range.
+  // Bound repeated work even for greedy expressions under the VM deadline.
+  let remaining = MAX_REPEAT_COMPARISONS;
+  function* matches(regex: RegExp, input: string) {
+    regex.lastIndex = 0;
+    let covered = 0;
+    let next = 0;
+    for (let match = regex.exec(input); match; match = regex.exec(input)) {
+      const end = regex.lastIndex;
+      remaining -= match[0].length;
+      if (remaining < 0) throw new Error('Custom pattern scan limit exceeded');
+      // Keep every ordinary global match, even if a new overlap contains
+      // it. Its value may recur without the matching context elsewhere.
+      const ordinary = match.index >= next;
+      if (ordinary) next = match.index + Math.max(1, match[0].length);
+      if (ordinary || end > covered) yield match;
+      covered = Math.max(end, covered);
+      regex.lastIndex = covered === input.length ? next : match.index + 1;
+    }
+  }
+
   for (const source of patterns) {
     const regex = new RegExp(source, 'g');
     const zeroWidth = new Set<number>();
-    for (const match of text.matchAll(regex)) {
+    for (const match of matches(regex, text)) {
       if (!match[0]) {
         zeroWidth.add(match.index);
         continue;
@@ -505,7 +527,7 @@ function markCustomMatches(
     for (const { 0: token, index } of text.matchAll(/\S+/g)) {
       let matched = false;
       for (const candidate of tokenVariants(token)) {
-        for (const match of candidate.matchAll(regex)) {
+        for (const match of matches(regex, candidate)) {
           matched = true;
           if (match[0]) {
             rememberMatchPart(match[0]);

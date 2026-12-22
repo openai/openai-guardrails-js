@@ -733,6 +733,20 @@ describe('secret key guardrail', () => {
     }
   });
 
+  it('redacts overlapping starts of one custom pattern and repeats of the last value', async () => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['label\\s+\\w+'] });
+    const result = await secretKeysCheck({}, 'before label label dummy and dummy after', config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.masked_text).toBe('before <SECRET> and <SECRET> after');
+    expect(JSON.stringify(new GuardrailTripwireTriggered(result))).not.toContain('dummy');
+  });
+
+  it('keeps the original repeated value inside a newly overlapping match', async () => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['abc|bcXYdef|(?<=abc)XY'] });
+    const result = await secretKeysCheck({}, 'XY abcXYdef', config);
+    expect(result.info.masked_text).toBe('<SECRET> <SECRET>');
+  });
+
   it('merges overlapping multiword patterns and retains anchored token matching', async () => {
     const cfg = SecretKeysConfig.parse({
       threshold: 'permissive',
@@ -1002,6 +1016,14 @@ describe('secret key guardrail', () => {
     for (const custom_regex of [['['], ['x'.repeat(1025)], Array(33).fill('x')]) {
       expect(SecretKeysConfig.safeParse({ custom_regex }).success).toBe(false);
     }
+  });
+
+  it('blocks when long overlapping custom matches exceed the scan budget', async () => {
+    const config = SecretKeysConfig.parse({ custom_regex: ['a+'] });
+    const result = await secretKeysCheck({}, 'a'.repeat(5000) + ' after', config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.error).toBeDefined();
+    expect(result.info.masked_text).toBe('<SECRET>');
   });
 
   it('interrupts pathological custom patterns and blocks without returning the input', () => {

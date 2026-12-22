@@ -24,7 +24,14 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { maskPii, normalizePii, piiMatcher } from './utils/pii';
+import {
+  foldedPartMasks,
+  foldedPii,
+  maskPii,
+  normalizePii,
+  piiMatcher,
+  type ReplacementSpan,
+} from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -204,10 +211,12 @@ export abstract class GuardrailsBaseClient {
     }
 
     const piiMappings: Record<string, string> = {};
+    const folded: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
+        Object.assign(folded, foldedPii.get(detected));
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
             piiMappings[entity] = `<${entityType}>`;
@@ -226,13 +235,14 @@ export abstract class GuardrailsBaseClient {
     const originalStringData = typeof data === 'string' ? data : undefined;
     const findMatches = piiMatcher(piiMappings);
 
-    const maskText = (text: string): string => {
+    const maskText = (text: string, normalized?: string, extra?: ReplacementSpan[]): string => {
       if (typeof text !== 'string') {
         return text as unknown as string;
       }
 
-      const normalized = normalizePii(text);
+      normalized ??= normalizePii(text);
       const spans = findMatches(normalized, text);
+      if (extra) for (const span of extra) spans.push(span);
       if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
@@ -258,10 +268,19 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
+      const normalized = Object.keys(folded).length
+        ? currentContent
+            .filter(ContentUtils.isText)
+            .map((part) => normalizePii((part as TextContentPart).text ?? ''))
+        : undefined;
+      const masks = normalized && foldedPartMasks(normalized, folded);
+      let index = 0;
       modifiedContent = currentContent.map((part) => {
         if (ContentUtils.isText(part)) {
           const textPart = part as TextContentPart;
-          return { ...textPart, text: maskText(textPart.text) };
+          const text = maskText(textPart.text, normalized?.[index], masks?.[index]);
+          index++;
+          return { ...textPart, text };
         }
         return part;
       });
