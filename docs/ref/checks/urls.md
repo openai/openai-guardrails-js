@@ -12,6 +12,38 @@ Advanced URL detection and filtering guardrail that prevents access to unauthori
 
 ## Configuration
 
+The filter validates settings when the guardrails are initialized. Supply
+`url_allow_list` as an array of strings and use booleans for `block_userinfo`
+and `allow_subdomains`. For `allowed_schemes`, use a string, an array of
+strings or a JavaScript `Set` of strings with at least one nonempty scheme.
+
+### Destination matching
+
+The filter uses the WHATWG URL parser to compare hosts and paths. For example,
+`https://example.com/docs\..\private` resolves to `/private` and fails an
+allow list restricted to `https://example.com/docs`. Results retain the
+original link text.
+
+- Separate links with whitespace. The filter recognizes some adjacent links,
+  such as `https://example.com/docs,https://other.example`, and checks both
+  the full token and the links it identifies. Other punctuation and link
+  combinations may be treated as part of a single URL.
+- To limit repeated parsing of the same text, the filter tracks overlapping
+  candidates separately in each scan. Explicit and scheme-relative URLs
+  share one scan. Paths on bare domains and paths on bare IPv4 addresses
+  each have their own scan. If a scan exceeds 16 overlapping candidates,
+  the filter blocks the enclosing token and keeps checking individual
+  links. Adjacent links can be independent, and there is no overall limit
+  on the number of links in the text.
+- A scheme-relative link such as `//example.com/docs` follows the same
+  destination rules as a bare URL. Scheme restrictions apply when the link
+  includes an explicit scheme.
+- Enclose IPv6 addresses in brackets, including in allow list entries such as
+  `https://[2001:db8::1]:8443/docs`.
+- IPv4 address and CIDR entries match only IPv4 hosts. Numeric forms such as
+  `//3221225985` resolve to `192.0.2.1`. DNS names never match an IPv4 range,
+  even `0.0.0.0/0`.
+
 ### Control characters and scope
 
 The filter checks `mailto:` links against `allowed_schemes` even when the

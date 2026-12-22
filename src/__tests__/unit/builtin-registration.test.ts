@@ -20,6 +20,37 @@ describe('built-in registration order', () => {
     vi.resetModules();
   });
 
+  it('validates URL Filter settings at instantiation and keeps context independent', async () => {
+    const { UrlsConfig, UrlsContext } = await import('../../checks/urls');
+    const { defaultSpecRegistry } = await import('../../registry');
+    const { instantiateGuardrails } = await import('../../runtime');
+    const name = 'URL Filter';
+    const spec = defaultSpecRegistry.get(name);
+    expect(spec?.configSchema).toBe(UrlsConfig);
+    expect(spec?.ctxRequirements).toBe(UrlsContext);
+
+    for (const config of [
+      { block_userinfo: 'false' },
+      { allow_subdomains: 1 },
+      { url_allow_list: 'example.test' },
+      { allowed_schemes: [] },
+    ]) {
+      await expect(instantiateGuardrails({ guardrails: [{ name, config }] })).rejects.toThrow(
+        "Failed to instantiate guardrail 'URL Filter'"
+      );
+    }
+
+    const [defaults, custom] = await instantiateGuardrails({
+      guardrails: [
+        { name, config: {} },
+        { name, config: { allowed_schemes: 'HTTP:', url_allow_list: ['example.test'] } },
+      ],
+    });
+    expect(defaults.config).toEqual(UrlsConfig.parse({}));
+    expect((await defaults.run({}, 'http://example.test')).tripwireTriggered).toBe(true);
+    expect((await custom.run({}, 'http://example.test')).tripwireTriggered).toBe(false);
+  });
+
   it.each([
     ['checks barrel', () => import('../../checks')],
     ['package entry point', () => import('../../index')],

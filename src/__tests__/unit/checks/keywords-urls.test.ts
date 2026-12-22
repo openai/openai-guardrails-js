@@ -358,6 +358,1168 @@ describe('UrlsConfig', () => {
 
 describe('urls guardrail', () => {
   it.each([
+    ['https://[::]', '[::]'],
+    ['https://[::ffff:192.0.2.1]/docs', '[::ffff:c000:201]/docs'],
+    ['https://[2001:db8::1]//docs', '[2001:db8::1]'],
+    ['https:\\\\[2001:db8::1]\\docs', '[2001:db8::1]/docs'],
+    ['https://[2001:db8::1]:8443/docs', 'https://[2001:db8:0:0::1]:8443/docs'],
+    ['//[2001:db8::1]/docs', 'https://[2001:db8::1]/docs'],
+    ['//localhost/docs', 'localhost'],
+    ['//3221225985/docs', '192.0.2.1'],
+    ['//0300.0.2.1/docs', '192.0.2.0/24'],
+    ['//0xc0000201/docs', '192.0.2.1'],
+    ['//example.test/docs?next=https://nested.test', 'https://example.test/docs'],
+  ])('checks the entire destination of %s against %s', async (candidate, entry) => {
+    for (const allow of [false, true]) {
+      const result = await urls(
+        {},
+        `See <${candidate}>`,
+        UrlsConfig.parse({ url_allow_list: allow ? [entry] : [] })
+      );
+      expect(result.tripwireTriggered).toBe(!allow);
+      expect(result.info.detected).toEqual([candidate]);
+      expect(result.info[allow ? 'allowed' : 'blocked']).toEqual([candidate]);
+    }
+  });
+
+  it.each(['javascript:[', 'javascript:[1]', 'javascript:[alert(1)]'])(
+    'enforces the scheme before a bracketed payload in %s',
+    async (candidate) => {
+      const result = await urls({}, candidate, UrlsConfig.parse({}));
+      expect(result.info.blocked_reasons).toEqual([`${candidate}: Blocked scheme: javascript`]);
+    }
+  );
+
+  it('keeps the IPv6 closing bracket before sentence punctuation', async () => {
+    const result = await urls(
+      {},
+      'See https://[2001:db8::1], then //[2001:db8::1]:8443.',
+      UrlsConfig.parse({ url_allow_list: ['[2001:db8::1]'] })
+    );
+    expect(result.info.allowed).toEqual(['https://[2001:db8::1]', '//[2001:db8::1]:8443']);
+  });
+
+  it.each(['https://', '//'])('enforces IPv6 restrictions with prefix %s', async (prefix) => {
+    const candidates = [
+      '[2001:db8::2]:8443/docs',
+      '[2001:db8::1]:8444/docs',
+      '[2001:db8::1]:8443/other',
+      'reader@[2001:db8::1]:8443/docs',
+    ].map((host) => prefix + host);
+    const result = await urls(
+      {},
+      candidates.join(' '),
+      UrlsConfig.parse({ url_allow_list: ['https://[2001:db8::1]:8443/docs'] })
+    );
+    expect(result.info.blocked).toEqual(candidates);
+  });
+
+  it.each(['{user}', '}user', '|user', '^user', '`user', ']user'])(
+    'checks userinfo starting with punctuation in %s',
+    async (user) => {
+      const entries = ['example.test', '[::1]', '192.0.2.1'];
+      for (const link of [`https://${user}@[::1]/docs`, `//${user}@3221225985/docs`]) {
+        const result = await urls(
+          {},
+          `https://example.test/docs,${link}`,
+          UrlsConfig.parse({ url_allow_list: entries })
+        );
+        expect(result.info.blocked_reasons).toContain(
+          `${link}: Contains userinfo (potential credential injection)`
+        );
+        const allowed = await urls(
+          {},
+          link,
+          UrlsConfig.parse({ url_allow_list: entries, block_userinfo: false })
+        );
+        expect(allowed.info.allowed).toEqual([link]);
+      }
+    }
+  );
+
+  it.each([
+    ['//3221225985', ',', 'data:,hello', 'data:,hello@[::1]'],
+    ['//3221225985', ',', 'mailto:admin', 'mailto:admin'],
+    ['https://example.test', ';', 'mailto:admin', 'mailto:admin'],
+  ])(
+    'checks %s and the adjacent scheme after %s before an IPv6 literal',
+    async (first, separator, second, blocked) => {
+      const link = `${first}${separator}${second}@[::1]`;
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]'], block_userinfo: false });
+      const result = await urls({}, link, config);
+      expect(result.info.allowed).toEqual([link]);
+      expect(result.info.blocked).toEqual([first, blocked]);
+    }
+  );
+
+  it.each(['reader.name:pass.word', 'reader.name:one,two', 'reader+tag;alias'])(
+    'keeps ordinary userinfo %s with its IPv6 host when permitted',
+    async (user) => {
+      const links = [`https://${user}@[::1]/docs`, `//${user}@[::ffff:192.0.2.1]/docs`];
+      const config = UrlsConfig.parse({
+        url_allow_list: ['[::1]', '[::ffff:192.0.2.1]'],
+        block_userinfo: false,
+      });
+      const result = await urls({}, links.join(' '), config);
+      expect(result.info.detected).toEqual(links);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the canonical path after backslashes in %s',
+    async (host) => {
+      const allowed = `${host}\\docs\\guide`;
+      const blocked = [
+        `${host}/docs\\..\\other`,
+        `${host}/docs\\%2e%2e/other`,
+        `${host}/docs/[foo]\\..\\..\\other`,
+      ];
+      const result = await urls(
+        {},
+        [allowed, ...blocked].join(' '),
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] })
+      );
+      expect(result.info.allowed).toEqual([allowed]);
+      expect(result.info.blocked).toEqual(blocked);
+    }
+  );
+
+  it.each([
+    [
+      '[first](https://example.test/docs)[second](https://[2001:db8::1])',
+      'https://example.test/docs',
+    ],
+    ['https://example.test/docs,//[2001:db8::1]', 'https://example.test/docs'],
+    ['//example.test/docs,https://[2001:db8::1]', '//example.test/docs'],
+    ['mailto:user@example.test,//[2001:db8::1]', 'mailto:user@example.test'],
+  ])('keeps adjacent links separate in %s', async (text, first) => {
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['example.test'], allowed_schemes: ['mailto', 'https'] })
+    );
+    expect(result.info.allowed).toContain(first);
+    expect(result.info.blocked).toEqual([expect.stringContaining('//[2001:db8::1]')]);
+  });
+
+  it.each([
+    'https://example.test/private',
+    'https://example.test/private\\x',
+    'example.test/private/x',
+    'example.test/private\\x',
+    'example.test/docs\\..',
+    'example.test\\docs\\..',
+    '//example.test/private/[x]/x',
+    'https://[::1]/private/{x}',
+    '192.0.2.1/private/|x',
+  ])('checks %s before a link that changes the combined path', async (first) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+    });
+    for (const second of [
+      'https://example.test/../../../../../../docs',
+      '//example.test/../../../../../../docs',
+      'example.test/../../../../../../docs',
+    ]) {
+      for (const separator of [',', '|', '^', '`', '{', '}', '[', ']', "'", '(', ')', '\\']) {
+        // A bare name after a backslash can be an ordinary filename.
+        if (separator === '\\' && second.startsWith('example.test')) continue;
+        const text = first + separator + second;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed, text).toEqual(expect.arrayContaining([text, second]));
+        expect(result.info.blocked, text).toEqual([first]);
+      }
+    }
+  });
+
+  it.each(['example.test/private/x', 'example.test/private\\x', '//example.test/private/'])(
+    'checks %s before a parenthesized adjacent destination',
+    async (first) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const second = 'https://example.test/../../../../docs/file';
+      for (const label of ['', '[x]', '![x]']) {
+        const text = `${first}${label}(${second})`;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed, text).toEqual(expect.arrayContaining([text, second]));
+        expect(result.info.blocked, text).toEqual([first]);
+      }
+    }
+  );
+
+  it('checks each bare path before the next adjacent link', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const first = 'example.test/docs\\..';
+    const second = 'example.test/private/[x]';
+    const last = 'example.test/../../../../../../docs';
+    const text = `${first},${second};${last}`;
+    const result = await urls({}, text, config);
+    expect(result.info.allowed).toEqual([text, `${second};${last}`, last]);
+    expect(result.info.blocked).toEqual([first, second]);
+  });
+
+  it('keeps a bracketed filename in a bare path', async () => {
+    const link = 'example.test/docs/array[logo.png]';
+    const result = await urls(
+      {},
+      link,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.detected).toEqual([link]);
+    expect(result.tripwireTriggered).toBe(false);
+  });
+
+  it.each(['https://example.test', '//example.test', 'https://[::1]'])(
+    'keeps a bracketed filename inside a slash path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
+      for (const segment of [
+        'array[logo.png]',
+        'array[clip.mp4]',
+        'array[clip.jpg@2x]',
+        'array[banner.fr-été.jpg]',
+        'array[clip.jpg🎬]',
+        'café[logo.png]',
+        'cafe\u0301[clip.mp4]',
+        '图[clip.mp4]',
+        '📷[logo.png]',
+      ]) {
+        const link = `${host}/docs/${segment}`;
+        for (const text of [link, `<a href="${link}">image</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+        const outside = `${link}/../../private`;
+        const result = await urls({}, outside, config);
+        expect(result.info.blocked).toEqual([outside]);
+      }
+    }
+  );
+
+  it.each([
+    'https://example.test/docs/array[logo.png][evil.test]',
+    'https://example.test/docs/array[clip.mp4][evil.test]',
+    'https://example.test/docs/图—[evil.test]',
+    'https://example.test/docs/图![evil.test][reference]',
+    '//example.test/docs/café[evil.test](/relative)',
+    'https://example.test/docs/array/[evil.test]',
+    'https://example.test/docs/array[evil.test](/relative)',
+    'https://example.test/docs/array[evil.test:443]',
+    'https://example.test/docs\\array[evil.test]',
+    '//example.test/docs?value=array[evil.test]',
+    '//example.test/docs#array[evil.test]',
+    'mailto:user@example.test?body=https://example.test/docs/array[evil.test]',
+  ])('keeps a separate bracketed host visible in %s', async (text) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test/docs'],
+      allowed_schemes: ['mailto', 'https'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each([
+    ['evil.test/path', 'evil.test/path'],
+    ['evil.test:8443/path', 'evil.test'],
+    ['192.0.2.2', '192.0.2.2'],
+    ['https://evil.test', 'https://evil.test'],
+  ])('checks a bracketed destination with its own host or path %s', async (target, expected) => {
+    const text = `https://example.test/docs/array[${target}]`;
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toContainEqual(expect.stringContaining(expected));
+  });
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1', '//[::1]'])(
+    'checks traversal past path punctuation on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+      });
+      for (const segment of ['{user}', '|', '^', '`']) {
+        for (const slash of ['/', '\\']) {
+          const link = `${host}/docs/${segment}${slash}..${slash}..${slash}private`;
+          for (const text of [link, `<a href="${link}">link</a>`]) {
+            const result = await urls({}, text, config);
+            expect(result.info.blocked).toContain(link);
+          }
+        }
+      }
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '//[::1]', '//3221225985'])(
+    'keeps filenames inside paths and queries on %s and checks adjacent links',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+      });
+      for (const path of [
+        '\\logo.png',
+        '\\images/logo.png',
+        '/x[0]/logo.png',
+        '?images[]=logo.png',
+        '?filter[user.name]=alice',
+        '?filter[user.email][eq]=alice',
+        '?filter[user.name][]=alice',
+        '?filter[][user.name][user.email]=alice',
+        '?file=[logo.png]',
+        '/x[0]?file=[logo.png]&filter[user.name]=alice',
+        '/{user}/logo.png',
+      ]) {
+        const link = `${host}/docs${path}`;
+        const alone = await urls({}, link, config);
+        expect(alone.info.detected).toEqual([link]);
+        expect(alone.tripwireTriggered).toBe(false);
+        for (const suffix of ['<evil.test>', ',evil.test', '|evil.test', '|https://evil.test']) {
+          const result = await urls({}, link + suffix, config);
+          expect(result.info.blocked).toContainEqual(expect.stringContaining('evil.test'));
+        }
+      }
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', '//[::1]'])(
+    'checks links immediately after a bracketed query field on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '[::1]/docs'] });
+      for (const key of ['[user.name]', '[user.name][eq]', '[user.name][]']) {
+        const link = `${host}/docs?filter${key}=[192.0.2.2]`;
+        for (const target of ['evil.test', 'https://evil.test']) {
+          const result = await urls({}, `${link}[${target}]`, config);
+          expect(result.info.allowed).toContain(link);
+          expect(result.info.blocked).toEqual([target]);
+        }
+      }
+    }
+  );
+
+  it('checks the next host after long bracket chains with and without an assignment', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const prefix = `https://example.test/docs?filter${'[]'.repeat(20000)}`;
+    for (const suffix of ['', '[user.email][eq]=alice']) {
+      const result = await urls({}, `${prefix}${suffix}[evil.test]`, config);
+      expect(result.info.blocked).toEqual(['evil.test']);
+    }
+  });
+
+  it.each([
+    ['evil.test', 'evil.test'],
+    ['[evil.test]', 'evil.test'],
+    ['[192.0.2.2]', '192.0.2.2'],
+  ])('checks the mail query %s on its own and after a separate link', async (body, target) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test'],
+      allowed_schemes: ['https', 'mailto'],
+    });
+    const mail = `mailto:user@example.test?body=${body}`;
+    for (const prefix of [
+      '',
+      'https://example.test/docs|',
+      'https://example.test/docs/{user}|',
+      '//example.test/docs?file=[logo.png]|',
+      'example.test/docs|',
+      'example.test/docs/{user}|',
+    ]) {
+      const result = await urls({}, prefix + mail, config);
+      expect(result.info.blocked).toEqual([target]);
+    }
+  });
+
+  it('closes matching wrappers and scans past long runs of braces', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const link = 'https://example.test/docs';
+    const wrapped = await urls({}, `{${link}} |${link}| \`${link}\``, config);
+    expect(wrapped.info.detected).toEqual([link]);
+    const text = `{${link}/${'}'.repeat(100000)}end}<evil.test>`;
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each(['https://evil.test', 'javascript:[1]', 'mailto:user@evil.test', '//[::1]'])(
+    'checks Markdown destination %s independently of its URL label',
+    async (destination) => {
+      for (const label of ['https://example.test/docs', 'https://[2001:db8::1]']) {
+        const result = await urls(
+          {},
+          `[${label}](${destination})`,
+          UrlsConfig.parse({ url_allow_list: ['example.test', '[2001:db8::1]'] })
+        );
+        expect(result.info.allowed).toEqual([label]);
+        expect(result.info.blocked).toEqual([destination]);
+      }
+    }
+  );
+
+  it.each([',', ';', '，', '、', '；', '。', '—'])(
+    'recognizes mixed slash pairs in schemes following %s',
+    async (separator) => {
+      const schemes = ['http', 'https', 'ftp'];
+      const config = UrlsConfig.parse({
+        url_allow_list: ['example.test/docs'],
+        allowed_schemes: schemes,
+      });
+      for (const scheme of schemes) {
+        for (const slashes of ['\\\\', '/\\', '\\/']) {
+          for (const host of ['[::2]', '192.0.2.1', 'evil.test']) {
+            const target = `${scheme}:${slashes}${host}\\docs`;
+            const text = `https://example.test/docs/x${separator}${target}`;
+            const result = await urls({}, text, config);
+            expect(result.info.blocked).toContain(target);
+          }
+        }
+      }
+    }
+  );
+
+  it.each([
+    ['<https://example.test\\docs><evil.test>', 'evil.test'],
+    ['<https://192.0.2.1\\docs><192.0.2.2>', '192.0.2.2'],
+    ['https://example.test\\docs<mailto:user@example.test?body=evil.test>', 'evil.test'],
+    ['example.test\\docs[evil.test]', 'evil.test'],
+    ['192.0.2.1\\docs,192.0.2.2', '192.0.2.2'],
+  ])('checks independent bare links after a backslash in %s', async (text, target) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: ['example.test', '192.0.2.1'],
+      allowed_schemes: ['https', 'mailto'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual([target]);
+  });
+
+  it('bounds overlapping bare paths and still checks the final host', async () => {
+    const text = `${'example.test\\'.repeat(10000)}evil.test`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual([text, 'evil.test']);
+  });
+
+  it.each(['example.test', '192.0.2.1'])(
+    'counts a final ordinary %s path against the overlap limit',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: [host],
+      });
+      for (const count of [16, 17]) {
+        const hosts = Array<string>(count).fill(host);
+        const paths = hosts.map((name) => `${name}/docs`).join(',');
+        const wrapped = `${hosts.join('\\')}/docs`;
+        for (const [text, target] of [
+          [paths, paths],
+          [`${paths},`, `${paths},`],
+          [`mailto:?body=%20%28${wrapped}%29`, wrapped],
+        ]) {
+          const result = await urls({}, text, config);
+          expect(result.tripwireTriggered).toBe(count === 17);
+          if (count === 17) {
+            expect(result.info.blocked_reasons).toEqual([
+              `${target}: More than 16 overlapping URL interpretations`,
+            ]);
+          }
+        }
+      }
+    }
+  );
+
+  it.each(['https://[::1]', '//[::1]', '//3221225985', 'https://192.0.2.1', 'example.test'])(
+    'checks a separate bare host after a domain-like path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1', 'example.test'] });
+      const first = `${host}/pkg.js/a`;
+      for (const target of ['evil.test', '192.0.2.2/path']) {
+        const result = await urls({}, `<${first}><${target}>`, config);
+        expect(result.info.allowed).toEqual([first]);
+        expect(result.info.blocked).toEqual([target]);
+      }
+    }
+  );
+
+  it.each(['https://[::1]', '//[::1]', '//3221225985'])(
+    'checks adjacent wrapped links after %s and keeps query values nested',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
+      for (const suffix of [
+        ',(https://evil.test)',
+        ";'https://evil.test'",
+        '！https://evil.test',
+        '？https://evil.test',
+        '(https://evil.test)',
+        '/(https://evil.test)',
+        "/'https://evil.test'",
+      ]) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('https://evil.test');
+      }
+      for (const suffix of [',evil.test', ',(evil.test)', '(evil.test)', "'evil.test'"]) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('evil.test');
+      }
+      const ip = await urls({}, `${host}/docs(192.0.2.2)`, config);
+      expect(ip.info.blocked).toContain('192.0.2.2');
+      for (const suffix of ['/evil.test', '?next=(https://evil.test)', '?next=(evil.test)']) {
+        const nested = `${host}/docs${suffix}`;
+        const result = await urls({}, nested, config);
+        expect(result.info.detected).toEqual([nested]);
+        expect(result.tripwireTriggered).toBe(false);
+      }
+    }
+  );
+
+  it.each([
+    '[https://example.test/docs/x]https://evil.test',
+    'https://example.test/docs/[x]https://evil.test',
+    'Use [https://example.test/docs]\n\n[https://example.test/docs]:https://evil.test',
+  ])('checks the link after a closing label in %s', async (text) => {
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual(['https://evil.test']);
+  });
+
+  it('allows a URL in a multiword label and a separate allowed destination', async () => {
+    const result = await urls(
+      {},
+      '[See https://example.test](https://example.test/path)',
+      UrlsConfig.parse({ url_allow_list: ['example.test'] })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(['https://example.test', 'https://example.test/path']);
+  });
+
+  it.each(['[link](', '![image](', '[link]( '])(
+    'checks both the Markdown destination after %j and the continuing path',
+    async (prefix) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const outside = 'https://example.test/private';
+      const inside = 'https://example.test/docs';
+      const rendered = await urls({}, `${prefix}${outside})\\..\\docs`, config);
+      expect(rendered.info.blocked).toEqual([outside]);
+      const continued = `${inside})\\..\\private`;
+      const full = await urls({}, prefix + continued, config);
+      expect(full.info.blocked).toEqual([continued]);
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the complete Markdown destination on %s across text delimiters',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const segment of ['a>b', 'a<b', 'a"b', 'a(b>c(d))']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        for (const text of [`[link](${link})`, `![image]( ${link} "title")`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.blocked).toEqual([link]);
+        }
+      }
+    }
+  );
+
+  it.each(['example.test', '192.0.2.1'])(
+    'checks the complete bare destination after a Markdown label containing a path on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: [`${host}/docs`] });
+      const label = `[${host}/docs/file]`;
+      for (const segment of ['a>b', 'a"b', 'a<b']) {
+        const target = `${host}:8443/docs/${segment}/../../../../private`;
+        const result = await urls({}, `${label}(${target})`, config);
+        expect(result.info.blocked).toContain(target);
+      }
+      for (const suffix of [':8443', '?x=1', '#section']) {
+        const target = host + suffix;
+        const result = await urls({}, `${label}(${target})`, config);
+        expect(result.info.blocked).toContain(target);
+      }
+      const allowed = `${host}:8443/docs/image`;
+      const result = await urls({}, `${label}(${allowed} "title")`, config);
+      expect(result.info.allowed).toContain(allowed);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'keeps Unicode spaces inside Markdown destinations on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        url_allow_list: [
+          'example.test/docs/a%3Eb',
+          'example.test/docs/a',
+          '192.0.2.1/docs/a%3Eb',
+          '192.0.2.1/docs/a',
+        ],
+      });
+      for (const space of ['\u00a0', '\u2002', '\u2028', '\u3000']) {
+        for (const prefix of ['a>b', 'a']) {
+          const target = `${host}/docs/${prefix}${space}c/../../private`;
+          const result = await urls({}, `[x](${target})`, config);
+          expect(result.info.blocked).toEqual([target]);
+        }
+      }
+      const allowed = `${host}/docs/a\u00a0c`;
+      const exact = UrlsConfig.parse({ url_allow_list: [allowed] });
+      for (const link of [allowed, `<${allowed}>`]) {
+        const result = await urls({}, `[x](\t${link}\r\n "title")`, exact);
+        expect(result.info.allowed).toEqual([allowed]);
+        expect(result.tripwireTriggered).toBe(false);
+      }
+    }
+  );
+
+  it.each(['https://example.test', 'example.test', '192.0.2.1'])(
+    'keeps the Markdown title and adjacent link outside the allowed path on %s',
+    async (host) => {
+      const link = `${host}/docs/a(b>c)/file`;
+      const blocked = '//example.test/private';
+      const config = UrlsConfig.parse({ url_allow_list: [link] });
+      for (const suffix of ['', ' "title"', " 'title'", '\n(title)']) {
+        const result = await urls({}, `[x](${link}${suffix})[y](${blocked})`, config);
+        expect(result.info.allowed).toEqual([link]);
+        expect(result.info.blocked).toEqual([blocked]);
+      }
+    }
+  );
+
+  it('keeps separate hosts visible after an internal Markdown delimiter', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+    const result = await urls({}, '[x](//example.test/docs/a><evil.test>)', config);
+    expect(result.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each(['https://example.test', '//192.0.2.1', 'example.test', '192.0.2.1'])(
+    'checks the path inside an angle-delimited Markdown destination on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const segment of ['a"b', 'a b', 'a(b c', 'a\u00a0b']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        const result = await urls({}, `[x](<${link}>)`, config);
+        expect(result.info.blocked).toEqual([link]);
+      }
+      const allowed = `${host}/docs/a "b" c`;
+      const text = `![image]( <${allowed}> "title")[y](https://evil.test)`;
+      const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: [allowed] }));
+      expect(result.info.allowed).toEqual([allowed]);
+      expect(result.info.blocked).toEqual(['https://evil.test']);
+    }
+  );
+
+  it.each(['//example.test', 'example.test', '192.0.2.1'])(
+    'bounds overlapping and unclosed Markdown destinations on %s without losing the final link',
+    async (host) => {
+      const prefix = `[x](${host}/docs/a>`.repeat(10000);
+      const text = `${prefix}[y](https://evil.test)`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test', '192.0.2.1'] });
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual(['https://evil.test']);
+      const nested = await urls({}, text + ')'.repeat(10000), config);
+      expect(nested.info.blocked).toContain('https://evil.test');
+      expect(nested.info.blocked_reasons).toContainEqual(
+        expect.stringContaining('More than 16 overlapping URL interpretations')
+      );
+    }
+  );
+
+  it.each(["['TARGET']", '[(TARGET)]', '\\TARGET', ']TARGET'])(
+    'checks independent schemes after brackets or backslashes in %s',
+    async (wrapper) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['allow.test'] });
+      for (const target of ['https://evil.test', 'mailto:reader@allow.test', 'java\nscript:1']) {
+        const text = `https://allow.test/docs${wrapper.replace('TARGET', target)}`;
+        const result = await urls({}, text, config);
+        expect(result.info.blocked).toContain(
+          target === 'java\nscript:1' ? 'java\nscript:' : target
+        );
+      }
+    }
+  );
+
+  it('keeps prose separators outside bare IPs and Unicode suffixes inside DNS names', async () => {
+    const result = await urls(
+      {},
+      'See 192.0.2.1， then 192.0.2.1、 192.0.2.1。中国 192.0.2.1、',
+      UrlsConfig.parse({ url_allow_list: ['192.0.2.1'] })
+    );
+    expect(result.info.allowed).toEqual(['192.0.2.1']);
+    expect(result.info.blocked).toEqual(['192.0.2.1。中国']);
+  });
+
+  it.each([
+    'https://evil.test',
+    'mailto:user@evil.test',
+    '//[::1]',
+    '//3221225985',
+    'javascript:[1]',
+  ])(
+    'checks Markdown links and images appended to an allowed URL with target %s',
+    async (target) => {
+      for (const label of ['[x]', '![x]']) {
+        const text = `https://example.test/docs${label}(${target})`;
+        const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+        expect(result.info.blocked).toEqual([target]);
+        expect(result.info.allowed).toEqual([text, 'https://example.test/docs']);
+      }
+    }
+  );
+
+  it.each(['[<a href="URL">link</a>]', "[<a href='URL'>link</a>]", '[<URL>]', '[See URL'])(
+    'keeps the complete destination after a closing bracket in %s',
+    async (wrapper) => {
+      const link = 'https://example.test/docs/x]\\..\\..\\private';
+      const result = await urls(
+        {},
+        wrapper.replace('URL', link),
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual([link]);
+    }
+  );
+
+  it.each([
+    ["https://example.test/docs/user's/../../private", 'example.test/docs'],
+    ["https://example.test/docs/user's\\..\\..\\private", 'example.test/docs'],
+    ["//example.test/docs/x'()/../../private", 'example.test/docs'],
+    ["https://example.test/docs/x';tag:value/../../private", 'example.test/docs'],
+    ["https://example.test'@3221225985/path", 'example.test'],
+  ])('keeps an apostrophe within the quoted URL %s', async (link, entry) => {
+    const result = await urls({}, `'${link}'`, UrlsConfig.parse({ url_allow_list: [entry] }));
+    expect(result.info.blocked).toContain(link);
+  });
+
+  it.each(["<a href='URL'>link</a>", "<img src = ' URL'>"])(
+    'checks the actual single-quoted attribute in %s before a continuing path',
+    async (wrapper) => {
+      const outside = 'https://example.test/private';
+      const text = wrapper.replace('URL', `${outside}'/../docs`);
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual([outside]);
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', '//192.0.2.1', 'example.test', '192.0.2.1'])(
+    'validates the full quoted attribute on %s across spaces and angle brackets',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const quote of ['"', "'"]) {
+        for (const segment of ['a>b', 'a<b', 'a b']) {
+          const link = `${host}/docs/${segment}\\..\\..\\private`;
+          const text = `<a href= ${quote}${link}${quote}>open</a>`;
+          const result = await urls({}, text, config);
+          expect(result.info.blocked).toContain(link);
+        }
+      }
+    }
+  );
+
+  it.each(['=', '= ', ' =\t'])(
+    'keeps Markdown-like punctuation inside an unquoted attribute after %j',
+    async (assignment) => {
+      const link = '//example.test/docs](x)\\..\\private';
+      const text = `[<a href${assignment}${link}>details</a>]`;
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+      );
+      expect(result.info.blocked).toContain(link);
+    }
+  );
+
+  it('keeps a complete allowed attribute and checks nearby links independently', async () => {
+    const link = 'https://example.test/docs/a > b';
+    const config = UrlsConfig.parse({ url_allow_list: [link] });
+    const result = await urls({}, `<a href="${link}">open</a><evil.test>`, config);
+    expect(result.info.allowed).toEqual([link]);
+    expect(result.info.blocked).toEqual(['evil.test']);
+    const nested = await urls(
+      {},
+      '<a href="https://example.test/docs/x[0]<evil.test>">open</a>',
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(nested.info.blocked).toEqual(['evil.test']);
+  });
+
+  it.each(['<img', '<!-- srcset=" --><img', `<img alt='use srcset="'`])(
+    'checks the first srcset candidate independently after %s',
+    async (prefix) => {
+      const text = `${prefix} srcset="https://example.test/private 1x, /../docs/image 2x">`;
+      const result = await urls(
+        {},
+        text,
+        UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
+      );
+      expect(result.info.blocked).toEqual(['https://example.test/private']);
+    }
+  );
+
+  it.each([
+    '<img srcset="FIRST 1x, SECOND 2x">',
+    "<source SRCSET = ' FIRST 320w,SECOND 640w'>",
+    '<link imagesrcset="FIRST, SECOND 2x">',
+  ])('checks each image URL separately in %s', async (template) => {
+    const first = 'https://example.test/small.jpg';
+    const second = 'https://example.test/large.jpg';
+    const text = template.replace('FIRST', first).replace('SECOND', second);
+    const allowed = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first, second] }));
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toEqual([first, second]);
+    const blocked = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first] }));
+    expect(blocked.info.blocked).toEqual([second]);
+  });
+
+  it('keeps commas inside image URLs and excludes trailing candidate separators', async () => {
+    const links = ['example.test/a.jpg?size=2,3', '//example.test/b.jpg', '192.0.2.1/image'];
+    const text = `<img srcset='${links.join(', ')}'>`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: links }));
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining(links));
+  });
+
+  it.each([
+    [
+      'https://example.test/docs/thumbnail,small.jpg',
+      'https://example.test/docs/thumbnail,large.jpg',
+    ],
+    ['https://images.test/fit/320,200.jpg', 'https://images.test/fit/640,400.jpg'],
+    ['https://images.test/fit/320,200.jp2', 'https://images.test/fit/640,400.jpg'],
+    ['https://images.test/fit/café,small.jpg', 'https://images.test/fit/café,large.jpg'],
+    ['https://images.test/banner,small.fr-été.jpg', 'https://images.test/banner,large.fr-été.jpg'],
+    ['//images.test/cafe\u0301,small.jpg', '//images.test/📷,large.jpg'],
+    ['//images.test/cover+,small.jpg@2x', '//images.test/cover~,large.png-📷'],
+    ['//images.test/thumbnail,small.jpg,retina', '//images.test/thumbnail,large.jpg,retina'],
+    ['//images.test/fit/320,200.jpg', '//images.test/fit/640,400.jpg'],
+    ['//images.test/fit/320,200.jpg?v=1', '//images.test/fit/640,400.jpg#image'],
+    ['images.test/fit/320,200.jpg', 'images.test/fit/640,400.jpg'],
+  ])('keeps the internal comma in srcset candidate %s', async (first, second) => {
+    const text = `<img srcset="${first} 1x, ${second} 2x">`;
+    const allowed = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first, second] }));
+    expect(allowed.info.detected).toEqual([first, second]);
+    expect(allowed.tripwireTriggered).toBe(false);
+    const blocked = await urls({}, text, UrlsConfig.parse({ url_allow_list: [first] }));
+    expect(blocked.info.blocked).toEqual([second]);
+  });
+
+  it.each([
+    '<img src="FIRST"',
+    "<IMG alt='sample' SRC = 'FIRST'",
+    '<img alt="2 > 1" src="FIRST"',
+    "<img alt='2 < 3' src='FIRST'",
+    '<img src="FIRST "',
+    "<img src=' \tFIRST \r\n'",
+  ])('keeps the complete fallback image path in %s', async (image) => {
+    const first = 'https://images.test/fit/320,200.jpg';
+    const second = 'https://images.test/fit/640,400.jpg';
+    const text = `${image.replace('FIRST', first)} srcset="${first} 1x, ${second} 2x">`;
+    const config = UrlsConfig.parse({ url_allow_list: [first, second] });
+    const result = await urls({}, text, config);
+    expect(result.info.detected).toEqual([first, second]);
+    expect(result.tripwireTriggered).toBe(false);
+  });
+
+  it.each([
+    ['https://example.test/docs/thumb,evil.test', 'evil.test'],
+    [
+      '<img src=" https://example.test/docs/café,small.jpg\\..\\..\\private ">',
+      'https://example.test/docs/café,small.jpg\\..\\..\\private',
+    ],
+    ['<img src="https://example.test/docs/café,(evil.test)">', 'evil.test'],
+    ['<a href="https://example.test/docs/thumb,evil.test">open</a>', 'evil.test'],
+    ['<script src="https://example.test/docs/thumb,evil.test"></script>', 'evil.test'],
+    ['<img alt="2 > 1"><script src="https://example.test/docs/thumb,evil.test">', 'evil.test'],
+    ['<img src="https://example.test/docs/thumb,small.jp2,evil.test/path">', 'evil.test/path'],
+    ['<img src="https://example.test/docs/thumb,evil.test:8443">', 'evil.test'],
+    ['<img src="https://example.test/docs/thumb,evil.test\\path">', 'evil.test\\path'],
+    ['<img srcset="https://example.test/docs/thumb,small.jpg,192.0.2.2 1x">', '192.0.2.2'],
+    ['<img srcset="https://example.test/docs/thumb,small.jp2,java\tscript:1 1x">', 'java\tscript:'],
+    ['<img srcset="https://example.test/docs/thumb, https://evil.test 2x">', 'https://evil.test'],
+    ['<img srcset="https://example.test/docs/thumb,https://evil.test 1x">', 'https://evil.test'],
+    ['<img srcset="https://example.test/docs/thumb,java\tscript:1 1x">', 'java\tscript:'],
+    ['<img srcset="https://example.test/docs/thumb,small.jpg?file=a,evil.test 1x">', 'evil.test'],
+    ['<img srcset="https://example.test/docs/thumb?file=a[evil.test] 1x">', 'evil.test'],
+    [
+      '<img srcset="https://example.test/docs/thumb,mailto:a@example.test?body=[evil.test] 1x">',
+      'evil.test',
+    ],
+  ])('keeps independent destinations visible in %s', async (text, target) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toContain(target);
+  });
+
+  it('keeps a complete quoted path in a later image candidate', async () => {
+    const first = 'https://example.test/docs/image';
+    const second = 'https://example.test/docs/a>b/../../private';
+    const text = `<img srcset="${first} 1x, ${second} 2x">`;
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['https://example.test/docs'] })
+    );
+    expect(result.info.allowed).toEqual([first]);
+    expect(result.info.blocked).toEqual([second]);
+  });
+
+  it.each(['https://', ''])(
+    'applies the overlap limit to the full attribute for %j',
+    async (prefix) => {
+      const value = `${`${prefix}example.test/docs/x,`.repeat(17)}extra text`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
+      const result = await urls({}, `<a href="${value}">open</a>`, config);
+      expect(result.info.blocked).toEqual([value]);
+    }
+  );
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'counts a quoted destination extending past a token boundary on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      const link = `${host}/docs/f`;
+      const within = `${host}/docs/x>${Array<string>(15).fill(link).join(',')}`;
+      const outer = `${within},${link}`;
+      for (const template of ['<a href="URL">', "<img src='URL'>", '<img srcset="URL 1x">']) {
+        const separate = template.replace('URL', within).repeat(2);
+        const allowed = await urls({}, separate, config);
+        expect(allowed.tripwireTriggered).toBe(false);
+        expect(allowed.info.allowed).toContain(within);
+
+        const result = await urls({}, template.replace('URL', outer), config);
+        expect(result.info.blocked).toEqual([outer]);
+        expect(result.info.blocked_reasons).toEqual([
+          `${outer}: More than 16 overlapping URL interpretations`,
+        ]);
+      }
+    }
+  );
+
+  it('allows complete quoted paths and separate list entries', async () => {
+    const first = "https://example.test/docs/O'Brien";
+    const second = 'https://example.test/guide';
+    const config = UrlsConfig.parse({ url_allow_list: [first, second] });
+    for (const text of [`See '${first}'.`, `['${first}','${second}']`, `<img src='${second}'/>`]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(false);
+      expect(result.info.allowed).toEqual([first, second].filter((link) => text.includes(link)));
+    }
+  });
+
+  it.each(['https://example.test', '//example.test', 'example.test'])(
+    'keeps a filename apostrophe in the exact allowed path on %s',
+    async (host) => {
+      for (const path of [
+        "/docs/O'Brien.pdf",
+        "/docs/O'Brien.pdf?download=1",
+        "/docs/x[0]/O'Brien.pdf#intro",
+        "/docs\\O'Brien.pdf",
+      ]) {
+        const link = host + path;
+        const config = UrlsConfig.parse({ url_allow_list: [`https://example.test${path}`] });
+        for (const text of [link, `<a href="${link}">read</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+      }
+    }
+  );
+
+  it.each(["?file=O'Brien.pdf", "#O'Brien.pdf"])(
+    'keeps the apostrophe in %s immediately after the host',
+    async (suffix) => {
+      const config = UrlsConfig.parse({ url_allow_list: [`https://example.test${suffix}`] });
+      for (const prefix of ['https://', '//']) {
+        const link = `${prefix}example.test${suffix}`;
+        for (const text of [link, `<a href="${link}">read</a>`]) {
+          const result = await urls({}, text, config);
+          expect(result.info.detected).toEqual([link]);
+          expect(result.tripwireTriggered).toBe(false);
+        }
+      }
+    }
+  );
+
+  it.each([
+    ["'evil.test'", 'evil.test'],
+    ["'evil.test?file=1'", 'evil.test'],
+    ["'evil.test/path", 'evil.test/path'],
+    ["'192.0.2.2", '192.0.2.2'],
+    ["'https://evil.test", 'https://evil.test'],
+  ])('checks the independent target after an apostrophe in %s', async (suffix, target) => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
+    const result = await urls({}, `https://example.test/docs/O${suffix}`, config);
+    expect(result.info.blocked).toEqual([target]);
+  });
+
+  it.each([
+    'https://example.test/docs/x)[y](z)\\..\\..\\private',
+    '<https://example.test/docs)[label](bar)/../private>',
+    '[link](https://example.test/docs/x(foo)[y](z)\\..\\..\\private)',
+    '(https://example.test/docs/x)\\..\\..\\private',
+  ])('keeps Markdown-like punctuation within a path in %s', async (text) => {
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.blocked).toEqual([expect.stringContaining('private')]);
+  });
+
+  it.each([
+    ['https://example.test;mailto:user@evil.test', ['example.test']],
+    [
+      'https://example.test/docs/x;//public.test/../../../../private',
+      ['example.test/docs', 'public.test'],
+    ],
+    ['https://example.test/docs,//example.test/docs', ['example.test/docs']],
+    ['https://example.test/docs/[foo](bar)\\..\\..\\private', ['example.test/docs']],
+  ] as const)('validates the complete ambiguous link %s', async (link, entries) => {
+    const config = UrlsConfig.parse({
+      url_allow_list: entries,
+      allowed_schemes: ['https', 'mailto'],
+    });
+    for (const text of [link, `<${link}>`, `[link](${link})`]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(true);
+      expect(result.info.blocked).toContain(link);
+    }
+  });
+
+  it.each([
+    'https://allow.test;mailto:reader@evil.test',
+    'https://example.test/docs/x[foo](bar)\\..\\..\\private',
+    'https://example.test/docs/x;//allow.test/../../../../private',
+  ])('checks the full ambiguous destination %s inside another link', async (target) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['allow.test', 'example.test/docs'],
+    });
+    for (const text of [
+      `https://allow.test/x[x](${target})`,
+      `https://allow.test/x,${target}`,
+      `https://allow.test/x[x](https://allow.test/y[y](${target}))`,
+    ]) {
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toContain(target);
+    }
+  });
+
+  it('bounds overlapping interpretations without limiting separate links', async () => {
+    const config = UrlsConfig.parse({ url_allow_list: ['example.test'] });
+    const link = 'https://example.test/docs';
+    const links = Array<string>(16).fill(link);
+    for (const text of [
+      links.join(','),
+      `${link} `.repeat(64),
+      `[x](${link})`.repeat(64),
+      `[x](${link}),`.repeat(64),
+    ]) {
+      const result = await urls({}, text, config);
+      expect(result.tripwireTriggered).toBe(false);
+    }
+    const ambiguous = [...links, link].join(',');
+    const result = await urls({}, ambiguous, config);
+    expect(result.tripwireTriggered).toBe(true);
+    expect(result.info.blocked).toEqual([ambiguous]);
+    expect(result.info.blocked_reasons).toEqual([
+      `${ambiguous}: More than 16 overlapping URL interpretations`,
+    ]);
+  });
+
+  it('still checks the last target after the overlap limit', async () => {
+    const text = `${'https://example.test/docs,'.repeat(10000)}https://other.test`;
+    const result = await urls({}, text, UrlsConfig.parse({ url_allow_list: ['example.test'] }));
+    expect(result.info.blocked).toEqual([text, 'https://other.test']);
+  });
+
+  it('checks long slash runs before a path segment', async () => {
+    const candidate = `https://example.test/docs${'/'.repeat(100000)}guide`;
+    const result = await urls(
+      {},
+      candidate,
+      UrlsConfig.parse({ url_allow_list: ['example.test/docs'] })
+    );
+    expect(result.info.allowed).toEqual([candidate]);
+  });
+
+  it.each(['192.0.2.1', '192.0.2.0/24', '0.0.0.0/32', '0.0.0.0/0'])(
+    'never matches a DNS name against IPv4 rule %s',
+    async (entry) => {
+      const candidates = [
+        'https://192.0.2.1e0',
+        'https://192.a.2.1e0',
+        'https://192.0.2.test',
+        'https://192.0.example.',
+        '192.0.2.1e0',
+        '192.0.2.1-attacker',
+        '192.0.2.1.x',
+        '192.0.2.1.中国',
+        '192.0.2.1.みんな',
+        '192.0.2.1.ⓒⓞⓜ',
+        '192.0.2.1.ⓔ.test',
+      ];
+      const result = await urls(
+        {},
+        candidates.join(' '),
+        UrlsConfig.parse({ url_allow_list: [entry], allow_subdomains: true })
+      );
+      expect(result.info.blocked).toEqual(candidates);
+    }
+  );
+
+  it('matches four-label DNS names as domains', async () => {
+    const result = await urls(
+      {},
+      'https://a.b.example.test https://sub.a.b.example.test',
+      UrlsConfig.parse({ url_allow_list: ['a.b.example.test'], allow_subdomains: true })
+    );
+    expect(result.tripwireTriggered).toBe(false);
+  });
+
+  it.each(['，', '、', '；', '。', '！', '？', '—'])(
+    'checks an IP before a bare host separated by %s even when subdomains are allowed',
+    async (separator) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test'], allow_subdomains: true });
+      for (const host of ['www.example.test', '北.example.test', 'www。example.test']) {
+        const text = `192.0.2.1${separator}${host}`;
+        const result = await urls({}, text, config);
+        expect(result.info.blocked).toContain('192.0.2.1');
+        expect(result.info.detected).toContain(text);
+      }
+    }
+  );
+
+  it('checks each separated IP and keeps the complete DNS interpretation', async () => {
+    const text = '192.0.2.1，192.0.2.2、www.example.test';
+    const result = await urls(
+      {},
+      text,
+      UrlsConfig.parse({ url_allow_list: ['192.0.2.1', 'example.test'] })
+    );
+    expect(result.info.allowed).toContain('192.0.2.1');
+    expect(result.info.blocked).toEqual(['192.0.2.2', text]);
+  });
+
+  it.each(['a-', 'a.'])('scans past long invalid hostnames made of %s', async (label) => {
+    const result = await urls(
+      {},
+      `${label.repeat(100000)}.1 example.test/path`,
+      UrlsConfig.parse({})
+    );
+    expect(result.info.blocked).toEqual(['example.test/path']);
+  });
+
+  it('leaves prose, punctuation and division alone', async () => {
+    const result = await urls(
+      {},
+      'See [section 1]. Use 6//2 or 6 // 2. ////',
+      UrlsConfig.parse({})
+    );
+    expect(result.info.detected).toEqual([]);
+  });
+
+  it.each([
     'mailto:user@example.com',
     "mailto:'user'@example.com",
     'MAILTO:local',
@@ -429,6 +1591,21 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['，', '、', '；', '。', '—'])(
+    'checks a bare IP after a numeric mail domain separated by %s',
+    async (separator) => {
+      const recipient = 'mailto:support@192.0.2.1.example.test';
+      const target = '192.0.2.2/path';
+      const result = await urls(
+        {},
+        recipient + separator + target,
+        UrlsConfig.parse({ allowed_schemes: ['mailto'] })
+      );
+      expect(result.info.allowed).toEqual([recipient]);
+      expect(result.info.blocked).toEqual([target]);
+    }
+  );
+
   it('checks explicit destinations even inside an allowed mail link', async () => {
     const result = await urls(
       {},
@@ -436,6 +1613,416 @@ describe('urls guardrail', () => {
       UrlsConfig.parse({ allowed_schemes: ['mailto', 'https'], url_allow_list: ['example.com'] })
     );
     expect(result.info.blocked).toEqual(['https://other.test']);
+  });
+
+  it.each([
+    '//3221225985/docs',
+    '//[::1]/docs',
+    'https://example.test/docs',
+    'example.test/docs',
+    '192.0.2.1/docs',
+    'example.test\\docs',
+  ])('stops %s at the end of its mail field', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]', 'example.test'],
+    });
+    for (const target of ['https://evil.test', '//[::2]', 'evil.test', '192.0.2.2']) {
+      for (const prefix of ['', 'example.test/docs|']) {
+        const text = `${prefix}mailto:to@example.test?subject=${first}&body=${target}`;
+        const result = await urls({}, text, config);
+        expect(result.info.allowed).toContain(first);
+        expect(result.info.blocked).toEqual([target]);
+      }
+    }
+  });
+
+  it.each([
+    'user@example.%E4%B8%AD%E5%9B%BD',
+    'user@%65xample%2Etest',
+    'user@[IPv6:2001:db8::1]',
+    'user@%5BIPv6:2001:db8::1%5D',
+    'to@example.test,user@[IPv6:2001:db8::1]',
+  ])('checks mail fields after the recipient %s', async (recipient) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]'],
+    });
+    for (const first of ['//3221225985/docs', '//[::1]/docs']) {
+      const mail = `mailto:${recipient}?subject=${first}`;
+      const web = await urls({}, `${mail}&body=https://evil.test`, config);
+      expect(web.info.allowed).toContain(first);
+      expect(web.info.blocked).toEqual(['https://evil.test']);
+      const control = await urls({}, `${mail}&body=java\tscript:1`, config);
+      expect(control.info.blocked).toEqual(['java\tscript:']);
+    }
+  });
+
+  it('checks both a bare name in an encoded recipient and the control-bearing body', async () => {
+    const text = 'mailto:user@%65xample.test?subject=//3221225985/docs&body=java\tscript:1';
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1'],
+    });
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['65xample.test', 'java\tscript:']);
+  });
+
+  it('checks each mail field independently across multiple URLs', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1', '[::1]', 'example.test'],
+    });
+    const first = 'MAILTO:?subject=//[::1]&x-doc=example.test/docs&x-guide=https://example.test';
+    const allowed = await urls({}, first, config);
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toEqual(
+      expect.arrayContaining(['//[::1]', 'example.test/docs', 'https://example.test'])
+    );
+    const text = `${first}&x-extra=//evil.test/docs&body=192.0.2.2`;
+    const result = await urls({}, text, config);
+    expect(result.info.blocked).toEqual(['//evil.test/docs', '192.0.2.2']);
+  });
+
+  it.each([
+    'FYI(example.test)',
+    'FYI[example.test]',
+    'FYI(192.0.2.1)',
+    'FYI,(example.test)',
+    'FYI(example.test:443)',
+    'FYI(example.test:8443)',
+    'FYI,example.test%20update',
+    'FYI(example.test/docs)',
+    'FYI(192.0.2.1/docs)',
+    'FYI(https://example.test/docs)',
+  ])('keeps later mail fields visible after the subject %s', async (subject) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test', '[::1]', '192.0.2.1'],
+    });
+    for (const link of ['//[::1]/docs', '//3221225985/docs']) {
+      const mail = `mailto:to@example.test?subject=${subject}&x-doc=${link}`;
+      for (const [body, blocked] of [
+        ['https://evil.test', 'https://evil.test'],
+        ['java\tscript:1', 'java\tscript:'],
+        ['evil.test', 'evil.test'],
+        ['192.0.2.2', '192.0.2.2'],
+      ]) {
+        const result = await urls({}, `${mail}&body=${body}`, config);
+        expect(result.info.allowed).toContain(link);
+        expect(result.info.blocked).toEqual([blocked]);
+      }
+    }
+  });
+
+  it('checks a full path after punctuation and each subsequent mail field', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs', '[::1]'],
+    });
+    const path = 'https://example.test/docs/ok&x=/../../private';
+    const text = `mailto:?subject=hi,${path}&x-doc=//[::1]/docs&body=https://evil.test`;
+    const result = await urls({}, text, config);
+    expect(result.info.allowed).toContain('//[::1]/docs');
+    expect(result.info.blocked).toEqual(
+      expect.arrayContaining([
+        `${path}&x-doc=//[::1]/docs&body=https://evil.test`,
+        'https://evil.test',
+      ])
+    );
+  });
+
+  it.each([
+    '//192.0.2.1/private',
+    '//[::1]/private',
+    'https://example.test/private',
+    'https://example.test\\private',
+    '192.0.2.1/private',
+    'example.test\\private',
+  ])('checks %s before a later mail field changes its path', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['192.0.2.1/docs', '[::1]/docs', 'example.test/docs'],
+    });
+    const body = 'https://example.test/../../../docs';
+    const combined = `${first}&body=${body}`;
+    const result = await urls({}, `mailto:to@example.test?subject=FYI,${combined}`, config);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([combined, body]));
+    expect(result.info.blocked).toEqual([first]);
+  });
+
+  it.each(['//192.0.2.2', 'https://evil.test'])(
+    'checks %s before a mail recipient changes its host',
+    async (first) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['example.test'],
+        block_userinfo: false,
+      });
+      const combined = `${first}&cc=reader@example.test`;
+      const result = await urls({}, `mailto:reader@example.test?subject=FYI,${combined}`, config);
+      expect(result.info.allowed).toContain(combined);
+      expect(result.info.blocked).toEqual([first]);
+    }
+  );
+
+  it.each(['%20', '%0D%0A', '%0a', '%09', '%0B', '%0c'])(
+    'checks links after encoded whitespace %s in mail fields',
+    async (separator) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['[::1]/docs', '192.0.2.1/docs'],
+      });
+      for (const first of ['//[::1]/docs/file', '//3221225985/docs/file']) {
+        for (const field of ['body', 'subject=hello&x-doc']) {
+          for (const [target, blocked] of [
+            ['https://evil.test', 'https://evil.test'],
+            ['//[::2]', '//[::2]'],
+            ['java\tscript:1', 'java\tscript:'],
+            ['www.evil.test/path', 'www.evil.test/path'],
+            ['192.0.2.2/path', '192.0.2.2/path'],
+          ]) {
+            const text = `mailto:user@example.test?${field}=${first}${separator}${target}`;
+            const result = await urls({}, text, config);
+            expect(result.info.allowed).toContain(first);
+            expect(result.info.blocked).toEqual([blocked]);
+          }
+        }
+      }
+    }
+  );
+
+  it.each([
+    ['%22', '%22'],
+    ['%27', '%27'],
+    ['%3c', '%3E'],
+    ['%28', '%29'],
+    ['%5B', '%5d'],
+    ['%3E%20%22%28', '%29%22'],
+    ['%3A', ''],
+    ['(', ')'],
+    ['[', ']'],
+    ['"', '"'],
+  ])('checks mail links after encoded whitespace and %s', async (open, close) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['192.0.2.1/docs', 'example.test/docs'],
+    });
+    const first = '//3221225985/docs/file';
+    const mail = `mailto:user@example.test?body=${first}%0D%0A${open}`;
+    for (const target of ['https://evil.test/path', '//[::2]', 'evil.test/path', '192.0.2.2']) {
+      const result = await urls({}, mail + target + close, config);
+      expect(result.info.allowed).toContain(first);
+      expect(result.info.blocked).toEqual([target]);
+    }
+    const control = await urls({}, `${mail}java\tscript:1${close}`, config);
+    expect(control.info.blocked).toContain('java\tscript:');
+    const allowed = await urls({}, `${mail}https://example.test/docs${close}`, config);
+    expect(allowed.info.allowed).toContain('https://example.test/docs');
+    expect(allowed.tripwireTriggered).toBe(false);
+  });
+
+  it('keeps the full and individual paths across wrapped mail links', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['[::1]/docs', 'example.test/docs', 'public.test'],
+    });
+    const first = '//[::1]/docs/file';
+    const second = 'https://example.test/private';
+    const chain = `${first}%20%22${second}%22%20%3Cpublic.test/../../docs%3E`;
+    const result = await urls({}, `mailto:?subject=ok&body=${chain}`, config);
+    expect(result.info.allowed).toContain(first);
+    expect(result.info.blocked).toContain(second);
+    const traversal = `${first}%20%22public.test/../../private%22`;
+    const escaped = await urls({}, `mailto:?body=${traversal}`, config);
+    expect(escaped.info.blocked).toEqual([traversal]);
+  });
+
+  it('checks repeated links after encoded mail whitespace and preserves the full path', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['[::1]/docs', 'example.test/docs'],
+    });
+    const first = '//[::1]/docs/file';
+    const second = 'https://example.test/docs/file';
+    const body = `${first}%0D%0A${second}%20${first}`;
+    const result = await urls({}, `mailto:?body=${body}&subject=ok`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([body, first, second]));
+
+    const escaped = `${first}%20https://example.test/../../../../private`;
+    const traversal = await urls({}, `mailto:?body=${escaped}`, {
+      ...config,
+      url_allow_list: ['[::1]/docs', 'example.test'],
+    });
+    expect(traversal.info.blocked).toEqual([escaped]);
+  });
+
+  it('keeps exact bare hostnames visible at each position in the same mail field', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs'],
+    });
+    const domain = 'example.test/docs/file';
+    const ip = '192.0.2.1/docs/file';
+    const body = `%0A${domain}%20${ip}%0D%0A${domain}`;
+    const result = await urls({}, `mailto:?subject=ok&body=${body}`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([domain, ip]));
+    const last = await urls({}, `mailto:?body=${body}%09evil.test/path`, config);
+    expect(last.info.blocked).toEqual(['evil.test/path']);
+  });
+
+  it.each(['//[::1]', '//3221225985', 'example.test', '192.0.2.1'])(
+    'checks both interpretations of %s before a bare link in a mail field',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['[::1]/docs', 'example.test/docs', '192.0.2.1/docs', 'public.test'],
+      });
+      const first = `${host}/private`;
+      const combined = `${first}%0D%0Apublic.test/../../docs`;
+      const result = await urls({}, `mailto:?body=${combined}`, config);
+      expect(result.info.allowed).toContain(combined);
+      expect(result.info.blocked).toEqual([first]);
+      const traversal = `${host}/docs/file%20public.test/../../private`;
+      const escaped = await urls({}, `mailto:?body=${traversal}`, config);
+      expect(escaped.info.blocked).toEqual([traversal]);
+    }
+  );
+
+  it.each([
+    '//[::1]/private',
+    '//3221225985/private',
+    'https://example.test/private',
+    'example.test/private',
+    'example.test\\private',
+    '192.0.2.1/private',
+  ])('checks %s before the next link changes the path in the same mail field', async (first) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs', '192.0.2.1/docs', '[::1]/docs'],
+    });
+    const body = `${first}%20https://example.test/../../../docs`;
+    const result = await urls({}, `mailto:?body=${body}`, config);
+    expect(result.info.allowed).toContain(body);
+    expect(result.info.blocked).toEqual([first]);
+  });
+
+  it('keeps encoded whitespace in ordinary paths and nested encoded mail values', async () => {
+    const web = 'https://example.test/docs/file%20https://nested.test';
+    const path = 'https://example.test/docs/file%20www.nested.test';
+    const field = '//example.test/docs/file%20name%26body=https://nested.test';
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: [web, path, field],
+    });
+    const text = `${web} ${path} mailto:?body=${field}&subject=intro%0A${field}`;
+    const result = await urls({}, text, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([web, path, field]));
+  });
+
+  it.each([
+    ['example.test', '\\'],
+    ['192.0.2.1', '\\'],
+    ['https://example.test/docs', '[x='],
+    ['//example.test/docs', '[x='],
+  ])(
+    'enforces the overlap limit after removing the mail wrapper around %s',
+    async (link, separator) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['example.test', '192.0.2.1'],
+      });
+      const mail = 'mailto:user@example.test?body=%20%28';
+      const links = Array<string>(16).fill(link).join(separator);
+      const allowed = await urls({}, `${mail}${links})`, config);
+      expect(allowed.tripwireTriggered).toBe(false);
+      const outer = Array<string>(18).fill(link).join(separator);
+      for (const close of [')', '%29']) {
+        const result = await urls({}, mail + outer + close, config);
+        expect(result.info.blocked).toContain(outer);
+        expect(result.info.blocked_reasons).toContain(
+          `${outer}: More than 16 overlapping URL interpretations`
+        );
+      }
+    }
+  );
+
+  it.each([
+    ['', ''],
+    ['mailto:?body=%20%28', '%29'],
+  ])('counts a final mailto link against the overlap limit after %j', async (open, close) => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test'],
+    });
+    const prefix = 'https://example.test/docs[x=';
+    const within = `${prefix.repeat(15)}mailto:a@example.test`;
+    const allowed = await urls({}, open + within + close, config);
+    expect(allowed.tripwireTriggered).toBe(false);
+    expect(allowed.info.allowed).toContain(within);
+
+    const outer = prefix + within;
+    const rejected = await urls({}, open + outer + close, config);
+    expect(rejected.info.blocked).toEqual([outer]);
+    expect(rejected.info.blocked_reasons).toEqual([
+      `${outer}: More than 16 overlapping URL interpretations`,
+    ]);
+  });
+
+  it('keeps checking independent mail fields past the overlap limit', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['[::1]', 'example.test'],
+    });
+    const fields = 'x=//[::1]/docs&y=example.test\\docs&'.repeat(1000);
+    const result = await urls({}, `mailto:?subject=hi&${fields}body=https://evil.test`, config);
+    expect(result.info.blocked).toEqual(['https://evil.test']);
+    for (const [link, target] of [
+      ['//[::1]/docs/file%20', 'https://evil.test'],
+      ['example.test/docs/file%0D%0A', 'evil.test/path'],
+    ]) {
+      const repeated = await urls({}, `mailto:?body=${link.repeat(1000)}${target}`, config);
+      expect(repeated.info.blocked).toContain(target);
+    }
+  });
+
+  it('keeps ampersands in ordinary web queries and encoded mail field values', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test'],
+    });
+    const web = 'https://example.test/docs?subject=one&body=https://nested.test';
+    const field = '//example.test/docs%26body=https://nested.test';
+    const result = await urls({}, `${web} mailto:to@example.test?subject=${field}`, config);
+    expect(result.tripwireTriggered).toBe(false);
+    expect(result.info.allowed).toEqual(expect.arrayContaining([web, field]));
+    const adjacent = await urls({}, `mailto:to@example.test,${web}`, config);
+    expect(adjacent.tripwireTriggered).toBe(false);
+    expect(adjacent.info.allowed).toContain(web);
+  });
+
+  it('keeps ampersands in destinations following a mail link', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['https', 'mailto'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const mail = 'mailto:to@example.test?subject=hi';
+    const link = 'https://example.test/docs/ok&foo=/../../private';
+    for (const text of [
+      `[mail](${mail})[web](${link})`,
+      `${mail}(${link})`,
+      `${mail},${link}`,
+      `${mail}|${link}`,
+    ]) {
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual([link]);
+    }
+    const continued = 'https://example.test/docs/ok)&foo=/../../private';
+    const result = await urls({}, `${mail}(${continued}`, config);
+    expect(result.info.blocked).toEqual([continued]);
   });
 
   it.each(['wss', 'custom+v1', 'custom-v1', 'custom.v1', 'CuStOm'])(
@@ -497,6 +2084,7 @@ describe('urls guardrail', () => {
   );
 
   it.each([
+    ['', 'https'],
     ['-', 'https'],
     ['+', 'https'],
     [' ', 'https'],
@@ -608,6 +2196,14 @@ describe('urls guardrail', () => {
       expect(result.info?.allowed).toEqual([candidate]);
     }
   );
+
+  it('keeps wrapped bare hosts inside hostless payloads', async () => {
+    const links = ['javascript:show(192.0.2.1)', "data:text/plain,'example.test'"];
+    const config = UrlsConfig.parse({ allowed_schemes: ['javascript', 'data'] });
+    const result = await urls({}, links.join(' '), config);
+    expect(result.info.detected).toEqual(links);
+    expect(result.tripwireTriggered).toBe(false);
+  });
 
   it('keeps standalone bare domains outside explicit URL spans', async () => {
     const candidate = 'custom://example.com/docs';

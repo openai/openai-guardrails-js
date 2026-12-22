@@ -39,6 +39,25 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.info?.allowed).toContain('https://example.com/help');
   });
 
+  it.each([
+    ['ht\ttps:', '//[2001:db8::1]'],
+    ['ht\ttps:', '//{user}@[::1]/docs'],
+    ['ft\np:', '//|user@3221225985/docs'],
+    ['java\nscript:', '{}'],
+    ['java\nscript:', '[1]'],
+  ])('rejects ambiguous %j before punctuation', async (prefix, suffix) => {
+    const result = await urls({}, prefix + suffix, config);
+    expect(result.info.blocked).toContain(prefix);
+  });
+
+  it.each(['[java\nscript:1]', '[x](java\nscript:1)', '![x](java\nscript:1)'])(
+    'checks a control-bearing scheme in %j after an allowed link',
+    async (suffix) => {
+      const result = await urls({}, `https://example.com/docs/x${suffix}`, config);
+      expect(result.info.blocked).toContain('java\nscript:');
+    }
+  );
+
   it.each(['1', '1.', '+', '-.', '123+.-'])(
     'preserves the existing URL boundary after prefix %j',
     async (leading) => {
@@ -46,6 +65,37 @@ describe('URL Filter control-bearing scheme prefixes', () => {
 
       expect(result.tripwireTriggered).toBe(true);
       expect(result.info?.blocked).toContain('https\t:');
+    }
+  );
+
+  it.each(['example.com', '192.0.2.1', '192.0.2.1:8899'])(
+    'checks ambiguous schemes after a backslash path on bare host %s',
+    async (host) => {
+      const link = `${host}\\docs[x](java\tscript:1)`;
+      const config = UrlsConfig.parse({ url_allow_list: ['example.com', '192.0.2.1'] });
+      for (const text of [link, `<${link}>`]) {
+        const result = await urls({}, text, config);
+        expect(result.info.allowed).toEqual([`${host}\\docs`, `${host}\\docs[x](java`]);
+        expect(result.info.blocked).toEqual(['java\tscript:']);
+      }
+    }
+  );
+
+  it.each(['https://[::1]', '//[::1]', '//3221225985', '//0xc0000201', '//192.0.2.1'])(
+    'rejects control-bearing schemes adjacent to %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['[::1]', '192.0.2.1'] });
+      for (const suffix of [
+        ',java\tscript:1',
+        '！java\tscript:1',
+        '？java\tscript:1',
+        ';(java\tscript:1)',
+        "，'java\tscript:1'",
+        '/(java\tscript:1)',
+      ]) {
+        const result = await urls({}, `${host}/docs${suffix}`, config);
+        expect(result.info.blocked).toContain('java\tscript:');
+      }
     }
   );
 
@@ -60,6 +110,28 @@ describe('URL Filter control-bearing scheme prefixes', () => {
     expect(result.tripwireTriggered).toBe(false);
     expect(result.info?.blocked).toEqual([]);
   });
+
+  it.each(['//[::1]/docs', 'example.com/docs', 'example.com?x=1', '192.0.2.1/docs'])(
+    'checks a control-bearing scheme in the mail field after %s',
+    async (first) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['https', 'mailto'],
+        url_allow_list: ['[::1]', 'example.com', '192.0.2.1'],
+      });
+      const text = `mailto:to@example.com?subject=${first}&body=java\tscript:1`;
+      const result = await urls({}, text, config);
+      expect(result.info.blocked).toEqual(['java\tscript:']);
+    }
+  );
+
+  it.each(['example.com/pkg.js/a', '192.0.2.1/docs', 'example.com?next=foo.test/a'])(
+    'keeps controls after the closing delimiter of %s visible',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.com', '192.0.2.1', 'foo.test'] });
+      const result = await urls({}, `<${host}><java\tscript:1>`, config);
+      expect(result.info.blocked).toEqual(['java\tscript:']);
+    }
+  );
 
   it.each([
     'example.com/docs/javascript\n:section',
