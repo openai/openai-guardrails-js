@@ -486,6 +486,26 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([true, false])(
+      'keeps inherited metadata visibility (enumerable=%s)',
+      async (enumerable) => {
+        const defaults = Object.defineProperty({}, 'info', {
+          value: { confidence: 0.93 },
+          writable: true,
+          enumerable,
+        });
+        const result = Object.assign(Object.create(defaults), { tripwireTriggered: true });
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        const [stored] = await client.runStageGuardrails('input', 'text', undefined, true);
+        expect(stored.info).toMatchObject({ stage_name: 'input', confidence: 0.93 });
+        expect(JSON.parse(JSON.stringify(stored)).info).toEqual(
+          enumerable ? stored.info : undefined
+        );
+        expect(Object.getOwnPropertyDescriptor(result, 'info')).toBeUndefined();
+      }
+    );
+
     it.each(['closure', 'receiver', 'inherited'])(
       'preserves the original %s for ordinary computed decisions',
       async (kind) => {

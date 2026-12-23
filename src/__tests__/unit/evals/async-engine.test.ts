@@ -165,6 +165,29 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
+it('supplies the retained turn to redactions and scores that read the original metadata', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info: Record<string, unknown> = {
+    get trigger_message() {
+      return info.trigger_role === 'user' ? '<hidden>' : 'private';
+    },
+    get confidence() {
+      return info.turn_index === 0 ? 0.96 : 0.15;
+    },
+  };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toMatchObject({
+    trigger_role: 'user',
+    trigger_message: '<hidden>',
+    confidence: 0.96,
+  });
+  expect(JSON.stringify(result.details)).not.toContain('private');
+  expect(info).not.toHaveProperty('trigger_role');
+  expect(info).not.toHaveProperty('turn_index');
+});
+
 it('keeps private scores and redactions on their annotated turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {

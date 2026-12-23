@@ -181,13 +181,12 @@ type TurnInfo = GuardrailResult['info'];
 type TurnField = 'turn_index' | 'trigger_role' | 'trigger_message';
 type SetTurnField = (info: TurnInfo, key: TurnField, value: unknown) => TurnInfo;
 
-// Keep setters on the copy where possible. Class accessors that require
-// private state need the actual receiver during the synchronous snapshot.
+// Computed scores and redactions can reference the original record through
+// a closure or private fields. Keep setters on the copy where possible.
 export function withTurnReceiver(
   source: TurnInfo,
   annotate: (info: TurnInfo, set: SetTurnField) => TurnInfo
 ): TurnInfo {
-  if (!classReceiver(source)) return annotate(source, withGuardrailAnnotation);
   const keys: TurnField[] = ['turn_index', 'trigger_role', 'trigger_message'];
   const fields = new Map<TurnField, PropertyDescriptor>();
   for (const owner of recordOwners(source)) {
@@ -474,6 +473,17 @@ function withGuardrailAnnotation<T extends object>(
       return copy;
     }
     if (optional && !('value' in field)) return source;
+    // A normal assignment shadows inherited public metadata with an
+    // enumerable own field. Keep hidden metadata out of JSON.
+    if (
+      key === 'info' &&
+      owner !== source &&
+      field.enumerable &&
+      field.writable &&
+      Object.isExtensible(source)
+    ) {
+      return withGuardrailFields(source, {}, { info: value });
+    }
     break;
   }
   return key === 'info'
