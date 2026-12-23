@@ -231,7 +231,8 @@ function htmlBoundaries(text: string) {
     // Prose such as <strong>A/B testing</strong> can contain slashes.
     // Keep testing the text after the closing tag, and never discard
     // leading separators or a parent path segment inside the element.
-    const prose = closingPair && !/^[\\/]|[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/i.test(next);
+    const prose =
+      closingPair && !/^[\\/]|[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/i.test(next.split(/[\s"]/, 1)[0]);
     const separator = (prose ? /[\s"\\]/ : /[\s"\\/]/).exec(next);
     // A following Markdown destination or wrapped URL owns its slashes.
     const label = /^!?\[.*?\]\(/.exec(next);
@@ -1209,13 +1210,18 @@ function scanUrlBody(
     afterDelimiter.lastIndex = match.index + 1;
     if (options.angleBoundaries && (match[0] === '<' || match[0] === '>')) {
       const markup = options.angleBoundaries.get(match.index);
-      // A later closing tag still delimits a path containing a literal angle.
-      if (
-        markup === undefined ||
-        markup >= start ||
-        (markup >= 0 && (text[start - 1] === '"' || (match[0] === '>' && opener !== '=')))
-      )
-        continue;
+      if (markup === undefined || markup >= start) continue;
+      if (markup >= 0) {
+        if (text[start - 1] === '"') continue;
+        // An unquoted attribute can contain a URL after a proxy path.
+        // Only use the closing angle of a confirmed surrounding tag.
+        if (
+          match[0] === '>' &&
+          opener !== '=' &&
+          !/\s[^\s=<>"']+\s*=\s*[^\s<>"']+$/.test(text.slice(markup, start))
+        )
+          continue;
+      }
     }
     if (
       match.groups?.delimiter ||
