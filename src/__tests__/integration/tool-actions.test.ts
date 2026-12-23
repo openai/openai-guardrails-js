@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
+import type { GuardrailResult } from '../../types';
 
 const require = createRequire(import.meta.url);
 const { defaultSpecRegistry, GuardrailsOpenAI, GuardrailTripwireTriggered } =
@@ -163,6 +164,61 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 
+  async function expectInputStopped(
+    result: GuardrailResult,
+    strict: boolean,
+    expected: typeof TypeError | typeof GuardrailTripwireTriggered | string
+  ) {
+    const original = result.info;
+    const name = 'Custom input decision';
+    defaultSpecRegistry.register(name, () => result, 'Check the current stage');
+    try {
+      const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+      const client = await GuardrailsOpenAI.create(
+        { input: { guardrails: [{ name, config: {} }] } },
+        { apiKey: 'test', fetch, maxRetries: 0 },
+        strict
+      );
+      const request =
+        api === 'chat'
+          ? client.guardrails.chat.completions.create({
+              model: 'fixture',
+              messages: [{ role: 'user', content: goal }],
+            })
+          : client.guardrails.responses.create({ model: 'fixture', input: goal });
+      await expect(request).rejects.toThrow(expected);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(result.info).toBe(original);
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  }
+
+  it.each([true, false])(
+    'stops dispatch when a stage setter deletes a cached negative (strict=%s)',
+    async (strict) => {
+      class Result {
+        details: { flagged: boolean; stage_name?: string } = { flagged: true };
+        cached?: boolean = false;
+        get info() {
+          return this.details;
+        }
+        set info(value) {
+          this.details = value;
+          delete this.cached;
+        }
+        get tripwireTriggered() {
+          return this.cached ?? (this.details.stage_name === 'input' && this.details.flagged);
+        }
+      }
+      const result = new Result();
+      const cache = Object.getOwnPropertyDescriptor(result, 'cached');
+      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      expect(Object.getOwnPropertyDescriptor(result, 'cached')).toEqual(cache);
+      expect(result.details).toEqual({ flagged: true });
+    }
+  );
+
   it.each([true, false])(
     'stops dispatch when a private setter is needed for the input decision (strict=%s)',
     async (strict) => {
@@ -180,32 +236,12 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
         }
       }
       const result = new Result();
-      const original = result.info;
-      const name = 'Private input decision';
-      defaultSpecRegistry.register(name, () => result, 'Check the current stage');
-      try {
-        const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
-        const client = await GuardrailsOpenAI.create(
-          { input: { guardrails: [{ name, config: {} }] } },
-          { apiKey: 'test', fetch, maxRetries: 0 },
-          strict
-        );
-        const request =
-          api === 'chat'
-            ? client.guardrails.chat.completions.create({
-                model: 'fixture',
-                messages: [{ role: 'user', content: goal }],
-              })
-            : client.guardrails.responses.create({ model: 'fixture', input: goal });
-        await expect(request).rejects.toThrow(
-          strict ? TypeError : 'Guardrail decision unavailable'
-        );
-        expect(fetch).not.toHaveBeenCalled();
-        expect(result.info).toBe(original);
-        expect(original).toEqual({});
-      } finally {
-        defaultSpecRegistry.remove(name);
-      }
+      await expectInputStopped(
+        result,
+        strict,
+        strict ? TypeError : 'Guardrail decision unavailable'
+      );
+      expect(result.info).toEqual({});
     }
   );
 

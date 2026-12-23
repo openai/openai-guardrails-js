@@ -641,6 +641,39 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([true, false])(
+      'keeps an irreplaceable cache intact and rejects an unverifiable decision (strict=%s)',
+      async (strict) => {
+        const cached = Symbol('cached');
+        const blocked = new WeakSet<object>();
+        class Result {
+          details: GuardrailResult['info'] = {};
+          [cached]?: boolean = false;
+          get info() {
+            return this.details;
+          }
+          set info(next) {
+            this.details = next;
+            delete this[cached];
+          }
+          get tripwireTriggered() {
+            return this[cached] ?? blocked.has(this);
+          }
+        }
+        const result = Object.preventExtensions(new Result());
+        const original = result.info;
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+          strict ? 'Cannot safely remove' : 'Guardrail decision unavailable'
+        );
+        expect(result[cached]).toBe(false);
+        expect(result.info).toBe(original);
+      }
+    );
+
     it.each(['info', 'details'] as const)(
       'checks the current stage via %s on the original receiver after a setter',
       async (field) => {

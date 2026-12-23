@@ -276,17 +276,38 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     if (mode === 'readonly') return source[key];
     // A setter may store stage metadata in a backing field. Temporarily
     // expose the copied data changes to getters that need the real receiver.
-    const fields = mode === 'setter' ? Reflect.ownKeys(annotated) : ['info'];
     const restore: (() => void)[] = [];
-    function expose(target: object, copy: object, keys: PropertyKey[]) {
+    function expose(target: object, copy: object) {
+      // A setter can invalidate a cached decision by deleting its field.
+      // Include the original keys so a deletion is visible during the read.
+      const keys =
+        mode === 'setter'
+          ? new Set([...Reflect.ownKeys(target), ...Reflect.ownKeys(copy)])
+          : ['info'];
       for (const field of keys) {
         const next = Object.getOwnPropertyDescriptor(copy, field);
-        if (!next || !('value' in next)) continue;
+        const slot = Object.getOwnPropertyDescriptor(target, field);
+        if (!next) {
+          if (
+            !slot?.configurable ||
+            !Object.isExtensible(target) ||
+            !Reflect.deleteProperty(target, field)
+          ) {
+            throw new TypeError('Cannot safely remove a cached guardrail field');
+          }
+          restore.push(() => Object.defineProperty(target, field, slot));
+          continue;
+        }
+        if (!('value' in next)) {
+          if (!slot || 'value' in slot || slot.get !== next.get || slot.set !== next.set) {
+            throw new TypeError('Cannot verify a changed guardrail accessor');
+          }
+          continue;
+        }
         // For an in-place setter we already staged the metadata itself.
         // Keep the original alias, including on frozen result objects.
         if (metadata && next.value === metadata.copy) continue;
-        const slot = Object.getOwnPropertyDescriptor(target, field);
-        if (slot && Object.is(slot.value, next.value)) continue;
+        if (slot && 'value' in slot && Object.is(slot.value, next.value)) continue;
         if (slot ? !slot.writable : !Object.isExtensible(target)) {
           throw new TypeError('Cannot expose staged guardrail metadata');
         }
@@ -304,9 +325,9 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     try {
       if (metadata) {
         if (types.isProxy(metadata.original)) throw new TypeError('Cannot stage proxied metadata');
-        expose(metadata.original, metadata.copy, Reflect.ownKeys(metadata.copy));
+        expose(metadata.original, metadata.copy);
       }
-      expose(source, annotated, fields);
+      expose(source, annotated);
       if (mode === 'setter') {
         const assigned = annotated.info;
         const current = source.info;
