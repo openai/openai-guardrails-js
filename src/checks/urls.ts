@@ -261,16 +261,16 @@ function htmlBoundaries(text: string) {
       }
       continue;
     }
-    // Without a closing tag, require an unquoted URL attribute. A prose
-    // comparison such as "x<y then url=..." cannot establish a link boundary.
+    // Void elements have no closing tag. Other standalone tags need a
+    // URL attribute so prose like "x<y then url=..." cannot end a link.
     if (
-      (voidTag.test(name) ||
-        /^(?:a|audio|video|button|form|iframe|object|script|blockquote|q|del|ins|body|table|td|th|image|use)$/i.test(
-          name
-        )) &&
-      /\s(?:href|src|action|formaction|poster|cite|data|background|longdesc|xlink:href)\s*=\s*[^\s<>"']+$/i.test(
-        text.slice(match.index, end)
-      )
+      voidTag.test(name) ||
+      (/^(?:a|audio|video|button|form|iframe|object|script|blockquote|q|del|ins|body|table|td|th|image|use)$/i.test(
+        name
+      ) &&
+        /\s(?:href|src|action|formaction|poster|cite|data|background|longdesc|xlink:href)\s*=\s*[^\s<>"']+$/i.test(
+          text.slice(match.index, end)
+        ))
     ) {
       boundaries.set(end, match.index);
     }
