@@ -181,6 +181,23 @@ it('does not replace a custom message accessor with the original turn', async ()
   expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 
+it('uses computed redactions even when the field is absent from the property list', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = new Proxy(
+    {},
+    {
+      get(target, key, receiver) {
+        return key === 'trigger_message' ? '<redacted>' : Reflect.get(target, key, receiver);
+      },
+    }
+  );
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<redacted>');
+  expect(JSON.stringify(result.details)).not.toContain('private turn');
+});
+
 it('keeps custom serialization on annotated turn details', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Redacted {

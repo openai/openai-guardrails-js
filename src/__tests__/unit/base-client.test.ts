@@ -318,6 +318,44 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     });
 
+    it('keeps a positive decision if reading the failure status throws', async () => {
+      const failure = new Error('status unavailable');
+      const guard = createGuardrail('Blocked', () => ({
+        tripwireTriggered: true,
+        info: {},
+        get executionFailed(): boolean {
+          throw failure;
+        },
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(client.runStageGuardrails('input', 'text')).rejects.toBe(failure);
+      await expect(
+        client.runStageGuardrails('input', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    });
+
+    it('retains the original failure when a custom check computes its status and cause', async () => {
+      const first = new Error('first');
+      let cause = first;
+      const result = new Proxy(
+        { tripwireTriggered: false, info: {} },
+        {
+          get(target, key, receiver) {
+            if (key === 'executionFailed') return true;
+            if (key === 'originalException') return cause;
+            return Reflect.get(target, key, receiver);
+          },
+        }
+      );
+      const guard = createGuardrail('Failed', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(client.runStageGuardrails('input', 'first')).rejects.toBe(first);
+      const [reported] = await client.runStageGuardrails('input', 'first', undefined, false, false);
+      cause = new Error('second');
+      expect(reported.originalException).toBe(first);
+      expect(Object.keys(reported)).not.toContain('originalException');
+    });
+
     it('reports primitive JavaScript results as execution failures', async () => {
       // @ts-expect-error JavaScript checks can return a boolean instead of a result.
       const guard = createGuardrail('Invalid', () => true) as StageGuardrails['input'][number];

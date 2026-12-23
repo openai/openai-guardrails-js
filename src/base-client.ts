@@ -426,6 +426,7 @@ export abstract class GuardrailsBaseClient {
 
       const run = async (guardrail: ConfiguredGuardrail, field: string) => {
         stream?.checkActive();
+        let tripwireTriggered = false;
         try {
           // A custom check may reuse or freeze its result. Snapshot each decision
           // before the next field runs, including properties defined by getters.
@@ -433,9 +434,12 @@ export abstract class GuardrailsBaseClient {
           if (!result || typeof result !== 'object') {
             throw new TypeError('Invalid guardrail result');
           }
+          tripwireTriggered = result.tripwireTriggered;
+          const executionFailed = result.executionFailed;
           return withGuardrailFields(result, {
-            tripwireTriggered: result.tripwireTriggered,
-            ...('executionFailed' in result && { executionFailed: result.executionFailed }),
+            tripwireTriggered,
+            executionFailed,
+            ...(executionFailed && { originalException: result.originalException }),
             // Keep the original shallow copy here. It reads computed metadata
             // once and lets preflight update checked_text on its own copy.
             info: {
@@ -449,7 +453,8 @@ export abstract class GuardrailsBaseClient {
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);
           return {
-            tripwireTriggered: false,
+            // A faulty diagnostic must not undo an already observed tripwire.
+            tripwireTriggered,
             executionFailed: true,
             originalException: error instanceof Error ? error : new Error(String(error)),
             info: {
