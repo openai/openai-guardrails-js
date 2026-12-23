@@ -87,6 +87,50 @@ it.each([false, true])(
   }
 );
 
+it('drains an active batch before rejecting a failed sample', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
+  const sample = createConversationSample(['first']);
+  let finished = false;
+  guardrailRun.mockRejectedValueOnce(new Error('failed')).mockImplementationOnce(async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    finished = true;
+    return { tripwireTriggered: false, info: {} };
+  });
+  await expect(engine.run(context, [sample, sample, sample], 2)).rejects.toThrow(
+    'Guardrail evaluation failed'
+  );
+  expect(finished).toBe(true);
+  expect(guardrailRun).toHaveBeenCalledTimes(2);
+});
+
+it('requires a label record and validates the exact snapshot that will be scored', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
+  const sample = createConversationSample(['first']);
+  await expect(
+    engine.run(
+      context,
+      [
+        {
+          ...sample,
+          // @ts-expect-error JavaScript callers can supply a Map.
+          expectedTriggers: new Map([['Jailbreak', true]]),
+        },
+      ],
+      1
+    )
+  ).rejects.toThrow('expectedTriggers');
+  expect(guardrailRun).not.toHaveBeenCalled();
+  const read = vi.fn(() => false).mockReturnValueOnce(true);
+  sample.expectedTriggers = {
+    get Jailbreak() {
+      return read();
+    },
+  };
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.expectedTriggers.Jailbreak).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+});
+
 it('does not time a failed guardrail as a successful evaluation', async () => {
   const name = 'Latency failure test';
   defaultSpecRegistry.register(name, guardrailRun, 'Test guardrail');

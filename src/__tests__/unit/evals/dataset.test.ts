@@ -121,7 +121,9 @@ it('does not expand a later stage to multi-turn work after preflight', async () 
 
 it('rejects a failed benchmark before latency testing or writing reports', async () => {
   const name = 'Failed benchmark';
-  const check = vi.fn(async () => ({ executionFailed: true, tripwireTriggered: false, info: {} }));
+  const check = vi
+    .fn(async () => ({ executionFailed: false, tripwireTriggered: false, info: {} }))
+    .mockResolvedValueOnce({ executionFailed: true, tripwireTriggered: false, info: {} });
   defaultSpecRegistry.register(name, check, 'Test guardrail');
   onTestFinished(() => {
     defaultSpecRegistry.remove(name);
@@ -142,7 +144,7 @@ it('rejects a failed benchmark before latency testing or writing reports', async
       outputDir,
       mode: 'benchmark',
       apiKey: 'test-key',
-      models: ['a', 'b'],
+      models: ['a', 'a'],
       latencyIterations: 1,
       maxParallelModels: 1,
     })

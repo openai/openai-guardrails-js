@@ -671,7 +671,7 @@ export class GuardrailEval {
       }
     };
 
-    const runModelTask = async (index: number, model: string): Promise<void> => {
+    const runModelTask = async (index: number, model: string): Promise<boolean> => {
       await acquire();
 
       const startTime = performance.now();
@@ -695,12 +695,13 @@ export class GuardrailEval {
 
         const elapsedMs = performance.now() - startTime;
 
-        if (modelResults) {
+        if (modelResults?.results.length) {
           resultsByModel[model] = modelResults.results;
           metricsByModel[model] = modelResults.metrics;
           console.info(
             `event="benchmark_model_complete" duration_ms=${elapsedMs.toFixed(2)} model="${model}" status="success"`
           );
+          return true;
         } else {
           resultsByModel[model] = [];
           metricsByModel[model] = {};
@@ -718,19 +719,16 @@ export class GuardrailEval {
       } finally {
         release();
       }
+      return false;
     };
 
     // Start all tasks in parallel (they will be throttled by the semaphore)
     const tasks = this.models.map((model, idx) => runModelTask(idx + 1, model));
-    await Promise.all(tasks);
+    const succeeded = await Promise.all(tasks);
 
-    // Log summary
-    const successfulModels = this.models.filter(
-      (model) => resultsByModel[model] && resultsByModel[model].length > 0
-    );
-    const failedModels = this.models.filter(
-      (model) => !resultsByModel[model] || resultsByModel[model].length === 0
-    );
+    // A later attempt for the same model must not hide an earlier failure.
+    const successfulModels = this.models.filter((_, index) => succeeded[index]);
+    const failedModels = this.models.filter((_, index) => !succeeded[index]);
 
     console.info(
       `event="benchmark_summary" duration_ms=0 successful=${successfulModels.length} failed=${failedModels.length}`

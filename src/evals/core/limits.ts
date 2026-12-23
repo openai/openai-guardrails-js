@@ -43,15 +43,14 @@ export function sampleConversation(data: string) {
   return conversation;
 }
 
-export function checkLabels(value: unknown): asserts value is Record<string, boolean> {
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    Array.isArray(value) ||
-    Object.values(value).some((label) => typeof label !== 'boolean')
-  ) {
-    throw new Error('Missing or invalid expectedTriggers/expected_triggers field');
-  }
+export function snapshotLabels(value: unknown): Record<string, boolean> {
+  const invalid = 'Missing or invalid expectedTriggers/expected_triggers field';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(invalid);
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) throw new Error(invalid);
+  const labels = { ...value };
+  if (Object.values(labels).some((label) => typeof label !== 'boolean')) throw new Error(invalid);
+  return labels;
 }
 
 /** Reserve the entire run before scheduling a batch, model, stage, or latency test. */
@@ -68,8 +67,7 @@ export function prepareEvaluation(
   let calls = 0;
   let bytes = 0;
   return samples.map(({ id, data, expectedTriggers }, index) => {
-    checkLabels(expectedTriggers);
-    const sample = { id, data, expectedTriggers: { ...expectedTriggers } };
+    const sample = { id, data, expectedTriggers: snapshotLabels(expectedTriggers) };
     const conversation = sampleConversation(data);
     // Empty histories still run once. Latency tests always run in single-pass mode.
     const turnCalls = incremental * Math.max(1, conversation.length);

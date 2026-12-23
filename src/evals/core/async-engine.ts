@@ -115,10 +115,14 @@ export class AsyncRunEngine implements RunEngine {
 
     for (let i = 0; i < prepared.length; i += batchSize) {
       const batch = prepared.slice(i, i + batchSize);
-      const batchResults = await Promise.all(
+      // Hold the model slot until every in-flight sample has finished.
+      const batchResults = await Promise.allSettled(
         batch.map(({ sample, conversation }) => this.evaluateSample(context, sample, conversation))
       );
-      results.push(...batchResults);
+      for (const result of batchResults) {
+        if (result.status === 'rejected') throw result.reason;
+        results.push(result.value);
+      }
       console.log(`Processed ${results.length}/${totalSamples} samples`);
     }
 

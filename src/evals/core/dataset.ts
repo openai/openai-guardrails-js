@@ -2,11 +2,11 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import {
   checkJsonDepth,
-  checkLabels,
   MAX_DATASET_BYTES,
   MAX_RECORD_BYTES,
   MAX_SAMPLES,
   sampleConversation,
+  snapshotLabels,
 } from './limits';
 import type { RawSample, Sample } from './types';
 
@@ -26,8 +26,9 @@ function parseSample(line: string): Sample {
   if (!raw.data || typeof raw.data !== 'string') {
     throw new Error('Missing or invalid data field');
   }
-  const expectedTriggers = 'expectedTriggers' in raw ? raw.expectedTriggers : raw.expected_triggers;
-  checkLabels(expectedTriggers);
+  const expectedTriggers = snapshotLabels(
+    'expectedTriggers' in raw ? raw.expectedTriggers : raw.expected_triggers
+  );
   sampleConversation(raw.data);
   return { id: raw.id, data: raw.data, expectedTriggers };
 }
