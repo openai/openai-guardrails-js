@@ -213,12 +213,19 @@ export abstract class GuardrailsBaseClient {
       }
     }
 
-    // Masks visible to the old metadata spread keep their precedence. A
-    // partial inherited mapping must not replace an explicit text redaction.
-    const piiMappings =
-      typeof data === 'string' && maskedTextOverride
-        ? explicitMappings
-        : { ...fallbackMappings, ...explicitMappings };
+    // If an explicit text redaction would have won before, apply any extra
+    // literal masks to that text. Otherwise combine all masks on the input.
+    const piiMappings = { ...fallbackMappings, ...explicitMappings };
+    if (
+      typeof data === 'string' &&
+      maskedTextOverride &&
+      Object.keys(fallbackMappings).length &&
+      !piiMatcher(explicitMappings)(normalizePii(data), data).length
+    ) {
+      const normalized = normalizePii(maskedTextOverride);
+      const spans = piiMatcher(fallbackMappings)(normalized, maskedTextOverride);
+      return spans.length ? maskPii(maskedTextOverride, normalized, spans) : maskedTextOverride;
+    }
     maskedTextOverride ||= fallbackText;
     if (!maskedTextOverride && Object.keys(piiMappings).length === 0) {
       return data;

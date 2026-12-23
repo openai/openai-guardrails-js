@@ -13,7 +13,14 @@ export function isExplicitMask(info: object, key: 'detected_entities' | 'checked
 // assignment. Its masks should never displace a working check's redaction.
 function acceptsStageInfo(source: GuardrailResult): boolean {
   for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
-    if (types.isProxy(owner)) return true;
+    if (types.isProxy(owner)) {
+      try {
+        const field = Object.getOwnPropertyDescriptor(owner, 'info');
+        return !field || ('value' in field ? !!field.writable : !!field.set);
+      } catch {
+        return true;
+      }
+    }
     const field = Object.getOwnPropertyDescriptor(owner, 'info');
     if (!field) continue;
     if (!('value' in field)) return field.set !== undefined;
@@ -94,8 +101,10 @@ export function snapshotStageResult(
   try {
     tripwireTriggered = result.tripwireTriggered;
   } catch (error) {
-    originalException ??=
-      error instanceof Error ? error : new Error('Guardrail decision unavailable');
+    if (!executionFailed) {
+      originalException ??=
+        error instanceof Error ? error : new Error('Guardrail decision unavailable');
+    }
   }
   if (!executionFailed) originalException ??= metadataFailure;
   // Report SDK-generated failures even when the original check supplied no

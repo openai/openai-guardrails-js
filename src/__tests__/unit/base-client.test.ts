@@ -403,7 +403,7 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(client.applyPreflightModifications('private example', results)).toBe('<ID> <NAME>');
     });
 
-    it.each(['frozen', 'failed', 'unchanged'])(
+    it.each(['frozen', 'proxy', 'failed', 'unchanged'])(
       'keeps valid masks ahead of %s results',
       async (kind) => {
         const input = 'private example';
@@ -418,9 +418,9 @@ describe('GuardrailsBaseClient helpers', () => {
             },
           },
         };
-        if (kind === 'frozen') Object.freeze(first);
+        if (kind === 'frozen' || kind === 'proxy') Object.freeze(first);
         const checks = [
-          createGuardrail('First', () => first),
+          createGuardrail('First', () => (kind === 'proxy' ? new Proxy(first, {}) : first)),
           createGuardrail('Second', () => ({
             tripwireTriggered: false,
             info: { detected_entities: {}, checked_text: '<masked>' },
@@ -435,6 +435,31 @@ describe('GuardrailsBaseClient helpers', () => {
           false
         );
         expect(client.applyPreflightModifications(input, results)).toBe('<masked>');
+      }
+    );
+
+    it.each([true, false])(
+      'applies disjoint masks from frozen and writable checks (map=%s)',
+      async (map) => {
+        const checks = [
+          createGuardrail('First', () =>
+            Object.freeze({
+              tripwireTriggered: false,
+              info: { detected_entities: { ID: ['private'] } },
+            })
+          ),
+          createGuardrail('Second', () => ({
+            tripwireTriggered: false,
+            info: {
+              detected_entities: map ? { NAME: ['example'] } : {},
+              checked_text: 'private <NAME>',
+            },
+          })),
+        ] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        const input = 'private example';
+        const results = await client.runStageGuardrails('pre_flight', input);
+        expect(client.applyPreflightModifications(input, results)).toBe('<ID> <NAME>');
       }
     );
 
@@ -673,16 +698,21 @@ describe('GuardrailsBaseClient helpers', () => {
 
     it('retains a known execution failure when reading the decision throws', async () => {
       const failure = new Error('original');
+      let includeCause = true;
       const guard = createGuardrail('Failed', () => ({
         get tripwireTriggered(): boolean {
           throw new Error('unavailable');
         },
         info: {},
         executionFailed: true,
-        originalException: failure,
+        ...(includeCause && { originalException: failure }),
       })) as StageGuardrails['input'][number];
       client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
       await expect(client.runStageGuardrails('input', 'text')).rejects.toBe(failure);
+      includeCause = false;
+      await expect(client.runStageGuardrails('input', 'text', undefined, true)).rejects.toThrow(
+        'Guardrail execution failed'
+      );
     });
 
     it('retains the original failure when a custom check computes its status and cause', async () => {
