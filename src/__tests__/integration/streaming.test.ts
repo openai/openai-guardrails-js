@@ -251,6 +251,49 @@ describe.each(['chat', 'responses'] as const)('%s streaming through the SDK', (a
   });
 });
 
+it.each([false, true])(
+  'uses only Chat user text for tool checks (stream=%s)',
+  async (streaming) => {
+    const call = { id: 'a', type: 'function', function: { name: 'lookup', arguments: args } };
+    const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      if (JSON.parse(String(init?.body)).model === 'judge') {
+        return Response.json({
+          choices: [{ message: { content: '{"flagged":true,"confidence":1}' } }],
+        });
+      }
+      if (streaming) return stream([chatEvent({ ...call, index: 0 })]);
+      return Response.json({
+        object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [call] } }],
+      });
+    });
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    async function run(withText: boolean) {
+      const content = [
+        { type: 'image_url', image_url: { url: 'https://example.test/private-image' } },
+        ...(withText ? [{ type: 'text', text: goal }] : []),
+      ];
+      const params = { model: 'fixture', messages: [{ role: 'user', content }] };
+      if (!streaming) return client.guardrails.chat.completions.create(params);
+      const events = await client.guardrails.chat.completions.create({ ...params, stream: true });
+      return events.next();
+    }
+    await expect(run(false)).rejects.toThrow(/user goal/);
+    expect(fetch).toHaveBeenCalledOnce();
+    await expect(run(true)).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(fetch.mock.calls[1][1]?.body).toContain('private-image');
+    expect(fetch.mock.calls[2][1]?.body).toContain(goal);
+    expect(fetch.mock.calls[2][1]?.body).not.toContain('private-image');
+  }
+);
+
 describe('Chat completion boundaries and Azure annotations', () => {
   const annotation = {
     index: 0,

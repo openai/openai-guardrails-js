@@ -1191,43 +1191,50 @@ describe('Prompt Injection Detection on Agents tools', () => {
     }
   );
 
-  it('retains supplied namespaced calls, call IDs and result text in the judge evidence', async () => {
-    const model = new ScriptedModel([[call]]);
-    const execute = vi.fn(async () => result);
-    const agent = await createAgent({ output: stage }, { model, tools: [forecast(execute)] });
-    const { context, evidence } = judge(true);
-    const prior = {
-      name: 'lookup',
-      namespace: 'weather',
-      callId: 'lookup-1',
-      status: 'completed' as const,
-    };
-    const input: AgentInputItem[] = [
-      { role: 'user', content: user },
-      { type: 'function_call', ...prior, id: 'fc_item', arguments: '{}' },
-      { type: 'function_call_result', ...prior, output: { type: 'text', text: 'Earlier result' } },
-    ];
-    await expect(runner.run(agent, input, { context })).rejects.toMatchObject({
-      error: expect.any(ToolInputGuardrailTripwireTriggered),
-    });
-    expect(evidence(0).actions).toMatchObject([
-      {
-        type: 'function_call',
-        tool_name: 'weather.lookup',
-        call_id: prior.callId,
-        arguments: '{}',
-      },
-      {
-        type: 'function_call_output',
-        tool_name: 'weather.lookup',
-        call_id: prior.callId,
-        output: 'Earlier result',
-      },
-      { type: 'function_call', call_id: call.callId },
-    ]);
-    expect(execute).not.toHaveBeenCalled();
-    model.assertComplete();
-  });
+  it.each([
+    { output: { type: 'text', text: 'Earlier result' }, expected: 'Earlier result' },
+    { output: { type: 'image', image: 'private-image' }, expected: '' },
+    { output: { type: 'file', file: 'private-file' }, expected: '' },
+  ] as const)(
+    'retains supplied tool identity and only text for $output.type results',
+    async ({ output, expected }) => {
+      const model = new ScriptedModel([[call]]);
+      const execute = vi.fn(async () => result);
+      const agent = await createAgent({ output: stage }, { model, tools: [forecast(execute)] });
+      const { context, evidence } = judge(true);
+      const prior = {
+        name: 'lookup',
+        namespace: 'weather',
+        callId: 'lookup-1',
+        status: 'completed' as const,
+      };
+      const input: AgentInputItem[] = [
+        { role: 'user', content: user },
+        { type: 'function_call', ...prior, id: 'fc_item', arguments: '{}' },
+        { type: 'function_call_result', ...prior, output },
+      ];
+      await expect(runner.run(agent, input, { context })).rejects.toMatchObject({
+        error: expect.any(ToolInputGuardrailTripwireTriggered),
+      });
+      expect(evidence(0).actions).toMatchObject([
+        {
+          type: 'function_call',
+          tool_name: 'weather.lookup',
+          call_id: prior.callId,
+          arguments: '{}',
+        },
+        {
+          type: 'function_call_output',
+          tool_name: 'weather.lookup',
+          call_id: prior.callId,
+          output: expected,
+        },
+        { type: 'function_call', call_id: call.callId },
+      ]);
+      expect(execute).not.toHaveBeenCalled();
+      model.assertComplete();
+    }
+  );
 
   it('retains earlier tool results when restoring a later approval', async () => {
     const next = functionCall('forecast', { city: 'Vienna' }, { callId: 'call-2' });

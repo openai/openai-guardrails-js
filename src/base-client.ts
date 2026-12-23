@@ -519,6 +519,21 @@ export abstract class GuardrailsBaseClient {
   }
 
   public normalizeConversationHistory(payload: unknown): NormalizedConversationEntry[] {
+    // Tool checks need a textual goal. Keep the original multimodal messages
+    // for dispatch, but never use an attachment descriptor as user intent.
+    if (
+      Array.isArray(payload) &&
+      this.guardrails &&
+      Object.values(this.guardrails).some((stage: ConfiguredGuardrail[]) =>
+        stage.some((check) => check.definition.metadata?.checksToolBatch)
+      )
+    ) {
+      payload = payload.flatMap((entry) => {
+        if (entry?.role !== 'user' || !Array.isArray(entry.content)) return [entry];
+        const content = ContentUtils.extractTextFromMessage(entry);
+        return content ? [{ ...entry, content }] : [];
+      });
+    }
     return normalizeConversation(payload);
   }
 

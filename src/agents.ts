@@ -239,6 +239,9 @@ function normalizeAgentInput(input: unknown): NormalizedConversationEntry[] {
           name: item.namespace ? `${item.namespace}.${item.name}` : (item.name ?? item.tool_name),
           call_id: item.callId ?? item.call_id,
           ...(result && item.output?.type === 'text' ? { output: item.output.text } : {}),
+          ...(result && (item.output?.type === 'image' || item.output?.type === 'file')
+            ? { output: '' }
+            : {}),
         };
       }
       return item;
