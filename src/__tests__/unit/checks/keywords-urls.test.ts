@@ -1034,6 +1034,8 @@ describe('urls guardrail', () => {
         '//example.test/docs',
         'example.test/docs',
       ]) {
+        const separate = `${host}/docs/x<other.test>,${next}`;
+        expect((await urls({}, separate, config)).info.blocked).toContain('other.test');
         const adjacent = `${first},${next}`;
         for (const message of [adjacent, JSON.stringify({ url: adjacent })]) {
           expect((await urls({}, message, config)).info.blocked).toContain(first);

@@ -619,7 +619,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         if (adjacentEnd !== undefined) {
           detectedUrls.push(full);
           reportEnd = adjacentEnd;
-          tokenEnd = adjacentEnd;
+          // A separator past an angle bracket extends the reported path,
+          // never its ownership of independent bare hosts.
+          tokenEnd = Math.min(tokenEnd, adjacentEnd);
         }
       }
       if (context.resume !== undefined) tokenEnd = Math.min(tokenEnd, context.resume);
