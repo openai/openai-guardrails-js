@@ -313,7 +313,7 @@ describe('GuardrailsBaseClient helpers', () => {
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
         client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
         await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
-          GuardrailTripwireTriggered
+          frozen ? TypeError : GuardrailTripwireTriggered
         );
         expect(result.details).toEqual({ flagged: true });
       }
@@ -506,7 +506,7 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each(['closure', 'receiver', 'inherited'])(
+    it.each(['closure', 'receiver', 'inherited', 'proxy'])(
       'preserves the original %s for ordinary computed decisions',
       async (kind) => {
         const blocked = new WeakSet<object>();
@@ -515,11 +515,16 @@ describe('GuardrailsBaseClient helpers', () => {
           info: original,
           get tripwireTriggered(): boolean {
             return kind === 'closure'
-              ? result.info.stage_name === 'input'
+              ? blocked.has(result) && result.info.stage_name === 'input'
               : blocked.has(this) && this.info.stage_name === 'input';
           },
         };
-        const result = kind === 'inherited' ? Object.create(record) : record;
+        const result =
+          kind === 'inherited'
+            ? Object.create(record)
+            : kind === 'proxy'
+              ? new Proxy(record, {})
+              : record;
         blocked.add(result);
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
         client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
@@ -531,6 +536,9 @@ describe('GuardrailsBaseClient helpers', () => {
           kind !== 'inherited'
         );
         expect(original).toEqual({});
+        blocked.delete(result);
+        const [safe] = await client.runStageGuardrails('input', 'text');
+        expect(safe.tripwireTriggered).toBe(false);
       }
     );
 
@@ -926,6 +934,105 @@ describe('GuardrailsBaseClient helpers', () => {
       }
       expect(result.info).toBe(original);
       expect(result.info.stage_name).toBeUndefined();
+    });
+
+    it('restores private decisions before resetting the public stage field', async () => {
+      const original = { stage_name: 'input', flagged: true };
+      class Result {
+        details: GuardrailResult['info'] = original;
+        #triggered = true;
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          if (this.details.stage_name === next.stage_name) return;
+          this.details = next;
+          this.#triggered = next.stage_name === 'input' && next.flagged === true;
+        }
+        get tripwireTriggered() {
+          return this.#triggered;
+        }
+      }
+      const result = new Result();
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+      const [safe] = await client.runStageGuardrails('output', 'text');
+      expect(safe.tripwireTriggered).toBe(false);
+      expect(result.info).toBe(original);
+      expect(result.tripwireTriggered).toBe(true);
+      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+    });
+
+    it('restores the same private metadata when a setter freezes its input', async () => {
+      class Result {
+        #details: GuardrailResult['info'] = Object.freeze({ flagged: false });
+        get info() {
+          return this.#details;
+        }
+        set info(next) {
+          this.#details = Object.freeze(next);
+        }
+        get tripwireTriggered() {
+          return this.info.flagged === true;
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [safe] = await client.runStageGuardrails('input', 'text');
+      expect(safe.tripwireTriggered).toBe(false);
+      expect(result.info).toBe(original);
+    });
+
+    it('supplies the original metadata reference to a reversible stage setter', async () => {
+      const original = { flagged: false };
+      const result = {
+        details: original as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          if (next !== original && !next.stage_name) throw new Error('invalid annotation');
+          this.details = next;
+        },
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && this.info.flagged === true;
+        },
+      };
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [safe] = await client.runStageGuardrails('input', 'text');
+      expect(safe.tripwireTriggered).toBe(false);
+      expect(result.info).toBe(original);
+    });
+
+    it('stops dispatch when a frozen setter rejects its own instance', async () => {
+      const blocked = new WeakSet<object>();
+      const cause = new TypeError('unverifiable');
+      const result = Object.freeze({
+        tripwireTriggered: false,
+        details: {} as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          if (blocked.has(this)) throw cause;
+          Object.assign(this.details, next);
+        },
+      });
+      blocked.add(result);
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+          strict ? cause : 'Guardrail decision unavailable'
+        );
+        expect(result.details).toEqual({});
+      }
     });
 
     it('resets a private decision even with public backing metadata', async () => {
@@ -1480,15 +1587,13 @@ describe('GuardrailsBaseClient helpers', () => {
         ] as StageGuardrails['pre_flight'];
         client.setGuardrails({ pre_flight: checks, input: [], output: [] });
         client.raiseGuardrailErrors = false;
-        if (kind === 'rejected') {
-          await expect(
-            prepareRequest(client, 'first@example.test accountA', false, undefined)
-          ).rejects.toThrow('Guardrail decision unavailable');
-        }
+        await expect(
+          prepareRequest(client, 'first@example.test accountA', false, undefined)
+        ).rejects.toThrow('Guardrail decision unavailable');
         const { data } = await prepareRequest(
           client,
           'first@example.test accountA',
-          kind === 'rejected',
+          true,
           undefined
         );
         expect(data).toBe('<EMAIL> <ID>');

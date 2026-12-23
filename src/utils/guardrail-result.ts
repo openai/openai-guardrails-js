@@ -156,41 +156,34 @@ function withStageSetter(
   }
   const original = Object.getOwnPropertyDescriptors(source);
   const metadata = Object.getOwnPropertyDescriptors(info);
-  const restore = () => {
-    try {
-      restoreFields(info, metadata);
-    } finally {
-      restoreFields(source, original);
-    }
-  };
   let assigned = false;
   try {
-    try {
-      source.info = next;
-      assigned = true;
-    } catch (error) {
-      if (!(error instanceof TypeError) || !Object.isFrozen(source)) throw error;
-      // A frozen backing field can reject the assignment. As with a
-      // read-only result, a copy may reveal a positive decision, but a
-      // negative getter on the copy can never authorize dispatch.
-      const copy = withGuardrailAnnotation(source, 'info', next);
-      const snapshot = capture(copy);
-      const decision = Object.getOwnPropertyDescriptor(source, 'tripwireTriggered');
-      if (!snapshot.tripwireTriggered && !(decision && 'value' in decision)) throw error;
-      return snapshot;
-    }
+    source.info = next;
+    assigned = true;
     return capture(source);
   } finally {
-    restore();
-    // Recompute private decisions even if restoring a public backing field
-    // already restored the info reference. Protect public metadata from
-    // setters that edit their argument. Private storage needs the real reference.
-    const privateStorage = source.info !== info;
-    if (assigned || privateStorage) {
+    try {
+      // Reverse the assignment while the setter can still see the staged
+      // fields. Otherwise a stage comparison can skip resetting private state.
+      const inPlace = source.info === info;
+      if (assigned || !inPlace) {
+        // Keep the original reference unless it changed in place or the
+        // setter could irreversibly change its descriptors.
+        const locked =
+          !Object.isExtensible(next) ||
+          Reflect.ownKeys(next).some(
+            (key) => !Object.getOwnPropertyDescriptor(next, key)?.configurable
+          );
+        source.info =
+          !Object.isFrozen(info) && (inPlace || locked)
+            ? Object.create(Object.getPrototypeOf(info), metadata)
+            : info;
+      }
+    } finally {
       try {
-        source.info = privateStorage ? info : withGuardrailFields(info, {});
+        restoreFields(info, metadata);
       } finally {
-        restore();
+        restoreFields(source, original);
       }
     }
   }
@@ -282,9 +275,8 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   annotated: GuardrailResult,
   key: K
 ): GuardrailResult[K] {
-  if (source === annotated || types.isProxy(source) || !(key in annotated)) return annotated[key];
+  if (source === annotated || !(key in annotated)) return annotated[key];
   for (const owner of recordOwners(annotated)) {
-    if (types.isProxy(owner)) return annotated[key];
     const property = Object.getOwnPropertyDescriptor(owner, key);
     if (!property) continue;
     if ('value' in property) return annotated[key];
@@ -339,9 +331,8 @@ export function snapshotStageResult(
   const info = source.info ?? {};
   const mode = stageInfoMode(source);
   let metadataFailure: Error | undefined;
-  // Only give legacy priority to masks whose stage assignment could have
-  // succeeded before. A setter on a frozen record may only work on the copy.
-  let recovered = mode === 'readonly' || (mode === 'setter' && Object.isFrozen(source));
+  // Only successful stage assignments get legacy mask priority.
+  let recovered = mode === 'readonly';
   const preflight = stage.stage_name === 'pre_flight';
   const readMetadata = (record: GuardrailResult['info']) =>
     readGuardrailFields(record, {}, (error, key) => {
