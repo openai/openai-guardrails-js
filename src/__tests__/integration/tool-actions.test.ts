@@ -227,6 +227,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       const cause = new Error('mask unavailable');
       const name = 'Custom preflight mask';
       let unreadable = true;
+      let backup = 'valid';
       class Result {
         #details: GuardrailResult['info'] = {};
         tripwireTriggered = false;
@@ -239,7 +240,12 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
             this.#details = next;
             return;
           }
-          this.#details = { ...next, detected_entities: { ID: [goal] }, checked_text: '<ID>' };
+          this.#details = {
+            ...next,
+            detected_entities:
+              backup === 'valid' ? { ID: [goal] } : backup === 'unmatched' ? { ID: ['other'] } : {},
+            ...(backup === 'none' ? {} : { checked_text: backup === 'valid' ? '<ID>' : goal }),
+          };
           if (unreadable && key !== 'info') {
             Object.defineProperty(this.#details, key, {
               get() {
@@ -273,9 +279,17 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
                   suppressTripwire,
                 });
           unreadable = true;
+          backup = 'valid';
           if (strict) await expect(request()).rejects.toBe(cause);
           else await expect(request()).rejects.toThrow('Guardrail decision unavailable');
           expect(fetch).not.toHaveBeenCalled();
+          for (backup of ['none', 'unmatched']) {
+            await expect(request(true)).rejects.toThrow(
+              strict ? cause : 'Cannot verify preflight replacement'
+            );
+            expect(fetch).not.toHaveBeenCalled();
+          }
+          backup = 'valid';
           if (!strict && key !== 'info') {
             const report = await request(true);
             expect(report.guardrail_results.preflight[0].executionFailed).toBe(true);

@@ -12,11 +12,9 @@ const explicitMasks = new WeakMap<object, string[]>();
 // Keep the distinction between a negative and an unreadable decision through
 // deferred enforcement (including streams) without adding fields to results.
 const unavailableDecisions = new WeakSet<GuardrailResult>();
-const uncertainReplacements = new WeakSet<GuardrailResult>();
-
-export function hasUncertainReplacement(result: GuardrailResult): boolean {
-  return uncertainReplacements.has(result);
-}
+// A partial mask can be used only if the readable part actually redacts
+// this turn. An unverified replacement might belong to an earlier turn.
+export const preflightMaskFailures = new WeakMap<GuardrailResult, 'partial' | 'unverified'>();
 
 export function isDecisionUnavailable(result: GuardrailResult): boolean {
   return unavailableDecisions.has(result);
@@ -459,13 +457,13 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           mode === 'setter' &&
           (!previous || previous.hiddenReplacement || text === previous.text)
         ) {
-          uncertainReplacements.add(failure);
+          preflightMaskFailures.set(failure, 'unverified');
           delete masks.checked_text;
         } else {
           masks.detected_entities ??= {};
         }
       }
-      if (!readable) uncertainReplacements.add(failure);
+      if (!readable) preflightMaskFailures.set(failure, 'unverified');
       // Match other sanitized failures. Masking needs the literal values,
       // but a serialized failure must not expose them.
       failure.info = withGuardrailFields(stage, masks);
@@ -593,14 +591,15 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     if (preflight) {
       // A failed assignment or read can leave the previous request's
       // replacement in place. Never replay that text under suppression.
-      if (
+      const stale =
         mode === 'setter' &&
-        (stageFailed || maskUnavailable) &&
         typeof effective.checked_text === 'string' &&
-        (hiddenReplacement || values.checked_text === effective.checked_text)
-      ) {
-        uncertainReplacements.add(snapshot);
+        (hiddenReplacement || values.checked_text === effective.checked_text);
+      if (stageFailed || (maskUnavailable && stale)) {
+        preflightMaskFailures.set(snapshot, 'unverified');
         delete snapshot.info.checked_text;
+      } else if (maskUnavailable) {
+        preflightMaskFailures.set(snapshot, 'partial');
       }
       // A setter runs after the old spread. Its replacement masks were
       // effective even when they were intentionally hidden from JSON.

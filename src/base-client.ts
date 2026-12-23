@@ -31,9 +31,9 @@ import {
 import { getGuardrailFailure } from './utils/guardrail-failure';
 import {
   choiceChecks,
-  hasUncertainReplacement,
   isExplicitMask,
   maskForMessage,
+  preflightMaskFailures,
   snapshotStageResult,
 } from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
@@ -789,7 +789,11 @@ export async function prepareRequest(
     );
     preflightResults.push(...results);
     for (const result of results) {
-      if (hasUncertainReplacement(result)) {
+      const maskFailure = preflightMaskFailures.get(result);
+      if (
+        maskFailure === 'unverified' ||
+        (maskFailure === 'partial' && client.applyPreflightModifications(text, [result]) === text)
+      ) {
         throw new GuardrailExecutionError(
           'Cannot verify preflight replacement for the current input'
         );
