@@ -31,6 +31,82 @@ function completion(content: string) {
   });
 }
 
+describe.each([{ conversation: 'conv' }, { previous_response_id: 'prev' }])(
+  'Responses preflight with stored history %o',
+  (source) => {
+    async function setup(stored: string, block = false, encoded = false) {
+      const fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          if (String(url).endsWith('/responses/prev'))
+            return Response.json({ id: 'prev', output: [] });
+          return Response.json({
+            data: [
+              { role: 'user', content: [{ type: 'input_text', text: stored }] },
+              { role: 'user', content: 'later turn' },
+            ],
+            has_more: false,
+          });
+        }
+        if (JSON.parse(String(init?.body)).model === model) return Response.json({ output: [] });
+        return completion(JSON.stringify({ flagged: false, confidence: 1 }));
+      });
+      const client = await GuardrailsOpenAI.create(
+        {
+          pre_flight: {
+            guardrails: [
+              {
+                name: 'Contains PII',
+                config: {
+                  entities: ['EMAIL_ADDRESS'],
+                  block,
+                  detect_encoded_pii: encoded,
+                },
+              },
+            ],
+          },
+          input: { guardrails: [{ name: 'Jailbreak', config: { model: 'judge' } }] },
+        },
+        { apiKey: 'test-key', fetch, maxRetries: 0 },
+        false
+      );
+      return { client, fetch };
+    }
+
+    it.each([
+      ['stored@example.org', false, false],
+      ['stored@example.org', true, false],
+      ['stored%40example.org', false, true],
+      ['%41'.repeat(10001), false, true],
+    ] as const)(
+      'stops before remote checks when stored text needs protection (case %#)',
+      async (text, block, encoded) => {
+        const { client, fetch } = await setup(text, block, encoded);
+        await expect(
+          client.responses.create({
+            model,
+            ...source,
+            input: 'current turn',
+            suppressTripwire: true,
+          })
+        ).rejects.toThrow('Cannot safely use stored Responses history');
+        expect(fetch.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+      }
+    );
+
+    it('keeps clean history and masks the new message without changing the handle', async () => {
+      const { client, fetch } = await setup('stored turn');
+      await client.responses.create({ model, ...source, input: 'new@example.org' });
+      const requests = fetch.mock.calls
+        .filter(([, init]) => init?.method !== 'GET')
+        .map(([, init]) => JSON.parse(String(init?.body)));
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[0])).toContain('stored turn');
+      expect(JSON.stringify(requests)).not.toContain('new@example.org');
+      expect(requests[1]).toMatchObject({ ...source, input: '<EMAIL_ADDRESS>' });
+    });
+  }
+);
+
 it('snapshots Responses input before loading saved history', async () => {
   const part = { type: 'input_text' as const, text: 'initial' };
   const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
