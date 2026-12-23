@@ -165,7 +165,7 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
-it.each(['data', 'accessors'])(
+it.each(['data', 'accessors', 'sealed', 'frozen accessors'])(
   'supplies the retained turn to redactions and scores that read the original metadata (%s)',
   async (kind) => {
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
@@ -177,6 +177,30 @@ it.each(['data', 'accessors'])(
         return info.turn_index === 0 ? 0.96 : 0.15;
       },
     };
+    if (kind === 'sealed') {
+      info.turn_index = -1;
+      info.trigger_role = undefined;
+      Object.seal(info);
+    }
+    if (kind === 'frozen accessors') {
+      let index = -1;
+      let role: string | undefined;
+      Object.defineProperties(info, {
+        turn_index: {
+          get: () => index,
+          set: (value) => {
+            index = value;
+          },
+        },
+        trigger_role: {
+          get: () => role,
+          set: (value) => {
+            role = value;
+          },
+        },
+      });
+      Object.freeze(info);
+    }
     if (kind === 'accessors') {
       Object.defineProperties(info, {
         turn_index: {
@@ -207,7 +231,7 @@ it.each(['data', 'accessors'])(
     });
     expect(JSON.stringify(result.details)).not.toContain('private');
     expect(info.trigger_role).toBeUndefined();
-    expect(info.turn_index).toBeUndefined();
+    expect(info.turn_index).toBe(kind === 'sealed' || kind === 'frozen accessors' ? -1 : undefined);
     expect(info).not.toHaveProperty('role');
     expect(info).not.toHaveProperty('index');
   }

@@ -197,33 +197,33 @@ export function withTurnReceiver(
       if (field && !fields.has(key)) fields.set(key, field);
     }
   }
-  if (!Object.isExtensible(source)) {
-    try {
-      return annotate(source, withGuardrailAnnotation);
-    } catch (error) {
-      if (!(error instanceof TypeError)) throw error;
-    }
-  }
-
   const original = Object.getOwnPropertyDescriptors(source);
   const restore: (() => void)[] = [];
   try {
-    return annotate(source, (_, key, value) => {
+    return annotate(source, (record, key, value) => {
+      if (record !== source) return withGuardrailAnnotation(record, key, value);
       const field = fields.get(key);
       if (field?.set) {
         const setter = field.set;
-        if (field.get) {
-          const previous = source[key];
-          restore.push(() => setter.call(source, previous));
+        const previous = field.get?.call(source);
+        try {
+          setter.call(source, value);
+        } catch (error) {
+          // A setter can target a frozen backing field. Use a writable
+          // copy in that case, preserving earlier successful annotations.
+          if (!(error instanceof TypeError) || Object.isExtensible(source)) throw error;
+          return withGuardrailAnnotation(source, key, value);
         }
-        setter.call(source, value);
+        if (field.get) restore.push(() => setter.call(source, previous));
       } else if (key === 'turn_index' || !field?.get) {
         const slot = original[key]
           ? { value }
           : { value, writable: true, enumerable: true, configurable: true };
-        // A redaction or score can depend on any earlier annotation.
-        // If the instance cannot accept it, stop before reading either.
-        Object.defineProperty(source, key, slot);
+        // Sealed records may still have writable fields. Move to a copy
+        // only when the original cannot accept the current annotation.
+        if (!Reflect.defineProperty(source, key, slot)) {
+          return withGuardrailAnnotation(source, key, value);
+        }
       }
       return source;
     });
