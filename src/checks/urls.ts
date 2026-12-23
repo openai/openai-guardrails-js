@@ -261,11 +261,19 @@ function htmlBoundaries(text: string) {
       }
       continue;
     }
-    // A tag-like fragment attached to a path can run into the next
-    // space-separated link. Require a closing tag for that interpretation.
-    let prefix = match.index;
-    while (prefix > 0 && !/[\s<>"\\/]/.test(text[prefix - 1])) prefix--;
-    if (prefix === 0 || !/[\\/]/.test(text[prefix - 1])) boundaries.set(end, match.index);
+    // Without a closing tag, require an unquoted URL attribute. A prose
+    // comparison such as "x<y then url=..." cannot establish a link boundary.
+    if (
+      (voidTag.test(name) ||
+        /^(?:a|audio|video|button|form|iframe|object|script|blockquote|q|del|ins|body|table|td|th|image|use)$/i.test(
+          name
+        )) &&
+      /\s(?:href|src|action|formaction|poster|cite|data|background|longdesc|xlink:href)\s*=\s*[^\s<>"']+$/i.test(
+        text.slice(match.index, end)
+      )
+    ) {
+      boundaries.set(end, match.index);
+    }
     // A slash before '>' may be part of an unquoted URL attribute.
     const selfClosing =
       text[end - 1] === '/' &&
