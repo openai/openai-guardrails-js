@@ -227,7 +227,8 @@ function htmlBoundaries(text: string) {
     if (!pending.length) return;
     const next = text.slice(afterTag, until);
     const separator = /[\s"\\/]/.exec(next);
-    let offset = 0;
+    // A following Markdown destination or wrapped URL owns its slashes.
+    let offset = /^!?\[.*?\]\(/.exec(next)?.[0].length ?? 0;
     while (next[offset] === '<' || BARE_SEPARATOR_RE.test(next[offset])) offset++;
     const link = next.slice(offset);
     if (!separator && until < text.length) return;
@@ -480,6 +481,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const schemePattern = new RegExp(`${URL_PREFIX_RE.source}|%`, 'gi');
   const mailLinks = new Map<number, MailPrefix>();
   const mailOpeners = new Map<number, string>();
+  function outerMailCloser(opening: string) {
+    for (const character of opening) {
+      if (MAIL_QUOTES[character]) return MAIL_QUOTES[character];
+    }
+    return undefined;
+  }
   // Remove only matching wrappers when checking an individual link. The
   // original combined path is still validated separately.
   function mailTarget(start: number, value: string) {
@@ -487,7 +494,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     if (!opening) return value;
     // Keep the combined token, but also check the matching wrapper
     // before a new mail field or encoded whitespace followed by prose.
-    const close = MAIL_QUOTES[opening.trimStart()[0]];
+    const close = outerMailCloser(opening);
     if (close) {
       const encoded = `%${close.charCodeAt(0).toString(16)}`;
       for (const match of value.matchAll(
@@ -581,7 +588,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // autolink terminator. Share the bounded search for a matching
       // wrapper before the next mail field or closing angle.
       let end = queryEnd;
-      const close = wrapper && MAIL_QUOTES[wrapper.trimStart()[0]];
+      const close = wrapper && outerMailCloser(wrapper);
       if (close) {
         const encoded = `%${close.charCodeAt(0).toString(16)}`;
         if (!segment.endsWith(close) && segment.slice(-3).toLowerCase() !== encoded) {

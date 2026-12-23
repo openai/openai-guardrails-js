@@ -1048,6 +1048,10 @@ describe('urls guardrail', () => {
           expect((await urls({}, message, config)).info.blocked).toContain(continued);
         }
       }
+      for (const markup of ['<br>', '<!--note-->']) {
+        const image = `${host}/docs${markup}![Guide](https://other.test/docs)`;
+        expect((await urls({}, image, config)).info.blocked).toContain('https://other.test/docs');
+      }
       expect((await urls({}, `${host}/docs<br>other.test`, config)).info.blocked).toContain(
         'other.test'
       );
@@ -1088,6 +1092,8 @@ describe('urls guardrail', () => {
         `${host}/docs<br><${host}/docs>`,
         `${host}/docs<br>(https://example.test/docs)`,
         `${host}/docs<br>|https://example.test/docs|`,
+        `${host}/docs<br>[Guide](https://example.test/docs)`,
+        `${host}/docs<!--note-->![Guide](https://example.test/docs)`,
         `${host}/docs<!--note-->^https://example.test/docs^`,
         `${host}/docs<!--note-->(https://example.test/docs)`,
         `${host}/docs<!--note--><${host}/docs>`,
@@ -2006,6 +2012,7 @@ describe('urls guardrail', () => {
       const blocked = `${allowed}/..`;
       for (const [open, close] of [
         ['%22', '%22'],
+        ['%3E%20%22%28', '%29%22'],
         ['%3C', '%3E'],
         ['%28', '%29'],
         ['(', ')'],
