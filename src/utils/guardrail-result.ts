@@ -143,7 +143,7 @@ function withStageSetter(
       throw new TypeError('Cannot safely remove a cached guardrail field');
     }
   }
-  const original: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+  const original = Object.getOwnPropertyDescriptors(source);
   const metadata: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(info);
   const restoreDescriptors = () => {
     try {
@@ -153,7 +153,6 @@ function withStageSetter(
     }
   };
   const restore = (captured: boolean) => {
-    let prior = info;
     try {
       // Restore through the setter while the staged state is visible.
       // A setter can update private state before throwing. Pass the real
@@ -173,35 +172,12 @@ function withStageSetter(
             current.set !== metadata[key].set
           );
         });
-      // If a setter locks its argument and stores it in a public field,
-      // protect the check's metadata. The field is restored by descriptor.
-      const locksPublicRecord =
-        Object.isExtensible(info) &&
-        Reflect.ownKeys(original).some(
-          (key) =>
-            original[key].value === info &&
-            Object.getOwnPropertyDescriptor(source, key)?.value === next
-        ) &&
-        Reflect.ownKeys(next).some(
-          (key) => !Object.getOwnPropertyDescriptor(next, key)?.configurable
-        );
-      if (inPlace || locksPublicRecord)
-        prior = Object.create(Object.getPrototypeOf(info), metadata);
-      source.info = prior;
+      source.info = inPlace ? Object.create(Object.getPrototypeOf(info), metadata) : info;
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
       if (captured) throw error;
     } finally {
       restoreDescriptors();
-    }
-    // A result may store one alias publicly and another privately. Do not
-    // leave a private pointer to the temporary metadata after public rollback.
-    if (prior !== info && source.info === prior) {
-      try {
-        source.info = info;
-      } finally {
-        restoreDescriptors();
-      }
     }
   };
   let captured: GuardrailResult | undefined;
