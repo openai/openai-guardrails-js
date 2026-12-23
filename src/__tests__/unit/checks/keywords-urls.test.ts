@@ -977,6 +977,226 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the full path across literal angle brackets on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const segment of ['x<', 'x>', 'x>suffix', 'x<y>z']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        for (const message of [link, JSON.stringify({ url: link })]) {
+          const result = await urls({}, message, config);
+          expect(result.info.blocked).toContain(link);
+        }
+      }
+      for (const suffix of ['x</a><b>/../../../private', 'x</b></../../../private']) {
+        const target = `${host}/docs/${suffix}`;
+        for (const message of [target, JSON.stringify({ title: '<a>', url: target })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(target);
+        }
+      }
+      const mixed = `${host}/docs/x<y>z/../../private`;
+      for (const prefix of ['Use <https://example.test/docs> or ', '<p>See ', '<b>Note</b> ']) {
+        for (const message of [prefix + mixed, JSON.stringify({ url: prefix + mixed })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(mixed);
+        }
+      }
+      for (const title of ['<a>', '<br>', '<div>Earlier</div>']) {
+        const target = `${host}/docs<y>z/private`;
+        const message = JSON.stringify({ title, body: `See ${target}` });
+        expect((await urls({}, message, config)).info.blocked).toContain(target);
+      }
+      for (const title of ['a<b or c', '<a href=', "<a title='", '<a href=\\']) {
+        const target = `${host}/docs/x>y/../../private`;
+        const message = JSON.stringify({ title, body: `url=${target}` });
+        expect((await urls({}, message, config)).info.blocked).toContain(target);
+      }
+      const path = `${host}/docs</a>/private`;
+      const keyed = JSON.stringify({ '<a>': `See ${path}` });
+      expect((await urls({}, keyed, config)).info.blocked).toContain(path);
+      const target = `${host}/docs<a>b/private`;
+      const later = `${host}/docs/x>y/../../private`;
+      for (const segment of [
+        `${host}/docs/x<y`,
+        `${host}/docs/x>y<z`,
+        `${host}/docs/x<z>y<z`,
+        'if x<y then',
+      ]) {
+        for (const key of ['url', 'data', 'src']) {
+          const assignment = `${segment} ${key}=${later}`;
+          for (const message of [assignment, JSON.stringify({ body: assignment })]) {
+            expect((await urls({}, message, config)).info.blocked).toContain(later);
+          }
+        }
+      }
+      const pair = `${host}/docs/x<y>z then ${target}`;
+      for (const message of [pair, JSON.stringify({ body: pair })]) {
+        expect((await urls({}, message, config)).info.blocked).toContain(target);
+      }
+      for (const [open, close] of [
+        ['(', ')'],
+        ["'", "'"],
+        ['[', ']'],
+        ['[See ', ']'],
+        ['<p>', '</p>'],
+      ]) {
+        const wrapped = `${host}/docs/x>y/../..`;
+        expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
+      }
+      for (const segment of ['x<br>', 'x<p>y', 'x<!--note-->y', 'x<br><wbr>', 'x<br>y<wbr>']) {
+        const continued = `${host}/docs/${segment}/../../private`;
+        for (const message of [continued, JSON.stringify({ url: continued })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(continued);
+        }
+      }
+      for (const markup of ['<br>', '<!--note-->']) {
+        const image = `${host}/docs${markup}![Guide](https://other.test/docs)`;
+        expect((await urls({}, image, config)).info.blocked).toContain('https://other.test/docs');
+      }
+      expect((await urls({}, `${host}/docs<br>other.test`, config)).info.blocked).toContain(
+        'other.test'
+      );
+      const anchor = `${host}/docs<a href="https://other.test">Read</a>`;
+      expect((await urls({}, anchor, config)).info.blocked).toEqual(['https://other.test']);
+      const paragraphs = `<p>${host}/docs<p>https://other.test`;
+      expect((await urls({}, paragraphs, config)).info.blocked).toEqual(['https://other.test']);
+      const list = `<ol><li>${host}/docs<li>https://other.test</ol>`;
+      expect((await urls({}, list, config)).info.blocked).toEqual(['https://other.test']);
+      const interrupted = `${host}/docs/x>y/../../private`;
+      expect((await urls({}, `<ul><li>${interrupted}</ul>`, config)).info.blocked).toContain(
+        interrupted
+      );
+      for (const afterMarkup of [
+        `${host}/docs<strong>Details</strong>/private`,
+        `${host}/docs<strong>A/B</strong>/private`,
+        `${host}/docs/x<strong>y/../../private</strong>`,
+        `${host}/docs/x<strong>y/%2e%2E/../private</strong>`,
+      ]) {
+        expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
+      }
+      const backslash = JSON.stringify({ body: `${host}/docs<br>\\private` });
+      expect((await urls({}, backslash, config)).tripwireTriggered).toBe(true);
+      const first = `${host}/docs/x>y/../..`;
+      for (const next of [
+        'https://example.test/docs',
+        '//example.test/docs',
+        'example.test/docs',
+      ]) {
+        const separate = `${host}/docs/x<other.test>,${next}`;
+        expect((await urls({}, separate, config)).info.blocked).toContain('other.test');
+        const adjacent = `${first},${next}`;
+        for (const message of [adjacent, JSON.stringify({ url: adjacent })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(first);
+        }
+      }
+      const link = `${host}/docs/file<part`;
+      expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
+      for (const text of [
+        `<${host}/docs>`,
+        `<p>${host}/docs</p>`,
+        `<p>${host}/docs/x>y</p>`.repeat(17),
+        `<p>See "guide" at ${host}/docs</p>`,
+        JSON.stringify({ body: `<p>See "guide", visit ${host}/docs</p>` }),
+        `<p><strong>Read</strong> ${host}/docs</p>`,
+        `<p><svg><path d="M0 0"/><path/></svg>${host}/docs</p>`,
+        `<p>${host}/docs</p><p>Details</p>`,
+        `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
+        `<a href=${host}/docs/>${host}/docs</a>`,
+        `${host}/docs<br>Details`,
+        `Read ${host}/docs<br />Next`,
+        `${host}/docs<br><${host}/docs>`,
+        `${host}/docs<br>(https://example.test/docs)`,
+        `${host}/docs<br>|https://example.test/docs|`,
+        `${host}/docs<br>[Guide](https://example.test/docs)`,
+        `${host}/docs<br>[Guide](/guide)`,
+        `${host}/docs<br>[Guide](/guide) ${host}/docs`,
+        `${host}/docs<br>[Guide](/guide "Title") ${host}/docs`,
+        `${host}/docs<!--note-->![Guide](../images/icon 'Title')`,
+        JSON.stringify({ body: `${host}/docs<br>[Guide](/guide "Title")` }),
+        JSON.stringify({ body: `${host}/docs<br>[Guide](/guide)`, next: `${host}/docs` }),
+        `${host}/docs<!--note-->![Guide](../images/icon)`,
+        `${host}/docs<!--note-->![Guide](https://example.test/docs)`,
+        `${host}/docs<!--note-->^https://example.test/docs^`,
+        `${host}/docs<!--note-->(https://example.test/docs)`,
+        `${host}/docs<!--note--><${host}/docs>`,
+        JSON.stringify({ body: `${host}/docs<br>\nDetails` }),
+        JSON.stringify({ body: `${host}/docs<!--note-->"Details"` }),
+        `<p>"${host}/docs<!--note-->"</p>`,
+        `<p>"${host}/docs<br>Details"</p>`,
+        `${host}/docs<a href="${host}/docs">Read</a>`,
+        `${host}/docs<strong>Details</strong>`,
+        `${host}/docs<strong>A/B testing</strong>`,
+        `${host}/docs<strong>A/B testing <em>guide</em></strong>`,
+        `${host}/docs<strong>A/B<em>guide</em></strong>`,
+        `${host}/docs<strong><em>guide</em>A/B</strong>`,
+        `${host}/docs<strong>A/B https://example.test/docs/x/../guide</strong>`,
+        '<img src=/proxy/https://example.test/docs>',
+        '<a href= /proxy/https://example.test/docs>Go</a>',
+        `${host}/docs<strong>A/B</strong>`,
+        `${host}/docs<!-- note -->A/B`,
+        `${host}/docs<br class="clear">A/B`,
+        `${host}/docs<br><span class="wide">A/B</span>`,
+        JSON.stringify({ body: `${host}/docs<br>Details follow` }),
+        JSON.stringify({ body: `${host}/docs<!--note-->Details follow` }),
+        `${host}/docs<br>Details<br/>More`,
+        `${host}/docs<!--note-->Details<br/>More`,
+        `${host}/docs<br><strong>Details</strong>`,
+        `${host}/docs<!--note--><strong>Details</strong>`,
+        `${host}/docs<br><br/>More`,
+        `${host}/docs<br/><br/>More`,
+        `${host}/docs<!--note--><br/>`,
+        `${host}/docs<br><br>${host}/docs`,
+        `${host}/docs<br>${host}/docs`,
+        `${host}/docs<!--note-->${host}/docs`,
+        `${host}/docs<!--note-->`,
+        `${host}/docs<hr>`,
+        `${host}/docs<br/>More`,
+        `${host}/docs<img src=${host}/docs>`,
+        `<p>${host}/docs<br>Details</p>`,
+        `<ul><li>${host}/docs</ul>`,
+        `<p>${host}/docs<p>More`,
+        `<p>${host}/docs<p>More<p>Last`,
+        `<p>${host}/docs<div>More</div>`,
+        `${host}/docs<p>More`,
+        JSON.stringify({ body: `<p>${host}/docs<p>More`, next: 'word' }),
+        `<ul><li>${host}/docs<li>More</ul>`,
+        `<ol><li><p>${host}/docs<li>${host}/docs</ol>`,
+        `<div><p>${host}/docs</div>`,
+        `<dl><dt>${host}/docs<dd>More</dl>`,
+        `<table><tbody><tr><td>${host}/docs<td>More</table>`,
+        `<select><optgroup><option>${host}/docs<option>More</select>`,
+        `<p>${host}/docs<!--note--></p>`,
+        `<p>${host}/docs<!-- <b>note</b> --></p>`,
+        `Read<a href=${host}/docs>here</a>`,
+        `Read<img src=${host}/docs>`,
+        `<img srcset=${host}/docs>`,
+        `<source srcset=${host}/docs>`,
+        `<link imagesrcset=${host}/docs>`,
+        `<img data-src=${host}/docs>`,
+        `<input value=${host}/docs>`,
+        `<p>A/B<img src=${host}/docs></p>`,
+        `<a href=${host}/docs>Open here</a>`,
+        `<a title="2 > 1" href=${host}/docs>Read</a>`,
+        `<a title='1 < 2' href=${host}/docs>Read</a>`,
+        `<a href=${host}/docs>open</a>.`,
+        `<a href=${host}/docs><span>Open</span></a>`,
+      ]) {
+        expect((await urls({}, text, config)).tripwireTriggered).toBe(false);
+      }
+    }
+  );
+
+  it.each(['//example.test', 'example.test', '192.0.2.1'])(
+    'bounds overlapping angle-separated paths on %s without hiding another link',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      const token = Array<string>(16).fill(`${host}/docs/x`).join('>');
+      expect((await urls({}, token, config)).tripwireTriggered).toBe(false);
+      const outer = `${token}>${host}/docs/x`;
+      const result = await urls({}, `${outer} https://other.test`, config);
+      expect(result.info.blocked).toEqual(expect.arrayContaining([outer, 'https://other.test']));
+    }
+  );
+
   it('keeps separate hosts visible after an internal Markdown delimiter', async () => {
     const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
     const result = await urls({}, '[x](//example.test/docs/a><evil.test>)', config);
@@ -1820,6 +2040,146 @@ describe('urls guardrail', () => {
     const allowed = await urls({}, `${mail}https://example.test/docs${close}`, config);
     expect(allowed.info.allowed).toContain('https://example.test/docs');
     expect(allowed.tripwireTriggered).toBe(false);
+  });
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the unwrapped %s path inside an angle-wrapped mail query',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs'],
+      });
+      const allowed = `${host}/docs`;
+      const blocked = `${allowed}/..`;
+      for (const [open, close] of [
+        ['%22', '%22'],
+        ['%3E%20%22%28', '%29%22'],
+        ['%3C', '%3E'],
+        ['%28', '%29'],
+        ['(', ')'],
+        ['[', ']'],
+      ]) {
+        const mail = (target: string) =>
+          `mailto:user@example.test?body=See%20${open}${target}${close}`;
+        const valid = await urls({}, `<${mail(allowed)}>`, config);
+        expect(valid.tripwireTriggered).toBe(false);
+        expect(valid.info.allowed).toContain(allowed);
+        for (const input of [mail(blocked), `<${mail(blocked)}>`, `${mail(blocked)}&subject=Hi`]) {
+          expect((await urls({}, input, config)).info.blocked).toContain(blocked);
+        }
+        const nested = `${allowed}/x>y&b/../../private`;
+        expect((await urls({}, `<${mail(nested)}>`, config)).info.blocked).toContain(nested);
+        for (const angle of ['<', '>', '>>']) {
+          const continued = `${allowed}/x${angle}y/../..`;
+          for (const suffix of [
+            '',
+            '&subject=Hi',
+            '%20https://example.test/docs/file',
+            '%20example.test/docs/file',
+            '%20Thanks',
+          ]) {
+            const field = mail(continued) + suffix;
+            for (const input of [field, `<${field}>`]) {
+              expect((await urls({}, input, config)).info.blocked).toContain(continued);
+            }
+          }
+        }
+      }
+      for (const middle of ['x&y', 'x&subject=y', 'x>y&b', 'x)&subject=y', 'x>y)&b']) {
+        const path = `${allowed}/${middle}/../../private`;
+        const input = `<mailto:user@example.test?body=See%20(${path})>`;
+        expect((await urls({}, input, config)).info.blocked).toContain(path);
+      }
+      const mixed = `${allowed}/f(v)&subject=y/../../private`;
+      expect((await urls({}, `mailto:?body=See%20(${mixed}%29`, config)).info.blocked).toContain(
+        mixed
+      );
+      const trailing = `<mailto:?body=See%20(${mixed}%29%20Thanks>`;
+      expect((await urls({}, trailing, config)).tripwireTriggered).toBe(true);
+      const first = `<mailto:user@example.test?body=See%20%22${allowed}/x>y%22%20`;
+      expect((await urls({}, `${first}https://other.test>`, config)).info.blocked).toContain(
+        'https://other.test'
+      );
+      const subject = `<mailto:user@example.test?subject=See%20%22${allowed}/x>y%22&body=`;
+      expect((await urls({}, `${subject}${allowed}>`, config)).tripwireTriggered).toBe(false);
+      expect((await urls({}, `${subject}See%20%22${blocked}%22>`, config)).info.blocked).toContain(
+        blocked
+      );
+      const second = `${allowed}/file&b/../../private`;
+      expect((await urls({}, `${first}(${second})>`, config)).info.blocked).toContain(second);
+      const last = `${allowed}/x>y/../..`;
+      expect((await urls({}, `${first}%22${last}%22>`, config)).info.blocked).toContain(last);
+      const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
+      expect((await urls({}, suffix, config)).info.blocked).toContain(blocked);
+    }
+  );
+
+  it('checks complete adjacent autolinks independently of the preceding path', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const first = 'https://example.test/docs';
+    for (const next of [
+      'mailto:user@example.test',
+      first,
+      '//example.test/docs',
+      'example.test/docs',
+    ]) {
+      expect((await urls({}, `${first}<${next}>`, config)).tripwireTriggered).toBe(false);
+    }
+    const mail = `${first}<mailto:user@example.test?body=evil.test>`;
+    expect((await urls({}, mail, config)).info.blocked).toEqual(['evil.test']);
+    const path = `${first}/x<mailto:user@example.test>/../../private`;
+    expect((await urls({}, path, config)).info.blocked).toContain(path);
+  });
+
+  it('retains balanced path delimiters before encoded spaces in a wrapped mail URL', async () => {
+    for (const [open, file, close] of [
+      ['%28', 'Report(1)%20Draft', '%29'],
+      ['%28', 'Report%281%29%20Draft', '%29'],
+      ['%5B', 'Report[1]%20Draft', '%5D'],
+      ['%3C', 'Report%3C1%3E%20Draft', '%3E'],
+      ['%22', 'Report%221%22%20Draft', '%22'],
+      ['%27', 'Report%271%27%20Draft', '%27'],
+      ['%7B', 'Report%7B1%7D%20Draft', '%7D'],
+      ['%60', 'Report%601%60%20Draft', '%60'],
+    ]) {
+      const target = `https://example.test/docs/${file}`;
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: [target],
+      });
+      const mail = `mailto:?body=See%20${open}${target}${close}`;
+      for (const input of [mail, `<${mail}>`]) {
+        const result = await urls({}, input, config);
+        expect(result.tripwireTriggered).toBe(false);
+        expect(result.info.allowed).toContain(target);
+      }
+    }
+  });
+
+  it('checks each mail query independently after a punctuated quoted link', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const allowed = 'https://example.test/docs/file';
+    const blocked = 'https://evil.test';
+    const first = `<mailto:?body=See%20%22${allowed}%22.>`;
+    const second = (target: string) => `<mailto:?subject=See%20%22${allowed}%22&body=${target}>`;
+    for (const prefix of ['', first, first.repeat(3)]) {
+      const rejected = await urls({}, prefix + second(blocked), config);
+      expect(rejected.info.blocked).toEqual([blocked]);
+      expect((await urls({}, prefix + second(allowed), config)).tripwireTriggered).toBe(false);
+    }
+    const punctuated = `<mailto:?body=See%20(${allowed}).>`;
+    for (const scheme of ['https://', '//', '']) {
+      const file = `${scheme}example.test/docs/Report(1)%20Final.pdf`;
+      for (const target of [file, `<${file}>`, `[PDF](${file})`, `,${file}`]) {
+        expect((await urls({}, punctuated + target, config)).tripwireTriggered).toBe(false);
+      }
+    }
   });
 
   it('keeps the full and individual paths across wrapped mail links', async () => {

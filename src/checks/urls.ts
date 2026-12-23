@@ -194,6 +194,233 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
+// Track markup boundaries once for all three scans. Exclude autolinks
+// and closed elements when looking for surrounding markup. Paired tags
+// delimit text, while complete comments and void elements can stand alone.
+function htmlBoundaries(text: string) {
+  const boundaries = new Map<number, number>();
+  const elements: { name: string; start: number; end: number; children: number[] }[] = [];
+  const structured = /^\s*[[{]/.test(text);
+  const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+  const optionalEnd =
+    /^(?:head|body|li|dt|dd|p|rt|rp|optgroup|option|colgroup|thead|tbody|tfoot|tr|td|th)$/;
+  const fieldEnd = /"(?=\s*[:,}\]])/y;
+  function endsField(index: number) {
+    if (!structured || text[index] !== '"') return false;
+    fieldEnd.lastIndex = index;
+    if (!fieldEnd.test(text)) return false;
+    let start = index;
+    while (text[start - 1] === '\\') start--;
+    return (index - start) % 2 === 0;
+  }
+  // Decide whether standalone markup ends a URL using only text between
+  // tags. Slashes in <br/> and </strong> are not path continuations.
+  // A tag can end a link on its own only when the markup is complete
+  // and the token does not continue into another path segment.
+  const complete = new Set<number>();
+  function closeElements(parent: number) {
+    for (let index = parent; index < elements.length; index++) {
+      const element = elements[index];
+      complete.add(element.start);
+      boundaries.set(element.end, element.start);
+      for (const child of element.children) boundaries.set(child, element.end);
+    }
+    elements.length = parent;
+  }
+  function endFragment() {
+    let index = elements.length;
+    while (index && optionalEnd.test(elements[index - 1].name)) index--;
+    closeElements(index);
+    elements.length = 0;
+  }
+  const paragraphBreak =
+    /^(?:address|article|aside|blockquote|details|div|dl|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|main|menu|nav|ol|p|pre|search|section|table|ul)$/;
+  const terminated: number[] = [];
+  const pending: number[] = [];
+  let afterTag = 0;
+  function finishStandalone() {
+    for (const start of pending) terminated.push(start);
+    pending.length = 0;
+  }
+  function checkContinuation(until: number) {
+    if (!pending.length) return;
+    const next = text.slice(afterTag, until);
+    // Prose such as <strong>A/B testing</strong> can contain slashes.
+    // Keep testing the text after the closing tag, and never discard
+    // leading separators or a parent path segment inside the element.
+    const prose =
+      elements.length > 0 &&
+      elements[elements.length - 1].start >= pending[0] &&
+      !/^[\\/]|[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/i.test(next.split(/[\s"]/, 1)[0]);
+    const separator = (prose ? /[\s"\\]/ : /[\s"\\/]/).exec(next);
+    // A following Markdown destination or wrapped URL owns its slashes.
+    const label = /^!?\[.*?\]\(/.exec(next);
+    let offset = label?.[0].length ?? 0;
+    while (next[offset] === '<' || BARE_SEPARATOR_RE.test(next[offset])) offset++;
+    // A later word or JSON field cannot continue this destination.
+    const link = next.slice(offset).split(/[\s"]/, 1)[0];
+    if (!separator && until < text.length) return;
+    if (
+      !separator ||
+      !/[\\/]/.test(separator[0]) ||
+      (structured && separator[0] === '\\' && /^[nrtf"]/.test(next.slice(separator.index + 1))) ||
+      (label &&
+        (link.lastIndexOf(')') > Math.max(link.lastIndexOf('/'), link.lastIndexOf('\\')) ||
+          /^\s+(?:["'(]|\\")/.test(next.slice(offset + link.length)))) ||
+      MAIL_PREFIX_RE.test(link) ||
+      BARE_HOST_RE.test(link)
+    ) {
+      finishStandalone();
+    } else {
+      pending.length = 0;
+    }
+  }
+  const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"|<([^<>"\s]+)>/gi;
+  const delimiter = /[<>"']/g;
+  for (let match = tags.exec(text); match; match = tags.exec(text)) {
+    // Markup in a separate JSON value cannot surround the candidate.
+    if (match[0] === '"') {
+      if (endsField(match.index)) endFragment();
+      continue;
+    }
+    // Treat a complete adjacent autolink like other standalone markup.
+    // Its own URL is still checked independently by the ordinary scans.
+    const autolink = match[3];
+    if (autolink) {
+      if (MAIL_PREFIX_RE.test(autolink) || BARE_HOST_RE.test(autolink)) {
+        checkContinuation(match.index);
+        afterTag = tags.lastIndex;
+        pending.push(match.index);
+        complete.add(match.index);
+      }
+      continue;
+    }
+    // Quotes can contain either angle bracket. Advance through the tag
+    // once, including on a malformed attribute or a new opening bracket.
+    const comment = match[0] === '<!--';
+    delimiter.lastIndex = tags.lastIndex;
+    let end: number | undefined;
+    let quote: string | undefined;
+    for (let part = delimiter.exec(text); part; part = delimiter.exec(text)) {
+      // An unfinished tag or attribute cannot span JSON keys or values.
+      if (endsField(part.index) || (!comment && !quote && part[0] === '<')) {
+        tags.lastIndex = part.index;
+        break;
+      }
+      tags.lastIndex = delimiter.lastIndex;
+      if (comment) {
+        if (!text.startsWith('-->', part.index - 2)) continue;
+        end = part.index;
+        break;
+      }
+      if (quote) {
+        if (quote === part[0]) quote = undefined;
+      } else if (part[0] === '>') {
+        end = part.index;
+        break;
+      } else {
+        quote = part[0];
+      }
+    }
+    if (end === undefined) continue;
+    const previous = elements[elements.length - 1];
+    previous?.children.push(match.index);
+    const name = match[2]?.toLowerCase();
+    const isVoid = !match[1] && voidTag.test(name);
+    checkContinuation(match.index);
+    afterTag = end + 1;
+    if (!match[1]) pending.push(match.index);
+    if (comment || isVoid) complete.add(match.index);
+    // A token cannot continue through whitespace or a quote in markup.
+    if (pending.length && /[\s"]/.test(text.slice(match.index, end))) finishStandalone();
+    if (comment) continue;
+    // A new block can end a paragraph without an explicit closing tag.
+    // Its opening is also a child boundary for the surrounding element.
+    if (!match[1] && previous?.name === 'p' && paragraphBreak.test(name)) {
+      closeElements(elements.length - 1);
+      elements[elements.length - 1]?.children.push(match.index);
+    }
+    if (match[1]) {
+      // A container can close children with optional end tags, such
+      // as <ul><li>one<li>two</ul>. Consume each stack entry once,
+      // but only trust the boundaries of a matched container.
+      let parent = elements.length - 1;
+      while (
+        parent >= 0 &&
+        elements[parent].name !== name &&
+        optionalEnd.test(elements[parent].name)
+      )
+        parent--;
+      if (elements[parent]?.name !== name) {
+        elements.length = parent + 1;
+        continue;
+      }
+      closeElements(parent);
+      continue;
+    }
+    // Void elements have no closing tag. Other standalone tags need a
+    // URL attribute so prose like "x<y then url=..." cannot end a link.
+    if (
+      isVoid ||
+      (/^(?:a|audio|video|button|form|iframe|object|script|blockquote|q|del|ins|body|table|td|th|image|use)$/i.test(
+        name
+      ) &&
+        /\s(?:href|src|action|formaction|poster|cite|data|background|longdesc|xlink:href)\s*=\s*[^\s<>"']+$/i.test(
+          text.slice(match.index, end)
+        ))
+    ) {
+      boundaries.set(end, match.index);
+    }
+    // A slash before '>' may be part of an unquoted URL attribute.
+    const selfClosing =
+      text[end - 1] === '/' &&
+      (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
+    if (selfClosing) complete.add(match.index);
+    else if (!isVoid) elements.push({ name, start: match.index, end, children: [] });
+  }
+  checkContinuation(text.length);
+  endFragment();
+  // Standalone boundaries take priority over surrounding elements, even
+  // for a quoted URL at the beginning of an HTML fragment or JSON value.
+  for (const start of terminated) {
+    if (complete.has(start)) boundaries.set(start, -1);
+  }
+  return boundaries;
+}
+
+// Angle brackets delimit links in prose but are also legal input to the
+// WHATWG path parser. Check the uninterrupted path as well. Only call this
+// under the same overlap budget as other full-token interpretations.
+function scanAnglePath(
+  text: string,
+  start: number,
+  host: number,
+  end: number,
+  boundaries: Map<number, number>,
+  inLabel: boolean,
+  kind: 'url' | 'mailField',
+  mailLinks: ReadonlyMap<number, MailPrefix>
+) {
+  if (text[end] !== '<' && text[end] !== '>') return undefined;
+  if (!/[\\/]/.test(text.slice(host, end))) return undefined;
+  // A closing angle wrapper and the start of another Markdown label
+  // separate links. Complete Markdown destinations have their own bounds.
+  if (
+    text[end] === '>' &&
+    (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
+  )
+    return undefined;
+  // Reuse the same matching wrappers for the complete path. When a
+  // nested mail URL has its own wrapper, keep ampersands in the full
+  // path even if the shorter mail-field interpretation ends earlier.
+  return scanUrlBody(text, start, host, {
+    kind,
+    inLabel,
+    angleBoundaries: boundaries,
+    mailLinks,
+  });
+}
+
 // A Markdown destination can cross text delimiters such as '>' or '"'.
 // Pair parentheses once, even for many nested or unclosed ]( prefixes.
 // ASCII whitespace separates the URL from its title. Unicode spaces
@@ -301,6 +528,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const containedNames = new Set<number>();
   const images = imageCandidateEnds(text);
   const markdownEnds = markdownDestinationEnds(text);
+  const boundaries = htmlBoundaries(text);
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -310,13 +538,52 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const schemePattern = new RegExp(`${URL_PREFIX_RE.source}|%`, 'gi');
   const mailLinks = new Map<number, MailPrefix>();
   const mailOpeners = new Map<number, string>();
+  function outerMailCloser(opening: string) {
+    for (const character of opening) {
+      if (MAIL_QUOTES[character]) return MAIL_QUOTES[character];
+    }
+    return undefined;
+  }
   // Remove only matching wrappers when checking an individual link. The
   // original combined path is still validated separately.
   function mailTarget(start: number, value: string) {
     const opening = mailOpeners.get(start);
     if (!opening) return value;
+    // Keep the combined token, but also check the matching wrapper
+    // before a new mail field or encoded whitespace followed by prose.
+    const close = outerMailCloser(opening);
+    if (close) {
+      let depth = 0;
+      for (const match of value.matchAll(/%[\da-f]{2}|[()'[\]{}>`]/gi)) {
+        // A path can contain balanced delimiters before encoded spaces.
+        // Compare delimiter characters only, retaining the original URL.
+        const raw = match[0];
+        const char =
+          raw.length === 1 ? raw : String.fromCharCode(Number.parseInt(raw.slice(1), 16));
+        if (char !== close) {
+          if (MAIL_QUOTES[char] === close) depth++;
+          continue;
+        }
+        if (depth > 0) {
+          depth--;
+          continue;
+        }
+        const end = match.index + raw.length;
+        if (/^(?:&[^&=?#\s<>"]+=|%(?:20|0[9a-d]))/i.test(value.slice(end))) {
+          detectedUrls.push(unwrapMailTarget(start, value.slice(0, end), opening));
+          break;
+        }
+        // A symmetric quote inside a word can open a nested pair.
+        if (MAIL_QUOTES[char] === close) depth++;
+      }
+    }
+    return unwrapMailTarget(start, value, opening);
+  }
+  function unwrapMailTarget(start: number, value: string, opening: string) {
     let end = value.length;
     let outside = text[start + end];
+    // A mail autolink's closing bracket cannot close an encoded inner wrapper.
+    if (outside === '>' && boundaries.get(start + end) === -1) outside = '';
     for (let index = 0; index < opening.length; index++) {
       const close = MAIL_QUOTES[opening[index]];
       if (!close) continue;
@@ -348,12 +615,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // ampersands. Resume mail-field detection at the next raw &name= even
   // when the full link extends beyond it.
   const mailFields: { queryStart: number; start: number; end: number }[] = [];
-  let queryEnd = 0;
-  function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
-    const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
-    queryEnd = body.tokenEnd;
-    const fields = /&[^&=?#\s<>"]+=/g;
-    const tail = text.slice(queryStart, queryEnd);
+  function recordMailLinks(queryStart: number, tail: string) {
+    let wrapper: string | undefined;
     // Encoded ASCII whitespace can separate links in a mail field. Look
     // for a prefix from its actual start so the hex digits cannot become
     // part of a scheme or hostname or hide a scheme-relative URL.
@@ -369,10 +632,71 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       } else {
         continue;
       }
-      if (space[0].length > 3) {
-        // Decode only the recognized separator, never the URL itself.
-        mailOpeners.set(after, decodeURIComponent(space[0]));
+      // Decode only the recognized separator, never the URL itself.
+      wrapper = space[0].length > 3 ? decodeURIComponent(space[0]) : undefined;
+      if (wrapper) mailOpeners.set(after, wrapper);
+    }
+    return wrapper;
+  }
+  let queryEnd = 0;
+  // A raw '>' also closes an autolink. The opening '<' inside a
+  // mail field is always encoded, so look for its encoded closing pair.
+  // A new mailto starts its own query. A separate link following
+  // an angle also cannot supply a missing mail wrapper.
+  const mailEnd = new RegExp(
+    `([\\s"]|mailto:|(?:[<>]|${BARE_SEPARATOR_RE.source})(?=${ADJACENT_SCHEME_SOURCE}|${BARE_HOST_SOURCE}))|` +
+      /(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/.source,
+    'gi'
+  );
+  const segmentBreak = /[\s<>"]|mailto:/gi;
+  // Each wrapper type scans forward independently so an unmatched
+  // delimiter in the path cannot end a differently quoted destination.
+  const mailEnds = new Map<string, RegExpExecArray | null>();
+  function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
+    const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
+    queryEnd = body.tokenEnd;
+    const fields = /&[^&=?#\s<>"]+=/g;
+    const tail = text.slice(queryStart, queryEnd);
+    let segment = tail;
+    let wrapper = recordMailLinks(queryStart, segment);
+    while (/[<>]/.test(text[queryEnd])) {
+      // An angle inside a quoted target can precede the actual mail
+      // autolink terminator. Share the bounded search for a matching
+      // wrapper before the next mail field or closing angle.
+      let end = queryEnd;
+      const close = wrapper && outerMailCloser(wrapper);
+      if (close) {
+        const encoded = `%${close.charCodeAt(0).toString(16)}`;
+        if (!segment.endsWith(close) && segment.slice(-3).toLowerCase() !== encoded) {
+          let nextMailEnd = mailEnds.get(close);
+          if (nextMailEnd === undefined || (nextMailEnd && nextMailEnd.index < end)) {
+            mailEnd.lastIndex = end;
+            do {
+              nextMailEnd = mailEnd.exec(text);
+            } while (
+              nextMailEnd &&
+              !nextMailEnd[1] &&
+              ![close, encoded].includes(nextMailEnd[0].toLowerCase())
+            );
+            mailEnds.set(close, nextMailEnd);
+          }
+          if (nextMailEnd && !nextMailEnd[1]) {
+            end = nextMailEnd.index + nextMailEnd[0].length;
+          }
+        }
       }
+      // The original query scan stopped at an internal angle. Keep any
+      // subsequent encoded link separators visible to both URL scans.
+      if (end > queryEnd && (text[end] === '%' || /^&[^&=?#\s<>"]+=/.test(text.slice(end)))) {
+        segmentBreak.lastIndex = end;
+        const stop = segmentBreak.exec(text)?.index ?? text.length;
+        segment = text.slice(end, stop);
+        wrapper = recordMailLinks(end, segment);
+        queryEnd = stop;
+        continue;
+      }
+      if (text[start - 1] === '<' && text[end] === '>') boundaries.set(end, -1);
+      break;
     }
     let from = queryStart;
     for (const adjacent of body.adjacentEnds) {
@@ -383,7 +707,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (!next) return;
       from = queryStart + next.index;
     }
-    mailFields.push({ queryStart, start: from, end: queryEnd });
+    // Only the original segment was parsed for mail fields. Later links
+    // still need ordinary URL scanning through ambiguous ampersands.
+    mailFields.push({ queryStart, start: from, end: body.tokenEnd });
   }
   // Each ordered pass through the text advances its own cursor.
   function mailCursor() {
@@ -399,8 +725,18 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const schemeMail = mailCursor();
   // Track label openings outside each candidate, including labels such as
   // "[See https://example.test]". Each character is visited at most once.
-  let labelDepth = 0;
-  let labelCursor = 0;
+  function labelCursor() {
+    let depth = 0;
+    let cursor = 0;
+    return (start: number) => {
+      for (; cursor < start; cursor++) {
+        if (text[cursor] === '[') depth++;
+        else if (text[cursor] === ']' && depth > 0) depth--;
+      }
+      return depth > 0;
+    };
+  }
+  const schemeLabel = labelCursor();
   // Bound simultaneous full destinations independently in each scan.
   // Keep the reported URL as the rejection key, even if a mail wrapper
   // or an attribute changed it from the original span.
@@ -443,14 +779,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     let reportEnd = end;
     const start = end - prefix.length;
     const schemeEnd = prefix.startsWith('//') ? start : start + prefix.indexOf(':');
-    for (; labelCursor < start; labelCursor++) {
-      if (text[labelCursor] === '[') {
-        labelDepth++;
-      } else if (text[labelCursor] === ']' && labelDepth > 0) {
-        labelDepth--;
-      }
-    }
-    const inLabel = labelDepth > 0;
+    const inLabel = schemeLabel(start);
     // Every scheme can overlap enclosing links, including a final mailto
     // whose recipients are read separately below.
     const checkFull = canCheckFull(overlapping, start);
@@ -491,15 +820,33 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // A full destination can overlap later links whenever it extends
       // past the point where scanning resumes, regardless of its source.
       const markdownEnd = checkFull ? markdownEnds.get(start) : undefined;
-      reportEnd = Math.max(tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
+      const continued =
+        checkFull &&
+        destinationEnd === undefined &&
+        markdownEnd === undefined &&
+        !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
+          ? scanAnglePath(
+              text,
+              start,
+              end,
+              tokenEnd,
+              boundaries,
+              inLabel,
+              mailOpeners.has(start) ? 'url' : context.kind,
+              mailLinks
+            )
+          : undefined;
+      if (continued && continued.tokenEnd > tokenEnd)
+        detectedUrls.push(mailTarget(start, text.slice(start, tokenEnd)));
+      reportEnd = Math.max(continued?.tokenEnd ?? tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && reportEnd > end) {
         // A later mail field can change the host or canonical path. Check
         // the field's own destination as well as the full ambiguous link.
         if (context.resume !== undefined && context.resume < tokenEnd) {
-          detectedUrls.push(text.slice(start, context.resume));
+          detectedUrls.push(mailTarget(start, text.slice(start, context.resume)));
         }
-        const adjacentEnd = body.adjacentEnds[0];
+        const adjacentEnd = body.adjacentEnds[0] ?? continued?.adjacentEnds[0];
         const full = text.slice(start, reportEnd);
         overlapping.push({
           end: reportEnd,
@@ -508,7 +855,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         if (adjacentEnd !== undefined) {
           detectedUrls.push(full);
           reportEnd = adjacentEnd;
-          tokenEnd = adjacentEnd;
+          // A separator past an angle bracket extends the reported path,
+          // never its ownership of independent bare hosts.
+          tokenEnd = Math.min(tokenEnd, adjacentEnd);
         }
       }
       if (context.resume !== undefined) tokenEnd = Math.min(tokenEnd, context.resume);
@@ -558,6 +907,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     const bareOverlaps: Overlap[] = [];
     let rangeIndex = 0;
     const bareMail = mailCursor();
+    const bareLabel = labelCursor();
     let continuationEnd = 0;
     let bareContinuationEnd = 0;
     let coveredEnd = 0;
@@ -644,7 +994,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           token = text.slice(candidate.index, range.tokenEnd);
         }
       }
-      let match = token.replace(PUNCTUATION_CLEANUP, '');
+      // mailTarget removes the matching bracket without consuming a
+      // preceding path character, such as the second dot in /..].
+      let match = mailOpeners.has(candidate.index) ? token : token.replace(PUNCTUATION_CLEANUP, '');
       let extendedPath: ExtendedPath | undefined;
       let combined = false;
       // Resolve the same complete path as an explicit URL. Find its end
@@ -680,7 +1032,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (checkFull && extendedPath) {
         match = text.slice(candidate.index, extendedPath.end);
         if (resume !== undefined && resume < extendedPath.end) {
-          detectedUrls.push(text.slice(candidate.index, resume));
+          detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, resume)));
         }
         const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
         if (adjacentEnd !== undefined) {
@@ -706,7 +1058,28 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const target = combined ? match : mailTarget(candidate.index, match);
         detectedUrls.push(target);
         const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
-        if (checkFull && reportEnd > pattern.lastIndex) {
+        const continued =
+          checkFull && destinationEnd === undefined
+            ? scanAnglePath(
+                text,
+                candidate.index,
+                hostEnd,
+                extendedPath?.end ?? end,
+                boundaries,
+                bareLabel(candidate.index),
+                mailOpeners.has(candidate.index) ? 'url' : kind,
+                mailLinks
+              )
+            : undefined;
+        if (continued && continued.tokenEnd > reportEnd) {
+          const first = continued.adjacentEnds[0];
+          if (first > reportEnd)
+            detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, first)));
+          const full = text.slice(candidate.index, continued.tokenEnd);
+          const destination = first === undefined ? mailTarget(candidate.index, full) : full;
+          detectedUrls.push(destination);
+          bareOverlaps.push({ end: continued.tokenEnd, target: destination });
+        } else if (checkFull && reportEnd > pattern.lastIndex) {
           bareOverlaps.push({ end: reportEnd, target });
         }
         if (candidate.index >= coveredEnd) {
@@ -762,6 +1135,7 @@ function scanUrlBody(
     kind: 'url' | 'mailQuery' | 'mailField';
     resume?: number;
     inLabel?: boolean;
+    angleBoundaries?: ReadonlyMap<number, number>;
     checkFull?: boolean;
     containedNames?: Set<number>;
     images?: ReturnType<typeof imageCandidateEnds>;
@@ -854,6 +1228,21 @@ function scanUrlBody(
       destinationEnd ??= match.index;
     }
     afterDelimiter.lastIndex = match.index + 1;
+    if (options.angleBoundaries && (match[0] === '<' || match[0] === '>')) {
+      const markup = options.angleBoundaries.get(match.index);
+      if (markup === undefined || markup >= start) continue;
+      if (markup >= 0) {
+        if (text[start - 1] === '"') continue;
+        // An unquoted attribute can contain a URL after a proxy path.
+        // Only use the closing angle of a confirmed surrounding tag.
+        if (
+          match[0] === '>' &&
+          opener !== '=' &&
+          !/\s[^\s=<>"']+\s*=\s*[^\s<>"']+$/.test(text.slice(markup, start))
+        )
+          continue;
+      }
+    }
     if (
       match.groups?.delimiter ||
       (kind === 'mailField' && match[0] === '&') ||
