@@ -1,4 +1,49 @@
 import { types } from 'node:util';
+import type { GuardrailResult } from '../types';
+
+/** Read each field's decision before the same check runs again. */
+export function snapshotStageResult(
+  source: GuardrailResult,
+  stage: GuardrailResult['info']
+): GuardrailResult {
+  if (!source || typeof source !== 'object') {
+    throw new TypeError('Invalid guardrail result');
+  }
+  // Keep masking fields stable and checked_text writable on the SDK's copy.
+  const info = source.info ?? {};
+  const result = withGuardrailFields(source, {
+    info: withGuardrailFields(
+      info,
+      { checked_text: info.checked_text, detected_entities: info.detected_entities },
+      stage
+    ),
+  });
+
+  // Read status and decision independently. A faulty getter must not discard
+  // a known failure or tripwire, or expose private diagnostics in the logs.
+  let executionFailed: boolean | undefined;
+  let originalException: Error | undefined;
+  try {
+    executionFailed = result.executionFailed;
+    if (executionFailed) originalException = result.originalException;
+  } catch (error) {
+    executionFailed = true;
+    originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
+  }
+  let tripwireTriggered = false;
+  try {
+    tripwireTriggered = result.tripwireTriggered;
+  } catch (error) {
+    executionFailed = true;
+    originalException ??=
+      error instanceof Error ? error : new Error('Guardrail decision unavailable');
+  }
+  return withGuardrailFields(result, {
+    tripwireTriggered,
+    executionFailed,
+    ...(executionFailed && { originalException }),
+  });
+}
 
 /**
  * Snapshot fields read from a custom result, keeping their visibility and

@@ -200,7 +200,7 @@ it('uses computed redactions even when the field is absent from the property lis
   expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 
-it.each(['ordinary', 'frozen', 'inherited'])(
+it.each(['ordinary', 'frozen', 'inherited', 'proxy'])(
   'evaluates redactions with the annotated role and index on %s metadata',
   async (kind) => {
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
@@ -211,9 +211,10 @@ it.each(['ordinary', 'frozen', 'inherited'])(
       },
     };
     if (kind === 'frozen') Object.freeze(info);
+    const metadata = kind === 'inherited' ? Object.create(info) : info;
     guardrailRun.mockResolvedValue({
       tripwireTriggered: false,
-      info: kind === 'inherited' ? Object.create(info) : info,
+      info: kind === 'proxy' ? new Proxy(info, {}) : metadata,
     });
     const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
     const [result] = await engine.run(context, [sample], 1);

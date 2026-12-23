@@ -29,7 +29,7 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { withGuardrailFields } from './utils/guardrail-result';
+import { snapshotStageResult } from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -426,37 +426,18 @@ export abstract class GuardrailsBaseClient {
 
       const run = async (guardrail: ConfiguredGuardrail, field: string) => {
         stream?.checkActive();
-        let tripwireTriggered = false;
         try {
-          // A custom check may reuse or freeze its result. Snapshot each decision
-          // before the next field runs, including properties defined by getters.
           const result = await guardrail.run(ctx, field);
-          if (!result || typeof result !== 'object') {
-            throw new TypeError('Invalid guardrail result');
-          }
-          // Computed decisions can inspect the current stage. Keep checked_text
-          // writable on our own copy for preflight masking.
-          const annotated = withGuardrailFields(result, {
-            info: {
-              ...result.info,
-              stage_name: stageName,
-              guardrail_name: guardrail.definition.name,
-              media_type: guardrail.definition.mediaType,
-              detected_content_type: detectedContentType,
-            },
-          });
-          tripwireTriggered = annotated.tripwireTriggered;
-          const executionFailed = annotated.executionFailed;
-          return withGuardrailFields(annotated, {
-            tripwireTriggered,
-            executionFailed,
-            ...(executionFailed && { originalException: annotated.originalException }),
+          return snapshotStageResult(result, {
+            stage_name: stageName,
+            guardrail_name: guardrail.definition.name,
+            media_type: guardrail.definition.mediaType,
+            detected_content_type: detectedContentType,
           });
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);
           return {
-            // A faulty diagnostic must not undo an already observed tripwire.
-            tripwireTriggered,
+            tripwireTriggered: false,
             executionFailed: true,
             originalException: error instanceof Error ? error : new Error(String(error)),
             info: {

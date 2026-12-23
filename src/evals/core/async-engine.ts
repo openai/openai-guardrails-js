@@ -328,7 +328,12 @@ export class AsyncRunEngine implements RunEngine {
       if (needsTurnDefault(info, 'trigger_message')) annotations.trigger_message = message;
     }
     // Read scores and redactions in the context of this turn.
-    const annotated = withGuardrailFields(info, {}, annotations);
+    let annotated = withGuardrailFields(info, {}, annotations);
+    // A proxy may compute redactions from the role even when it omits it.
+    // Give those getters context without adding an enumerable message.
+    if (types.isProxy(info) && message?.role && annotated.trigger_role === undefined) {
+      annotated = withGuardrailFields(annotated, { trigger_role: message.role });
+    }
     result.info = withGuardrailFields(annotated, {
       trigger_role: annotated.trigger_role,
       trigger_message: annotated.trigger_message,

@@ -327,6 +327,32 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(read).toHaveBeenCalledOnce();
     });
 
+    it('preserves custom masking and serialization on preflight metadata', async () => {
+      class Masked {
+        [key: string]: unknown;
+        input_text = 'private';
+        get detected_entities() {
+          return {};
+        }
+        get checked_text() {
+          return 'masked';
+        }
+        toJSON() {
+          return '<redacted>';
+        }
+      }
+      const info = new Masked();
+      const guard = createGuardrail('Contains PII', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', 'private');
+      expect(client.applyPreflightModifications('private', results)).toBe('masked');
+      expect(JSON.stringify(results)).not.toContain('private');
+      expect(results[0].info).not.toBe(info);
+    });
+
     it('does not consult optional error diagnostics to enforce a tripwire', async () => {
       const guard = createGuardrail('Blocked', () => ({
         tripwireTriggered: true,
@@ -343,18 +369,41 @@ describe('GuardrailsBaseClient helpers', () => {
 
     it('keeps a positive decision if reading the failure status throws', async () => {
       const failure = new Error('status unavailable');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
       const guard = createGuardrail('Blocked', () => ({
         tripwireTriggered: true,
         info: {},
+        toJSON: () => '<redacted>',
         get executionFailed(): boolean {
           throw failure;
         },
       })) as StageGuardrails['input'][number];
       client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      try {
+        await expect(client.runStageGuardrails('input', 'text')).rejects.toBe(failure);
+        await expect(
+          client.runStageGuardrails('input', 'text', undefined, false, false)
+        ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+        const [reported] = await client.runStageGuardrails('input', 'text', undefined, true, false);
+        expect(JSON.stringify(reported)).toBe('"<redacted>"');
+        expect(log).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it('retains a known execution failure when reading the decision throws', async () => {
+      const failure = new Error('original');
+      const guard = createGuardrail('Failed', () => ({
+        get tripwireTriggered(): boolean {
+          throw new Error('unavailable');
+        },
+        info: {},
+        executionFailed: true,
+        originalException: failure,
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
       await expect(client.runStageGuardrails('input', 'text')).rejects.toBe(failure);
-      await expect(
-        client.runStageGuardrails('input', 'text', undefined, false, false)
-      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     });
 
     it('retains the original failure when a custom check computes its status and cause', async () => {
