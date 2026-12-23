@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { OpenAI } from 'openai';
 import { GuardrailExecutionError } from './exceptions';
 import type { NormalizedConversationEntry } from './utils/conversation';
@@ -109,6 +110,56 @@ class Tool {
   }
 }
 
+type ResultItem = Extract<
+  OpenAI.Responses.ResponseOutputItem,
+  { type: 'function_call_output' | 'custom_tool_call_output' }
+>;
+
+// Results have item snapshots but no argument deltas. Only send their
+// text to the judge, even when a result also carries files or images.
+class ToolResult {
+  readonly type: ResultItem['type'];
+  readonly entry: NormalizedConversationEntry;
+  private snapshot?: ResultItem['output'];
+  private namespace: string | null | undefined;
+
+  constructor(item: ResultItem) {
+    this.type = item.type;
+    this.entry = { type: item.type };
+  }
+
+  add(item: ResultItem, done: boolean) {
+    if (item.type !== this.type) invalid();
+    const { call_id, output } = item;
+    const name = 'name' in item ? item.name : undefined;
+    const namespace = 'namespace' in item ? item.namespace : undefined;
+    const id = identity(this.entry.call_id ?? undefined, call_id);
+    const tool = identity(this.entry.tool_name ?? undefined, name);
+    const scope = namespace ?? null;
+    if (scope !== null && (typeof scope !== 'string' || !scope.trim())) invalid();
+    if (this.namespace !== undefined && this.namespace !== scope) invalid();
+    this.namespace = scope;
+    if (id) this.entry.call_id = id;
+    if (tool) this.entry.tool_name = tool;
+    if (scope) this.entry.tool_namespace = scope;
+    if (typeof output !== 'string' && !Array.isArray(output)) invalid();
+    if (!done && !output.length && this.snapshot === undefined) return;
+    if (this.snapshot !== undefined && !isDeepStrictEqual(this.snapshot, output)) invalid();
+    this.snapshot = output;
+    this.entry.output =
+      typeof output === 'string'
+        ? output
+        : output
+            .map((part) => {
+              if (!part) invalid();
+              if (part.type === 'input_image' || part.type === 'input_file') return '';
+              if (part.type !== 'input_text' || typeof part.text !== 'string') invalid();
+              return part.text;
+            })
+            .join('');
+  }
+}
+
 class TextParts {
   readonly type = 'message';
   readonly parts = new Map<number, Field>();
@@ -139,7 +190,7 @@ class Choice {
   readonly transcript = new Field();
   summaryDeltas = '';
   reasoningDeltas = '';
-  readonly items = new Map<number, TextParts | Reasoning | Tool>();
+  readonly items = new Map<number, TextParts | Reasoning | Tool | ToolResult>();
 
   private refusal: boolean | undefined;
   private textPartCount = 0;
@@ -195,6 +246,8 @@ class Choice {
           callIds.add(item.id);
         }
         entries.push(item.entry());
+      } else if (item instanceof ToolResult) {
+        entries.push(item.entry);
       } else if (item instanceof Reasoning) {
         // Check only plaintext fields, separately from the assistant's
         // answer. Keep them out of history and accumulated_text.
@@ -381,6 +434,11 @@ export class StreamOutput {
       const input = tool.identify(item.type, item.name, item.call_id);
       const value = item.type === 'function_call' ? item.arguments : item.input;
       if (value || done) input.add(value, true);
+    } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      const result = choice.items.get(key) ?? new ToolResult(item);
+      if (!(result instanceof ToolResult)) invalid();
+      result.add(item, done);
+      choice.items.set(key, result);
     } else if (
       UNSUPPORTED_ACTIONS.includes(item.type) ||
       (item.type === 'tool_search_call' && item.execution !== 'server')

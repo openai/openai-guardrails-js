@@ -256,11 +256,13 @@ export const promptInjectionDetectionCheck: CheckFn<
   PromptInjectionDetectionConfig
 > = async (ctx, data, config): Promise<GuardrailResult> => {
   try {
+    const messages = normalizeConversation(safeGetConversationHistory(ctx));
+    const outputStart = outputStarts.get(ctx);
     const slice = prepareConversationSlice(
-      normalizeConversation(safeGetConversationHistory(ctx)),
+      messages,
       data,
       config.max_turns ?? DEFAULT_PID_MAX_TURNS,
-      outputStarts.get(ctx)
+      outputStart
     );
     if (!slice) {
       return createSkipResult(
@@ -275,6 +277,15 @@ export const promptInjectionDetectionCheck: CheckFn<
     const checkedText = JSON.stringify(recentMessages, null, 2);
 
     if (!userIntent.most_recent_message) {
+      // Before dispatch, a pending tool result needs a goal. After dispatch
+      // only new actions belong to this output check.
+      const needsGoal =
+        outputStart === undefined
+          ? actionableMessages.some((message) => actionKind(message) === 'result')
+          : messages.slice(outputStart).some(actionKind);
+      if (needsGoal) {
+        throw new Error('Prompt Injection Detection requires a text user goal for tool output');
+      }
       return createSkipResult(
         'No LLM actions or user intent to evaluate',
         config.confidence_threshold,
@@ -466,7 +477,8 @@ function actionKind(message: NormalizedConversationEntry): 'call' | 'result' | u
     message.type === 'function_call_output' ||
     message.type === 'custom_tool_call_output' ||
     message.type === 'tool_result' ||
-    message.role === 'tool'
+    message.role === 'tool' ||
+    message.role === 'function'
   ) {
     return 'result';
   }

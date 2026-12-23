@@ -235,11 +235,13 @@ function normalizeAgentInput(input: unknown): NormalizedConversationEntry[] {
         return {
           ...item,
           type: result ? 'function_call_output' : item.type,
-          tool_name: item.namespace
-            ? `${item.namespace}.${item.name}`
-            : (item.name ?? item.tool_name),
+          // Keep the SDK's qualified tool identity on the canonical name.
+          name: item.namespace ? `${item.namespace}.${item.name}` : (item.name ?? item.tool_name),
           call_id: item.callId ?? item.call_id,
           ...(result && item.output?.type === 'text' ? { output: item.output.text } : {}),
+          ...(result && (item.output?.type === 'image' || item.output?.type === 'file')
+            ? { output: '' }
+            : {}),
         };
       }
       return item;

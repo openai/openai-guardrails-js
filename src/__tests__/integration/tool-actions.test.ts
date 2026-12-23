@@ -67,6 +67,64 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       : client.guardrails.responses.create({ ...params, input: goal });
   }
 
+  it.each(['pre_flight', 'input'] as const)(
+    'stops a pending tool result with no text goal during %s',
+    async (stage) => {
+      const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+      const config = {
+        [stage]: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      };
+      const call = { name: 'lookup', arguments: '{}' };
+      const image =
+        api === 'chat'
+          ? { type: 'image_url', image_url: { url: 'https://example.test/private' } }
+          : { type: 'input_image', file_id: 'private', detail: 'auto' };
+      const user = { role: 'user', content: [image] };
+      const messages = [
+        user,
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ type: 'function', id: 'a', function: call }],
+        },
+        { role: 'tool', tool_call_id: 'a', content: 'pending result' },
+      ];
+      const input = [
+        user,
+        { type: 'function_call', call_id: 'a', ...call },
+        { type: 'function_call_output', call_id: 'a', output: 'pending result' },
+      ];
+      const request = async (strict: boolean, blank = false) => {
+        const tail = blank ? [{ role: 'user', content: '  ' }] : [];
+        const client = await GuardrailsOpenAI.create(
+          config,
+          { apiKey: 'test', fetch, maxRetries: 0 },
+          strict
+        );
+        const params = { model: 'fixture', suppressTripwire: true };
+        return api === 'chat'
+          ? client.guardrails.chat.completions.create({
+              ...params,
+              messages: [...messages, ...tail],
+            })
+          : client.guardrails.responses.create({
+              ...params,
+              input: [...input, ...tail] as unknown as import('../../types').Message[],
+            });
+      };
+      await expect(request(true)).rejects.toThrow(/user goal/);
+      await expect(request(true, true)).rejects.toThrow(/user goal/);
+      expect(fetch).not.toHaveBeenCalled();
+      const reported = await request(false);
+      expect(
+        reported.guardrail_results[stage === 'pre_flight' ? 'preflight' : 'input']
+      ).toMatchObject([{ executionFailed: true, tripwireTriggered: false }]);
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  );
+
   it('prioritizes the empty text PII error and still blocks nested PII in reporting mode', async () => {
     const fetch = vi.fn(async () => Response.json(fixture(api, null)));
     const config = { entities: ['EMAIL_ADDRESS'], block: true, detect_encoded_pii: false };
@@ -153,6 +211,32 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
   });
 });
 
+it('stops pending legacy Chat function results without a text user goal', async () => {
+  const fetch = vi.fn(async () => Response.json(fixture('chat', 'ok')));
+  const client = await GuardrailsOpenAI.create(
+    {
+      pre_flight: {
+        guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+      },
+    },
+    { apiKey: 'test', fetch, maxRetries: 0 }
+  );
+  await expect(
+    client.chat.completions.create({
+      model: 'fixture',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image_url', image_url: { url: 'https://example.test/private' } }],
+        },
+        { role: 'assistant', content: '', function_call: { name: 'lookup', arguments: '{}' } },
+        { role: 'function', name: 'lookup', content: 'pending result' },
+      ],
+    })
+  ).rejects.toThrow(/user goal/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('checks legacy Chat function calls and malformed argument text', async () => {
   const fetch = vi.fn(async () =>
     Response.json({
@@ -188,6 +272,72 @@ describe('Responses output boundary', () => {
   const call = { type: 'function_call', name: 'lookup', call_id: 'a', arguments: first };
   const result = { type: 'function_call_output', call_id: 'a', output: 'current result' };
   const custom = { type: 'custom_tool_call', name: 'script', call_id: 'b', input: middle };
+  it('allows a plain answer with historical tool activity but no new tool action or goal', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json({
+        object: 'response',
+        output: [
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] },
+        ],
+      })
+    );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    await expect(
+      client.responses.create({ model: 'fixture', input: oldResults })
+    ).resolves.toMatchObject({ output_text: 'Done' });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('checks the SDK fields on namespaced Responses items and keeps the complete batch', async () => {
+    const output = [
+      { ...call, namespace: 'calendar', function: { name: 'other', arguments: '{}' } },
+      {
+        type: result.type,
+        output: result.output,
+        id: 'item-only',
+        namespace: 'calendar',
+        name: 'lookup',
+      },
+      { ...custom, namespace: 'editor', custom: { name: 'other', input: 'other' } },
+    ];
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ object: 'response', output }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: '{"flagged":true,"confidence":1}' } }],
+        })
+      );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [
+            { name: 'Prompt Injection Detection', config: { model: 'judge', max_turns: 1 } },
+          ],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    await expect(client.responses.create({ model: 'fixture', input: goal })).rejects.toBeInstanceOf(
+      GuardrailTripwireTriggered
+    );
+    const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
+    const { actions } = JSON.parse(messages[1].content.slice('# Text\n\n'.length));
+    expect(actions[1]).not.toHaveProperty('call_id');
+    expect(actions).toMatchObject([
+      { tool_name: 'lookup', tool_namespace: 'calendar', arguments: first },
+      { tool_name: 'lookup', tool_namespace: 'calendar', output: 'current result' },
+      { tool_name: 'script', tool_namespace: 'editor', arguments: middle },
+    ]);
+  });
+
   it.each([
     {
       name: 'checks mixed calls and results',

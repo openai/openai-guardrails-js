@@ -40,7 +40,10 @@ events when showing the answer.
 
 The client assembles function arguments and custom tool inputs across events,
 including deprecated Chat function calls. Prompt Injection Detection receives
-the tool batch and conversation context once per choice. A namespaced Responses
+the tool batch and conversation context once per choice. This includes text from
+function and custom tool results in Responses output items, including text
+parts alongside files and images. The judge does not receive file or image
+data from those streamed results. A namespaced Responses
 tool includes both `tool_namespace` and `tool_name` in that evidence.
 Conflicting message parts, item identities, tool namespaces or a mix of prose
 and refusal text cause an error before delivery.

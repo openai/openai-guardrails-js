@@ -53,7 +53,11 @@ async function setup(
           : [],
       },
     },
-    { apiKey: 'test-key', fetch, maxRetries: 0 }
+    {
+      apiKey: 'test-key',
+      fetch: (url, init) => fetch(url instanceof Request ? url.url : String(url), init ?? {}),
+      maxRetries: 0,
+    }
   );
   return { client, fetch, judge, dispatch };
 }
@@ -66,7 +70,9 @@ describe('Responses history', () => {
         expect(url.pathname).toBe('/v1/conversations/conv123/items');
         expect(url.searchParams.get('order')).toBe('asc');
         expect(new Headers(init.headers).get('openai-project')).toBe('test-project');
-        return url.searchParams.has('after') ? page([call]) : page([goal], true, goal.id);
+        return url.searchParams.has('after')
+          ? page([{ ...call, namespace: 'transit_catalog' }])
+          : page([goal], true, goal.id);
       });
       await expect(
         client
@@ -75,6 +81,7 @@ describe('Responses history', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
       expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
       expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
+      expect(JSON.stringify(judge.mock.calls)).toContain('transit_catalog');
       expect(dispatch).not.toHaveBeenCalled();
     }
   );
@@ -274,12 +281,26 @@ describe('Responses history', () => {
 
   it('uses only the text in a mixed-media goal', async () => {
     const { client, judge } = await setup(() =>
-      page([{ ...goal, content: [...goal.content, { type: 'input_image', file_id: 'private' }] }])
+      page([
+        { ...goal, content: [...goal.content, { type: 'input_image', file_id: 'private' }] },
+        {
+          role: 'developer',
+          content: [
+            { type: 'input_text', text: 'saved instructions' },
+            {
+              type: 'computer_screenshot',
+              image_url: 'https://example.test/private',
+              file_id: 'private',
+            },
+          ],
+        },
+      ])
     );
     await expect(
       client.responses.create({ ...continuation, conversation: 'conv' })
     ).rejects.toThrow(GuardrailTripwireTriggered);
     expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+    expect(JSON.stringify(judge.mock.calls)).toContain('saved instructions');
     expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
   });
 
@@ -327,6 +348,75 @@ describe('Responses history', () => {
     expect(judge).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });
+
+  it.each(
+    [false, true].flatMap((stream) => [
+      { stream, stored: true },
+      { stream, stored: false },
+    ])
+  )(
+    'requires a text goal for newly returned tools (stream=$stream, stored=$stored)',
+    async ({ stream, stored }) => {
+      const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'GET') return page([]);
+        const response = { object: 'response', output: [call] };
+        if (!stream) return json(response);
+        return new Response(
+          `data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`,
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          }
+        );
+      });
+      const client = await GuardrailsOpenAI.create(
+        {
+          output: {
+            guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+          },
+        },
+        { apiKey: 'test', fetch, maxRetries: 0 }
+      );
+      const request = {
+        model: 'fixture',
+        ...(stored && { conversation: 'conv' }),
+        input: [mediaOnly],
+        suppressTripwire: true,
+      };
+      const run = async () => {
+        if (!stream) return client.guardrails.responses.create(request);
+        const events = await client.guardrails.responses.create({ ...request, stream: true });
+        return events.next();
+      };
+      await expect(run()).rejects.toThrow(/user goal/);
+      expect(fetch).toHaveBeenCalledTimes(stored ? 2 : 1);
+    }
+  );
+
+  it.each([false, true])(
+    'checks only the text of multimodal tool results (stored=%s)',
+    async (stored) => {
+      const mixed = {
+        ...result,
+        output: [
+          { type: 'input_text', text: 'transit times' },
+          { type: 'input_file', file_data: 'private file' },
+          image,
+        ],
+      };
+      const entries = [goal, call, mixed];
+      const { client, judge, dispatch } = await setup(() => page(entries));
+      const input = stored ? [mediaOnly] : [...entries, mediaOnly];
+      await client.guardrails.responses.create({
+        model: 'test',
+        input: input as unknown as import('../../types').Message[],
+        ...(stored && { conversation: 'conv' }),
+        suppressTripwire: true,
+      });
+      expect(JSON.stringify(judge.mock.calls)).toContain('transit times');
+      expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ input }));
+    }
+  );
 
   it('keeps media in the model request but excludes it from the current user goal', async () => {
     const { client, judge, dispatch } = await setup(() => page([]));
