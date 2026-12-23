@@ -1055,6 +1055,8 @@ describe('urls guardrail', () => {
       expect((await urls({}, anchor, config)).info.blocked).toEqual(['https://other.test']);
       const afterMarkup = `${host}/docs<strong>Details</strong>/private`;
       expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
+      const backslash = JSON.stringify({ body: `${host}/docs<br>\\private` });
+      expect((await urls({}, backslash, config)).tripwireTriggered).toBe(true);
       const first = `${host}/docs/x>y/../..`;
       for (const next of [
         'https://example.test/docs',
@@ -1082,6 +1084,11 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
         `${host}/docs<br>Details`,
+        `Read ${host}/docs<br />Next`,
+        `${host}/docs<br><${host}/docs>`,
+        `${host}/docs<!--note--><${host}/docs>`,
+        JSON.stringify({ body: `${host}/docs<br>\nDetails` }),
+        JSON.stringify({ body: `${host}/docs<!--note-->"Details"` }),
         `<p>"${host}/docs<!--note-->"</p>`,
         `<p>"${host}/docs<br>Details"</p>`,
         `${host}/docs<a href="${host}/docs">Read</a>`,
@@ -1983,6 +1990,25 @@ describe('urls guardrail', () => {
     expect(allowed.info.allowed).toContain('https://example.test/docs');
     expect(allowed.tripwireTriggered).toBe(false);
   });
+
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the unwrapped %s path inside an angle-wrapped mail query',
+    async (host) => {
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: ['example.test/docs', '192.0.2.1/docs'],
+      });
+      const allowed = `${host}/docs`;
+      const blocked = `${allowed}/..`;
+      const mail = (target: string) => `mailto:user@example.test?body=See%20%22${target}%22`;
+      const valid = await urls({}, `<${mail(allowed)}>`, config);
+      expect(valid.tripwireTriggered).toBe(false);
+      expect(valid.info.allowed).toContain(allowed);
+      for (const input of [`<${mail(blocked)}>`, `${mail(blocked)}>suffix`]) {
+        expect((await urls({}, input, config)).info.blocked).toContain(blocked);
+      }
+    }
+  );
 
   it('keeps the full and individual paths across wrapped mail links', async () => {
     const config = UrlsConfig.parse({

@@ -231,8 +231,11 @@ function htmlBoundaries(text: string) {
     if (
       !separator ||
       !/[\\/]/.test(separator[0]) ||
+      (structured && separator[0] === '\\' && /^[nrtf"]/.test(next.slice(separator.index + 1))) ||
       MAIL_PREFIX_RE.test(next) ||
-      BARE_HOST_RE.test(next)
+      BARE_HOST_RE.test(next) ||
+      (next.startsWith('<') &&
+        (MAIL_PREFIX_RE.test(next.slice(1)) || BARE_HOST_RE.test(next.slice(1))))
     ) {
       finishStandalone();
     } else {
@@ -514,6 +517,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
     const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
     queryEnd = body.tokenEnd;
+    // Nested destinations share the enclosing mail autolink's closing angle.
+    if (text[start - 1] === '<' && text[queryEnd] === '>') boundaries.set(queryEnd, -1);
     const fields = /&[^&=?#\s<>"]+=/g;
     const tail = text.slice(queryStart, queryEnd);
     // Encoded ASCII whitespace can separate links in a mail field. Look
@@ -664,7 +669,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel)
           : undefined;
       if (continued && continued.tokenEnd > tokenEnd)
-        detectedUrls.push(text.slice(start, tokenEnd));
+        detectedUrls.push(mailTarget(start, text.slice(start, tokenEnd)));
       reportEnd = Math.max(continued?.tokenEnd ?? tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && reportEnd > end) {
@@ -896,7 +901,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
             : undefined;
         if (continued && continued.tokenEnd > reportEnd) {
           const first = continued.adjacentEnds[0];
-          if (first > reportEnd) detectedUrls.push(text.slice(candidate.index, first));
+          if (first > reportEnd)
+            detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, first)));
           const full = text.slice(candidate.index, continued.tokenEnd);
           detectedUrls.push(full);
           bareOverlaps.push({ end: continued.tokenEnd, target: full });
@@ -1055,8 +1061,7 @@ function scanUrlBody(
       if (
         markup === undefined ||
         markup >= start ||
-        (markup >= 0 && text[start - 1] === '"') ||
-        (match[0] === '>' && opener !== '=')
+        (markup >= 0 && (text[start - 1] === '"' || (match[0] === '>' && opener !== '=')))
       )
         continue;
     }
