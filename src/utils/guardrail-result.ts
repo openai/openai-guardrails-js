@@ -81,7 +81,12 @@ export function snapshotStageResult(
       else if (!(key in stage)) values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
-  const result = withGuardrailAnnotation(source, 'info', withGuardrailFields(info, values, stage));
+  const result = withGuardrailAnnotation(
+    source,
+    'info',
+    withGuardrailFields(info, values, stage),
+    info
+  );
 
   // Read status and decision independently. A faulty getter must not discard
   // a known failure or tripwire, or expose private diagnostics in the logs.
@@ -98,9 +103,11 @@ export function snapshotStageResult(
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
   let tripwireTriggered = false;
+  let decisionReadFailed = false;
   try {
     tripwireTriggered = result.tripwireTriggered;
   } catch (error) {
+    decisionReadFailed = true;
     if (!executionFailed) {
       originalException ??=
         error instanceof Error ? error : new Error('Guardrail decision unavailable');
@@ -112,15 +119,16 @@ export function snapshotStageResult(
   const reportFailure = !executionFailed && originalException !== undefined;
   // If another diagnostic failed, still mask successfully detected text
   // in reporting mode. Keep those inputs out of serialized failures.
-  if (metadataFailure && stage.stage_name === 'pre_flight') {
+  const sanitize = !!metadataFailure || decisionReadFailed;
+  if (sanitize && stage.stage_name === 'pre_flight') {
     stage = withGuardrailFields(stage, {
       detected_entities: values.detected_entities,
       checked_text: values.checked_text,
     });
   }
-  // A check's serializer can depend on metadata that failed to load. Return
-  // just the SDK's failure fields in that case, keeping the cause private.
-  const snapshot: GuardrailResult = metadataFailure
+  // A check's serializer can depend on an unreadable decision or metadata.
+  // Return just the SDK's failure fields in that case, keeping the cause private.
+  const snapshot: GuardrailResult = sanitize
     ? { tripwireTriggered, executionFailed: true, info: stage }
     : withGuardrailFields(
         result,
@@ -132,7 +140,7 @@ export function snapshotStageResult(
         },
         reportFailure ? { executionFailed: true } : {}
       );
-  if (originalException && (metadataFailure || !suppliedException)) {
+  if (originalException && (sanitize || !suppliedException)) {
     Object.defineProperty(snapshot, 'originalException', {
       value: originalException,
       enumerable: false,
@@ -153,7 +161,8 @@ export function snapshotStageResult(
 export function withGuardrailAnnotation<T extends object>(
   source: T,
   key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
-  value: unknown
+  value: unknown,
+  originalInfo?: object
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
   for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
@@ -174,7 +183,11 @@ export function withGuardrailAnnotation<T extends object>(
       const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
       for (const property of Reflect.ownKeys(descriptors)) {
         const descriptor = descriptors[property];
-        if ('value' in descriptor) descriptor.writable = true;
+        if ('value' in descriptor) {
+          descriptor.writable = true;
+          // A setter may merge into the object returned by its getter.
+          if (originalInfo && descriptor.value === originalInfo) descriptor.value = value;
+        }
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       field.set.call(copy, value);

@@ -317,6 +317,32 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it('detaches metadata updated in place by a custom setter', async () => {
+      const details: GuardrailResult['info'] = { text: 'safe' };
+      const result = Object.freeze({
+        details,
+        get info() {
+          return this.details;
+        },
+        set info(value) {
+          Object.assign(this.details, value);
+        },
+        get tripwireTriggered() {
+          return this.details.text === 'private';
+        },
+        toJSON() {
+          return this.tripwireTriggered ? '<hidden>' : this.details.text;
+        },
+      });
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      const [first] = await client.runStageGuardrails('output', 'first');
+      details.text = 'private';
+      const [second] = await client.runStageGuardrails('output', 'last', undefined, true);
+      expect(JSON.stringify([first, second])).toBe('["safe","<hidden>"]');
+      expect(details).toEqual({ text: 'private' });
+    });
+
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
         get tripwireTriggered() {
@@ -792,12 +818,18 @@ describe('GuardrailsBaseClient helpers', () => {
         get tripwireTriggered(): boolean {
           throw new Error('unavailable');
         },
-        info: {},
+        info: { input_text: 'private' },
+        toJSON(this: GuardrailResult) {
+          return this.tripwireTriggered ? '<hidden>' : this.info.input_text;
+        },
         executionFailed: true,
         ...(includeCause && { originalException: failure }),
       })) as StageGuardrails['input'][number];
       client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
       await expect(client.runStageGuardrails('input', 'text')).rejects.toBe(failure);
+      const [reported] = await client.runStageGuardrails('input', 'text', undefined, true, false);
+      expect(reported.originalException).toBe(failure);
+      expect(JSON.stringify(reported)).not.toContain('private');
       includeCause = false;
       await expect(client.runStageGuardrails('input', 'text', undefined, true)).rejects.toThrow(
         'Guardrail execution failed'
