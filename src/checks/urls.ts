@@ -195,8 +195,8 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 }
 
 // Track markup boundaries once for all three scans. Exclude autolinks
-// and closed elements when looking for surrounding markup. Only paired
-// elements can delimit a link in text between tags.
+// and closed elements when looking for surrounding markup. Paired tags
+// delimit text, while complete comments and void elements can stand alone.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
   const elements: { name: string; start: number; end: number; children: number[] }[] = [];
@@ -211,6 +211,7 @@ function htmlBoundaries(text: string) {
     while (text[start - 1] === '\\') start--;
     return (index - start) % 2 === 0;
   }
+  let tail = 0;
   const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
@@ -249,8 +250,25 @@ function htmlBoundaries(text: string) {
     if (end === undefined) continue;
     const previous = elements[elements.length - 1];
     previous?.children.push(match.index);
+    const name = match[2]?.toLowerCase();
+    const isVoid = !match[1] && voidTag.test(name);
+    if (comment || isVoid) {
+      // Standalone markup separates prose unless the uninterrupted token
+      // continues into a path. Share one forward cursor across adjacent tags.
+      tail = Math.max(tail, end + 1);
+      while (tail < text.length && !/[\s"\\/]/.test(text[tail])) tail++;
+      const next = text.slice(end + 1);
+      if (
+        tail === text.length ||
+        !/[\\/]/.test(text[tail]) ||
+        MAIL_PREFIX_RE.test(next) ||
+        BARE_HOST_RE.test(next)
+      ) {
+        // No enclosing tag is required, even at the start of the input.
+        boundaries.set(match.index, -1);
+      }
+    }
     if (comment) continue;
-    const name = match[2].toLowerCase();
     if (match[1]) {
       // Only a matched element establishes a text boundary. A tag-like
       // segment in an earlier URL must not truncate later candidates.
@@ -264,7 +282,7 @@ function htmlBoundaries(text: string) {
     // Void elements have no closing tag. Other standalone tags need a
     // URL attribute so prose like "x<y then url=..." cannot end a link.
     if (
-      voidTag.test(name) ||
+      isVoid ||
       (/^(?:a|audio|video|button|form|iframe|object|script|blockquote|q|del|ins|body|table|td|th|image|use)$/i.test(
         name
       ) &&
@@ -278,8 +296,7 @@ function htmlBoundaries(text: string) {
     const selfClosing =
       text[end - 1] === '/' &&
       (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
-    if (!selfClosing && !voidTag.test(name))
-      elements.push({ name, start: match.index, end, children: [] });
+    if (!selfClosing && !isVoid) elements.push({ name, start: match.index, end, children: [] });
   }
   return boundaries;
 }

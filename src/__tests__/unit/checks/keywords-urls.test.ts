@@ -1042,6 +1042,13 @@ describe('urls guardrail', () => {
         const wrapped = `${host}/docs/x>y/../..`;
         expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
       }
+      for (const segment of ['x<br>', 'x<!--note-->y', 'x<br><wbr>']) {
+        const continued = `${host}/docs/${segment}/../../private`;
+        expect((await urls({}, continued, config)).info.blocked).toContain(continued);
+      }
+      expect((await urls({}, `${host}/docs<br>other.test`, config)).info.blocked).toContain(
+        'other.test'
+      );
       const first = `${host}/docs/x>y/../..`;
       for (const next of [
         'https://example.test/docs',
@@ -1068,6 +1075,13 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>Details</p>`,
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
+        `${host}/docs<br>Details`,
+        `${host}/docs<br>${host}/docs`,
+        `${host}/docs<!--note-->${host}/docs`,
+        `${host}/docs<!--note-->`,
+        `${host}/docs<hr>`,
+        `${host}/docs<br/>More`,
+        `${host}/docs<img src=${host}/docs>`,
         `<p>${host}/docs<br>Details</p>`,
         `<p>${host}/docs<!--note--></p>`,
         `<p>${host}/docs<!-- <b>note</b> --></p>`,
