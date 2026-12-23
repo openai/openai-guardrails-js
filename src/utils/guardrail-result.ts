@@ -350,12 +350,16 @@ export function snapshotStageResult(
     });
   const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage, true);
+  // Preserve the original spread assignment for decisions and setters.
+  // Hidden and inherited diagnostics can have pre-stage values. Keep
+  // those for the retained snapshot without feeding them into decisions.
+  const decisionInfo = { ...annotatedInfo };
   let result: GuardrailResult;
   let metadata: MetadataCopy | undefined;
   let decisionUnavailable = false;
   try {
     const detached = mode === 'setter' ? detachInfoAliases(source, info) : undefined;
-    result = withGuardrailAnnotation(detached?.receiver ?? source, 'info', annotatedInfo);
+    result = withGuardrailAnnotation(detached?.receiver ?? source, 'info', decisionInfo);
     metadata = detached?.metadata;
   } catch (error) {
     // A setter (including private backing storage) can reject the copy.
@@ -364,7 +368,7 @@ export function snapshotStageResult(
     decisionUnavailable = true;
     recovered = true;
     metadataFailure ??= error instanceof Error ? error : new Error('Guardrail annotation failed');
-    result = withGuardrailFields(source, { info: annotatedInfo });
+    result = withGuardrailFields(source, { info: decisionInfo });
   }
 
   // Read status and decision independently. A faulty getter must not discard
@@ -394,11 +398,23 @@ export function snapshotStageResult(
   // A custom setter can produce its own metadata, including a replacement
   // redaction. Use that record for both masking and serialization.
   let effective = annotatedInfo;
-  let assigned = annotatedInfo;
+  let assigned = decisionInfo;
   try {
     assigned = result.info;
-    if (assigned && (mode === 'setter' || assigned !== annotatedInfo)) {
+    if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
       effective = withGuardrailFields(assigned, readMetadata(assigned));
+      if (assigned === decisionInfo) {
+        // The setter kept the stage record. Restore only the diagnostics
+        // omitted by spread, giving the setter's own edits precedence.
+        const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(annotatedInfo);
+        for (const key of Reflect.ownKeys(hidden)) {
+          if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
+        }
+        effective = Object.create(Object.getPrototypeOf(annotatedInfo), {
+          ...hidden,
+          ...Object.getOwnPropertyDescriptors(effective),
+        });
+      }
     }
   } catch (error) {
     sanitize = true;
@@ -461,7 +477,7 @@ export function snapshotStageResult(
       ? []
       : ['detected_entities', 'checked_text'].filter(
           (key) =>
-            (mode === 'setter' && (assigned !== annotatedInfo || effective[key] !== values[key])) ||
+            (mode === 'setter' && (assigned !== decisionInfo || effective[key] !== values[key])) ||
             Object.prototype.propertyIsEnumerable.call(effective, key)
         );
     explicitMasks.set(snapshot.info, masks);

@@ -633,6 +633,70 @@ describe('GuardrailsBaseClient helpers', () => {
     );
 
     it.each([true, false])(
+      'keeps inherited diagnostics out of the decision metadata (strict=%s)',
+      async (strict) => {
+        class Details {
+          [key: string]: unknown;
+          get skipped() {
+            return this.stage_name !== 'input';
+          }
+          get confidence() {
+            return 0.95;
+          }
+        }
+        class Result {
+          #blocked = true;
+          info: GuardrailResult['info'] = new Details();
+          get tripwireTriggered() {
+            return this.#blocked && this.info.stage_name === 'input' && !this.info.skipped;
+          }
+        }
+        const result = new Result();
+        const original = result.info;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        const [reported] = await client.runStageGuardrails('input', 'text', undefined, true);
+        expect(reported.tripwireTriggered).toBe(true);
+        expect(reported.info.confidence).toBe(0.95);
+        expect(result.info).toBe(original);
+        expect(original.stage_name).toBeUndefined();
+      }
+    );
+
+    it('keeps diagnostic serialization when a setter accepts the stage record', async () => {
+      class Details {
+        [key: string]: unknown;
+        input_text = 'private';
+        get skipped() {
+          return true;
+        }
+        toJSON() {
+          return '<hidden>';
+        }
+      }
+      const result = {
+        tripwireTriggered: false,
+        details: new Details() as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          this.tripwireTriggered = !next.skipped;
+          this.details = next;
+        },
+      };
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [reported] = await client.runStageGuardrails('input', 'text', undefined, true);
+      expect(reported.tripwireTriggered).toBe(true);
+      expect(JSON.stringify(reported.info)).toBe('"<hidden>"');
+    });
+
+    it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
       async (strict) => {
         class Result {
