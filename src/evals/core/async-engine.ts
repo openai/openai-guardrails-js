@@ -5,6 +5,7 @@
  * It supports batch processing, error handling, and progress reporting for large-scale evaluation workflows.
  */
 
+import { types } from 'node:util';
 import { GuardrailExecutionError } from '../../exceptions';
 import type { ConfiguredGuardrail } from '../../runtime';
 import type {
@@ -307,19 +308,15 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    // Snapshot the values used for scoring and turn attribution. A custom
-    // check can supply its own redacted message, including through a getter.
     const info = result.info ?? {};
-    const { confidence, trigger_role, trigger_message } = info;
-    result.info = withGuardrailFields(
-      info,
-      { confidence, trigger_role, trigger_message },
-      {
-        turn_index: turnIndex,
-        ...(message?.role && { trigger_role: message.role }),
-        ...(message && { trigger_message: message }),
-      }
-    );
+    const annotations: GuardrailResult['info'] = { turn_index: turnIndex };
+    // Let existing getters read the annotated turn. A proxy can hide fields
+    // without declaring them, so never inject the raw message into a proxy.
+    if (message && !types.isProxy(info)) {
+      if (message.role && !('trigger_role' in info)) annotations.trigger_role = message.role;
+      if (!('trigger_message' in info)) annotations.trigger_message = message;
+    }
+    result.info = withGuardrailFields(info, {}, annotations);
   }
 
   private createConversationContext(

@@ -194,7 +194,39 @@ it('uses computed redactions even when the field is absent from the property lis
   guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
   const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
   const [result] = await engine.run(context, [sample], 1);
-  expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<redacted>');
+  // This proxy deliberately supports reads without advertising the property.
+  const details = result.details.Jailbreak as Record<string, unknown>;
+  expect(details.trigger_message).toBe('<redacted>');
+  expect(JSON.stringify(result.details)).not.toContain('private turn');
+});
+
+it('evaluates turn-dependent redactions with the annotated role and index', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info: Record<string, unknown> = {
+    get trigger_message(): string {
+      return this.turn_index === 0 && this.trigger_role === 'user' ? '<hidden>' : 'private turn';
+    },
+  };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<hidden>');
+  expect(JSON.stringify(result.details)).not.toContain('private turn');
+});
+
+it('does not supply a raw turn when a proxy hides the message', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = new Proxy(
+    {},
+    {
+      get(target, key, receiver) {
+        return key === 'trigger_message' ? undefined : Reflect.get(target, key, receiver);
+      },
+    }
+  );
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
   expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 

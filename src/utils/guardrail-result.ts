@@ -12,14 +12,14 @@ export function withGuardrailFields<T extends object>(
 ): T {
   const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
 
-  // Read the value before testing presence. A proxy can return a hidden
-  // value, and an explicit undefined can intentionally suppress a default.
+  // Preserve the visibility of check-owned fields. Only newly added SDK
+  // annotations should be enumerable by default.
   const fields = { ...annotations, ...values };
   for (const [key, value] of Object.entries(fields)) {
-    const supplied = key in values && (value !== undefined || key in source);
-    if (!supplied && !(key in annotations)) continue;
+    const supplied = key in values;
+    if (supplied && value === undefined && !(key in source)) continue;
     descriptors[key] = {
-      value: supplied ? value : annotations[key],
+      value,
       enumerable: descriptors[key]?.enumerable ?? !supplied,
       configurable: true,
       writable: true,
@@ -33,7 +33,9 @@ export function withGuardrailFields<T extends object>(
   const keys = new Set<PropertyKey>(Object.keys(fields));
   return new Proxy(copy, {
     get(target, key, receiver) {
-      return keys.has(key) ? Reflect.get(target, key, receiver) : Reflect.get(source, key);
+      return keys.has(key)
+        ? Reflect.get(target, key, receiver)
+        : Reflect.get(source, key, receiver);
     },
   });
 }
