@@ -202,7 +202,7 @@ function htmlBoundaries(text: string) {
   const elements: { name: string; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
-  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"(?=\s*[,}\]])/gi;
+  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"(?=\s*[:,}\]])/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
@@ -253,7 +253,8 @@ function anglePathEnd(
   start: number,
   host: number,
   end: number,
-  boundaries: Map<number, number>
+  boundaries: Map<number, number>,
+  inLabel: boolean
 ): number {
   if (text[end] !== '<' && text[end] !== '>') return end;
   if (!/[\\/]/.test(text.slice(host, end))) return end;
@@ -264,20 +265,12 @@ function anglePathEnd(
     (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
   )
     return end;
-  const opening = boundaries.get(end);
-  if (
-    opening !== undefined &&
-    opening < start &&
-    text[start - 1] !== '"' &&
-    (text[end] === '<' || text[precedingNonSpace(text, start)] === '=')
-  )
-    return end;
   // Reuse the same matching wrappers for the complete path, including
   // parentheses, single quotes and bracketed hosts.
   return scanUrlBody(text, start, host, {
     kind: 'url',
-    inLabel: text[precedingNonSpace(text, start)] === '[',
-    includeAngles: true,
+    inLabel,
+    angleBoundaries: boundaries,
   }).tokenEnd;
 }
 
@@ -487,8 +480,18 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const schemeMail = mailCursor();
   // Track label openings outside each candidate, including labels such as
   // "[See https://example.test]". Each character is visited at most once.
-  let labelDepth = 0;
-  let labelCursor = 0;
+  function labelCursor() {
+    let depth = 0;
+    let cursor = 0;
+    return (start: number) => {
+      for (; cursor < start; cursor++) {
+        if (text[cursor] === '[') depth++;
+        else if (text[cursor] === ']' && depth > 0) depth--;
+      }
+      return depth > 0;
+    };
+  }
+  const schemeLabel = labelCursor();
   // Bound simultaneous full destinations independently in each scan.
   // Keep the reported URL as the rejection key, even if a mail wrapper
   // or an attribute changed it from the original span.
@@ -531,14 +534,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     let reportEnd = end;
     const start = end - prefix.length;
     const schemeEnd = prefix.startsWith('//') ? start : start + prefix.indexOf(':');
-    for (; labelCursor < start; labelCursor++) {
-      if (text[labelCursor] === '[') {
-        labelDepth++;
-      } else if (text[labelCursor] === ']' && labelDepth > 0) {
-        labelDepth--;
-      }
-    }
-    const inLabel = labelDepth > 0;
+    const inLabel = schemeLabel(start);
     // Every scheme can overlap enclosing links, including a final mailto
     // whose recipients are read separately below.
     const checkFull = canCheckFull(overlapping, start);
@@ -584,7 +580,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? anglePathEnd(text, start, end, tokenEnd, boundaries)
+          ? anglePathEnd(text, start, end, tokenEnd, boundaries, inLabel)
           : tokenEnd;
       if (continued > tokenEnd) detectedUrls.push(text.slice(start, tokenEnd));
       reportEnd = Math.max(continued, destinationEnd ?? 0, markdownEnd ?? 0);
@@ -654,6 +650,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     const bareOverlaps: Overlap[] = [];
     let rangeIndex = 0;
     const bareMail = mailCursor();
+    const bareLabel = labelCursor();
     let continuationEnd = 0;
     let bareContinuationEnd = 0;
     let coveredEnd = 0;
@@ -804,7 +801,14 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
         const continued =
           checkFull && destinationEnd === undefined
-            ? anglePathEnd(text, candidate.index, hostEnd, extendedPath?.end ?? end, boundaries)
+            ? anglePathEnd(
+                text,
+                candidate.index,
+                hostEnd,
+                extendedPath?.end ?? end,
+                boundaries,
+                bareLabel(candidate.index)
+              )
             : reportEnd;
         if (continued > reportEnd) {
           const full = text.slice(candidate.index, continued);
@@ -866,7 +870,7 @@ function scanUrlBody(
     kind: 'url' | 'mailQuery' | 'mailField';
     resume?: number;
     inLabel?: boolean;
-    includeAngles?: boolean;
+    angleBoundaries?: ReadonlyMap<number, number>;
     checkFull?: boolean;
     containedNames?: Set<number>;
     images?: ReturnType<typeof imageCandidateEnds>;
@@ -959,8 +963,19 @@ function scanUrlBody(
       destinationEnd ??= match.index;
     }
     afterDelimiter.lastIndex = match.index + 1;
+    if (options.angleBoundaries && (match[0] === '<' || match[0] === '>')) {
+      const markup = options.angleBoundaries.get(match.index);
+      // A later closing tag still delimits a path containing a literal angle.
+      if (
+        markup === undefined ||
+        markup >= start ||
+        text[start - 1] === '"' ||
+        (match[0] === '>' && opener !== '=')
+      )
+        continue;
+    }
     if (
-      (match.groups?.delimiter && !(options.includeAngles && /[<>]/.test(match[0]))) ||
+      match.groups?.delimiter ||
       (kind === 'mailField' && match[0] === '&') ||
       (closesDelimiter && afterDelimiter.test(text)) ||
       (closesWrapper &&

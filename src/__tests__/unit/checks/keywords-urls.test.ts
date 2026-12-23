@@ -1005,6 +1005,9 @@ describe('urls guardrail', () => {
         const message = JSON.stringify({ title, body: `See ${target}` });
         expect((await urls({}, message, config)).info.blocked).toContain(target);
       }
+      const path = `${host}/docs</a>/private`;
+      const keyed = JSON.stringify({ '<a>': `See ${path}` });
+      expect((await urls({}, keyed, config)).info.blocked).toContain(path);
       const target = `${host}/docs<a>b/private`;
       const pair = `${host}/docs/x<y>z then ${target}`;
       for (const message of [pair, JSON.stringify({ body: pair })]) {
@@ -1014,6 +1017,8 @@ describe('urls guardrail', () => {
         ['(', ')'],
         ["'", "'"],
         ['[', ']'],
+        ['[See ', ']'],
+        ['<p>', '</p>'],
       ]) {
         const wrapped = `${host}/docs/x>y/../..`;
         expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
@@ -1023,6 +1028,7 @@ describe('urls guardrail', () => {
       for (const text of [
         `<${host}/docs>`,
         `<p>${host}/docs</p>`,
+        `<p>${host}/docs/x>y</p>`.repeat(17),
         `<p>See "guide" at ${host}/docs</p>`,
         `<p><strong>Read</strong> ${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
