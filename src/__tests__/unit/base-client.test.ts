@@ -371,6 +371,25 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(JSON.stringify(results)).not.toContain('private');
     });
 
+    it('keeps a preflight decision without probing for hidden metadata', async () => {
+      const info = new Proxy(
+        {},
+        {
+          has() {
+            throw new Error('private metadata');
+          },
+        }
+      );
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: true,
+        info,
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      await expect(
+        client.runStageGuardrails('pre_flight', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    });
+
     it('keeps computed token usage separate between calls', async () => {
       let total = 3;
       const info = Object.freeze({

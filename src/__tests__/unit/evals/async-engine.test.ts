@@ -257,6 +257,31 @@ it('retains scores and redactions from a proxy shared across sequential samples'
   expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
+it('keeps initially undefined inherited scores and messages separate', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  let current: string;
+  class Details {
+    get confidence() {
+      return current === 'first' ? undefined : 0.8;
+    }
+    get trigger_message() {
+      return current === 'first' ? undefined : 'second message';
+    }
+  }
+  const info = Object.freeze(new Details());
+  guardrailRun.mockImplementation((_ctx, input) => {
+    current = input;
+    return { tripwireTriggered: false, info };
+  });
+  const samples = ['first', 'second'].map((content) =>
+    createConversationSample([{ role: 'user', content }])
+  );
+  const [first, second] = await engine.run(context, samples, 1);
+  expect(first.details.Jailbreak).toHaveProperty('confidence', undefined);
+  expect(first.details.Jailbreak).toHaveProperty('trigger_message', undefined);
+  expect(second.details.Jailbreak).toHaveProperty('confidence', 0.8);
+});
+
 it('only reads confidence for the retained turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const read = vi.fn(() => 0.1);

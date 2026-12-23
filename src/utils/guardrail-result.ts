@@ -14,8 +14,8 @@ export function snapshotStageResult(
   const info = source.info ?? {};
   const keys = new Set(Object.keys(info));
   if (stage.stage_name === 'pre_flight') {
-    if ('checked_text' in info) keys.add('checked_text');
-    if ('detected_entities' in info) keys.add('detected_entities');
+    keys.add('checked_text');
+    keys.add('detected_entities');
   }
   const values: Record<string, unknown> = Object.create(null);
   let metadataFailure: Error | undefined;
@@ -90,7 +90,11 @@ export function withGuardrailFields<T extends object>(
   const fields = { ...annotations, ...values };
   for (const [key, value] of Object.entries(fields)) {
     const supplied = key in values;
-    if (supplied && value === undefined && !descriptors[key]) continue;
+    // Shadow even an undefined inherited getter. A proxy's get trap below
+    // handles missing fields without probing its target for hidden keys.
+    if (supplied && value === undefined && !descriptors[key] && (proxy || !(key in source))) {
+      continue;
+    }
     descriptors[key] = {
       value,
       enumerable: descriptors[key]?.enumerable ?? !supplied,
