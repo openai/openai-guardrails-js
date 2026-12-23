@@ -251,8 +251,9 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   if (types.isProxy(source)) return annotated[key];
   const property = Object.getOwnPropertyDescriptor(source, key);
   if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
+  const mode = stageInfoMode(source);
   const slot = Object.getOwnPropertyDescriptor(source, 'info');
-  if (slot?.writable || (!slot && stageInfoMode(source) === 'writable')) {
+  if (mode === 'writable') {
     // Assignment to an inherited writable field creates an own property.
     const value = annotated.info;
     Object.defineProperty(
@@ -267,18 +268,19 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
       else Reflect.deleteProperty(source, 'info');
     }
   }
-  if (!classReceiver(source)) return annotated[key];
-  // On read-only records, recover a positive decision or failure if a
-  // private getter rejects the copy. An unannotated negative cannot rule
-  // out a real error from an accessor that depends on the stage.
+  // A read-only receiver can hold a positive decision in a WeakSet or a
+  // private field. A copy can silently return false or reject the read.
+  let staged: GuardrailResult[K];
   try {
-    return annotated[key];
+    staged = annotated[key];
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     const value = source[key];
+    // An unannotated negative cannot rule out an actual stage error.
     if (!value) throw error;
     return value;
   }
+  return mode === 'readonly' && !staged ? source[key] || staged : staged;
 }
 
 /** Read each field's decision before the same check runs again. */

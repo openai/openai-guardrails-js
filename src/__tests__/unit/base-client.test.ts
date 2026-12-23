@@ -535,6 +535,27 @@ describe('GuardrailsBaseClient helpers', () => {
     );
 
     it.each([true, false])(
+      'keeps a positive identity-based decision on a frozen receiver (strict=%s)',
+      async (strict) => {
+        const blocked = new WeakSet<object>();
+        const result = Object.freeze({
+          info: {},
+          get tripwireTriggered() {
+            return blocked.has(this);
+          },
+        });
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        expect(result.info).toEqual({});
+      }
+    );
+
+    it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
       async (strict) => {
         class Result {
