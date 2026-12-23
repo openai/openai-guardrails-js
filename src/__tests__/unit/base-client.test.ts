@@ -1009,6 +1009,57 @@ describe('GuardrailsBaseClient helpers', () => {
       );
     });
 
+    it.each(['direct', 'assign'])(
+      'restores private stage metadata before reusing a cached decision (%s)',
+      async (kind) => {
+        class Details {
+          [key: string]: unknown;
+          #stage: string | undefined;
+          get stage_name() {
+            return this.#stage;
+          }
+          set stage_name(value) {
+            this.#stage = value;
+          }
+        }
+        const blocked = new WeakSet<object>();
+        class Result {
+          #details = new Details();
+          cached?: boolean = false;
+          get info(): GuardrailResult['info'] {
+            return this.#details;
+          }
+          set info(next) {
+            if (this.#details.stage_name === next.stage_name) return;
+            if (kind === 'direct') this.#details.stage_name = next.stage_name;
+            else Object.assign(this.#details, next);
+            delete this.cached;
+          }
+          get tripwireTriggered() {
+            return this.cached ?? (this.info.stage_name === 'input' && blocked.has(this));
+          }
+        }
+        const result = new Result();
+        const original = result.info;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
+          await prepareRequest(client, 'safe', false, undefined);
+          blocked.add(result);
+          for (const text of ['first', 'second']) {
+            await expect(prepareRequest(client, text, false, undefined)).rejects.toBeInstanceOf(
+              GuardrailTripwireTriggered
+            );
+            expect(result.info).toBe(original);
+            expect(original.stage_name).toBeUndefined();
+            expect(result.cached).toBe(false);
+          }
+          blocked.delete(result);
+        }
+      }
+    );
+
     it('restores private decisions before resetting the public stage field', async () => {
       const original = { stage_name: 'input', flagged: true };
       class Result {

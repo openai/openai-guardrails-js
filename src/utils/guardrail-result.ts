@@ -133,6 +133,7 @@ export function snapshotGuardrailFields<T extends object>(
 function withStageSetter(
   source: GuardrailResult,
   info: GuardrailResult['info'],
+  previousStage: GuardrailResult['info'],
   next: GuardrailResult['info'],
   capture: (result: GuardrailResult) => GuardrailResult
 ): GuardrailResult {
@@ -172,7 +173,18 @@ function withStageSetter(
             current.set !== metadata[key].set
           );
         });
-      source.info = inPlace ? Object.create(Object.getPrototypeOf(info), metadata) : info;
+      // Accessors backed by private fields can change without changing a
+      // descriptor. Supply their previous values as enumerable stage fields
+      // so a setter using Object.assign can reverse the update too.
+      const changed =
+        inPlace ||
+        Object.keys(previousStage).some((key) => !Object.is(info[key], previousStage[key]));
+      source.info = changed
+        ? Object.create(Object.getPrototypeOf(info), {
+            ...metadata,
+            ...Object.getOwnPropertyDescriptors(previousStage),
+          })
+        : info;
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
       if (captured) throw error;
@@ -408,7 +420,12 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   let captured: GuardrailResult | undefined;
   try {
     if (mode === 'setter') {
-      return withStageSetter(source, info, decisionInfo, (record) => {
+      const previousStage = Object.fromEntries(
+        Object.keys(stage)
+          .filter((key) => key in values)
+          .map((key) => [key, values[key]])
+      );
+      return withStageSetter(source, info, previousStage, decisionInfo, (record) => {
         captured = capture(record);
         return captured;
       });
