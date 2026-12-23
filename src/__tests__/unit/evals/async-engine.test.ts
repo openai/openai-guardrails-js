@@ -165,28 +165,53 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
-it('supplies the retained turn to redactions and scores that read the original metadata', async () => {
-  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
-  const info: Record<string, unknown> = {
-    get trigger_message() {
-      return info.trigger_role === 'user' ? '<hidden>' : 'private';
-    },
-    get confidence() {
-      return info.turn_index === 0 ? 0.96 : 0.15;
-    },
-  };
-  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
-  const sample = createConversationSample([{ role: 'user', content: 'private' }]);
-  const [result] = await engine.run(context, [sample], 1);
-  expect(result.details.Jailbreak).toMatchObject({
-    trigger_role: 'user',
-    trigger_message: '<hidden>',
-    confidence: 0.96,
-  });
-  expect(JSON.stringify(result.details)).not.toContain('private');
-  expect(info).not.toHaveProperty('trigger_role');
-  expect(info).not.toHaveProperty('turn_index');
-});
+it.each(['data', 'accessors'])(
+  'supplies the retained turn to redactions and scores that read the original metadata (%s)',
+  async (kind) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    const info: Record<string, unknown> = {
+      get trigger_message() {
+        return info.trigger_role === 'user' ? '<hidden>' : 'private';
+      },
+      get confidence() {
+        return info.turn_index === 0 ? 0.96 : 0.15;
+      },
+    };
+    if (kind === 'accessors') {
+      Object.defineProperties(info, {
+        turn_index: {
+          get() {
+            return this.index;
+          },
+          set(value) {
+            this.index = value;
+          },
+        },
+        trigger_role: {
+          get() {
+            return this.role;
+          },
+          set(value) {
+            this.role = value;
+          },
+        },
+      });
+    }
+    guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+    const sample = createConversationSample([{ role: 'user', content: 'private' }]);
+    const [result] = await engine.run(context, [sample], 1);
+    expect(result.details.Jailbreak).toMatchObject({
+      trigger_role: 'user',
+      trigger_message: '<hidden>',
+      confidence: 0.96,
+    });
+    expect(JSON.stringify(result.details)).not.toContain('private');
+    expect(info.trigger_role).toBeUndefined();
+    expect(info.turn_index).toBeUndefined();
+    expect(info).not.toHaveProperty('role');
+    expect(info).not.toHaveProperty('index');
+  }
+);
 
 it('keeps private scores and redactions on their annotated turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
@@ -336,7 +361,7 @@ it('restores private turn fields and public diagnostics after scoring fails', as
   expect(info).not.toHaveProperty('trigger_message');
 });
 
-it('retains redactions made by a class turn setter on its copy', async () => {
+it('retains redactions made by a class turn setter and restores the original fields', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {
     input_text = 'private';
@@ -577,7 +602,7 @@ it('keeps proxy redactions when serializing turn details', async () => {
 });
 
 it.each([false, true])(
-  'runs annotation setters in order on the copy (frozen=%s)',
+  'runs annotation setters in order and preserves the original fields (frozen=%s)',
   async (frozen) => {
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
     const info: Record<string, unknown> = {
@@ -611,7 +636,7 @@ it.each([false, true])(
   }
 );
 
-it('lets a custom role setter establish redaction on the annotated copy', async () => {
+it('lets a custom role setter establish redaction for the retained turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const info: Record<string, unknown> = {
     get trigger_role() {

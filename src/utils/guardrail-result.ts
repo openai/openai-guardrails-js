@@ -182,7 +182,8 @@ type TurnField = 'turn_index' | 'trigger_role' | 'trigger_message';
 type SetTurnField = (info: TurnInfo, key: TurnField, value: unknown) => TurnInfo;
 
 // Computed scores and redactions can reference the original record through
-// a closure or private fields. Keep setters on the copy where possible.
+// a closure or private fields. Apply annotations to that same receiver
+// synchronously, then restore its fields after capturing the turn.
 export function withTurnReceiver(
   source: TurnInfo,
   annotate: (info: TurnInfo, set: SetTurnField) => TurnInfo
@@ -196,7 +197,7 @@ export function withTurnReceiver(
       if (field && !fields.has(key)) fields.set(key, field);
     }
   }
-  if (!Object.isExtensible(source) || keys.some((key) => fields.get(key)?.set)) {
+  if (!Object.isExtensible(source)) {
     try {
       return annotate(source, withGuardrailAnnotation);
     } catch (error) {
