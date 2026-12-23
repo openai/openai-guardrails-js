@@ -994,11 +994,18 @@ describe('urls guardrail', () => {
           expect((await urls({}, message, config)).info.blocked).toContain(target);
         }
       }
+      const mixed = `${host}/docs/x<y>z/../../private`;
+      for (const prefix of ['Use <https://example.test/docs> or ', '<p>See ', '<b>Note</b> ']) {
+        for (const message of [prefix + mixed, JSON.stringify({ url: prefix + mixed })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(mixed);
+        }
+      }
       const link = `${host}/docs/file<part`;
       expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
       for (const text of [
         `<${host}/docs>`,
         `<p>${host}/docs</p>`,
+        `<p>See "guide" at ${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
         `<p>${host}/docs<br>Details</p>`,
         `<a href=${host}/docs>Open here</a>`,

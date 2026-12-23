@@ -194,18 +194,30 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
-// Track tag boundaries once for all three scans. Treat a tag as a
-// delimiter for preceding link text only when we saw surrounding markup.
-// A JSON field can contain tag-like text inside an uninterrupted URL.
+// Track markup boundaries once for all three scans. Exclude autolinks
+// and closed elements when looking for surrounding markup. Keep paths with
+// parent segments visible even when part of the path looks like a tag.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
   let previous: number | undefined;
-  for (const match of text.matchAll(/<\/?[a-z][\w:-]*(?=[\s/>])[^<>]*>/gi)) {
-    if (previous !== undefined && !text.slice(previous, match.index).includes('"')) {
-      boundaries.set(match.index, previous);
+  let tokenEnd = 0;
+  let lastParent = -1;
+  for (const match of text.matchAll(/<(\/?)[a-z][\w-]*(?=\s|\/?>)[^<>]*>/gi)) {
+    if (previous !== undefined) {
+      // Visit each uninterrupted token once, even for adjacent tags.
+      if (match.index >= tokenEnd) {
+        tokenEnd = match.index;
+        while (tokenEnd < text.length && !/[\s"]/.test(text[tokenEnd])) tokenEnd++;
+        const tail = text.slice(match.index, tokenEnd);
+        for (const parent of tail.matchAll(/[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/gi)) {
+          lastParent = match.index + parent.index;
+        }
+      }
+      if (match.index > lastParent) boundaries.set(match.index, previous);
     }
-    previous = match.index + match[0].length - 1;
-    boundaries.set(previous, match.index);
+    const end = match.index + match[0].length - 1;
+    previous = match[1] ? undefined : end;
+    if (!match[1]) boundaries.set(end, match.index);
   }
   return boundaries;
 }
@@ -233,6 +245,7 @@ function anglePathEnd(
   if (
     opening !== undefined &&
     opening < start &&
+    text[start - 1] !== '"' &&
     (text[end] === '<' || text[precedingNonSpace(text, start)] === '=')
   )
     return end;
