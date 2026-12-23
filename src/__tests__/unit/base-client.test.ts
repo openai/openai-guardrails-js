@@ -571,6 +571,43 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([true, false])(
+      'uses private state and receiver identity after a successful setter (strict=%s)',
+      async (strict) => {
+        const allowed = new WeakSet<object>();
+        class Result {
+          #flagged = false;
+          details: GuardrailResult['info'] = {};
+          get info() {
+            return this.details;
+          }
+          set info(value) {
+            this.details = value;
+          }
+          get executionFailed() {
+            return this.#flagged && this.info.stage_name === 'output';
+          }
+          get tripwireTriggered() {
+            return this.info.stage_name === 'input' && (!allowed.has(this) || this.#flagged);
+          }
+        }
+        const result = new Result();
+        const original = result.info;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        client.raiseGuardrailErrors = strict;
+        allowed.add(result);
+        const { inputResults } = await prepareRequest(client, 'text', false, undefined);
+        expect(inputResults[0]).toMatchObject({ tripwireTriggered: false, executionFailed: false });
+        allowed.delete(result);
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        expect(result.info).toBe(original);
+        expect(original).toEqual({});
+      }
+    );
+
     it.each(['info', 'details'] as const)(
       'checks the current stage via %s on the original receiver after a setter',
       async (field) => {

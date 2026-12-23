@@ -266,6 +266,7 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   const property = Object.getOwnPropertyDescriptor(source, key);
   if (property && 'value' in property) return annotated[key];
   const mode = stageInfoMode(source);
+  let exposed = false;
   const readWithStage = () => {
     if (mode === 'readonly') return source[key];
     // A setter may store stage metadata in a backing field. Temporarily
@@ -301,25 +302,46 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
         expose(metadata.original, metadata.copy, Reflect.ownKeys(metadata.copy));
       }
       expose(source, annotated, fields);
+      if (mode === 'setter') {
+        const assigned = annotated.info;
+        const current = source.info;
+        if (
+          current !== assigned &&
+          !(metadata && assigned === metadata.copy && current === metadata.original)
+        ) {
+          throw new TypeError('Cannot confirm staged guardrail metadata');
+        }
+      }
+      exposed = true;
       return source[key];
     } finally {
       for (const reset of restore.reverse()) reset();
     }
   };
-  if (mode === 'writable') return readWithStage();
-  // Even after a successful setter, a copy can silently miss an
-  // identity-based decision or reject a private field read.
+  // A copy can miss an allowlist entry or reject private fields. Prefer
+  // the original whenever it sees the setter's actual stage metadata.
+  if (mode !== 'readonly') {
+    try {
+      return readWithStage();
+    } catch (error) {
+      if (exposed || mode !== 'setter') throw error;
+      const positive = annotated[key] || source[key];
+      if (!positive) throw error;
+      return positive;
+    }
+  }
+  // A read-only result did not previously accept the stage assignment.
   let staged: GuardrailResult[K];
   try {
     staged = annotated[key];
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
-    const value = readWithStage();
+    const value = source[key];
     // An unannotated negative cannot rule out an actual stage error.
     if (!value) throw error;
     return value;
   }
-  return staged ? staged : (readWithStage() ?? staged);
+  return staged ? staged : (source[key] ?? staged);
 }
 
 /** Read each field's decision before the same check runs again. */
