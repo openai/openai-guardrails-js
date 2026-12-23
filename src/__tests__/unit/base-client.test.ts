@@ -506,6 +506,26 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it('uses ordinary stage assignment during a decision with inherited hidden info', async () => {
+      class Result {
+        declare info: GuardrailResult['info'];
+        get tripwireTriggered(): boolean {
+          const fields = { ...this };
+          return fields.info?.stage_name === 'input' && fields.info.flagged === true;
+        }
+      }
+      Object.defineProperty(Result.prototype, 'info', { value: { flagged: true }, writable: true });
+      const result = new Result();
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      const [reported] = await client.runStageGuardrails('input', 'text', undefined, true);
+      expect(JSON.parse(JSON.stringify(reported))).not.toHaveProperty('info');
+      expect(Object.hasOwn(result, 'info')).toBe(false);
+    });
+
     it.each(['closure', 'receiver', 'inherited', 'proxy'])(
       'preserves the original %s for ordinary computed decisions',
       async (kind) => {
@@ -1050,6 +1070,48 @@ describe('GuardrailsBaseClient helpers', () => {
         expect(result.info).toBe(original);
         if (kind !== 'freeze') {
           original.flagged = true;
+          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+            GuardrailTripwireTriggered
+          );
+        }
+      }
+    );
+
+    it.each(['reject', 'unreadable', 'sealed alias', 'frozen stage'])(
+      'keeps private metadata attached across repeated stages (%s)',
+      async (kind) => {
+        const original =
+          kind === 'frozen stage' ? { flagged: false } : Object.seal({ flagged: false });
+        const cause = new Error('unavailable output');
+        class Result {
+          #info: GuardrailResult['info'] = original;
+          declare details?: GuardrailResult['info'];
+          get info() {
+            if (kind === 'unreadable' && this.#info.stage_name === 'output') throw cause;
+            return this.#info;
+          }
+          set info(next) {
+            if (kind === 'reject' && next.stage_name === 'output') throw cause;
+            if (kind === 'sealed alias') this.details = Object.seal(next);
+            if (kind === 'frozen stage')
+              this.details = next.stage_name ? Object.freeze(next) : next;
+            this.#info = next;
+          }
+          get tripwireTriggered() {
+            return this.info.stage_name === 'input' && this.info.flagged === true;
+          }
+        }
+        const result = new Result();
+        const alias = kind === 'sealed alias' || kind === 'frozen stage';
+        if (alias) result.details = original;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+        if (alias) await client.runStageGuardrails('output', 'text');
+        else await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
+        expect(result.info).toBe(original);
+        original.flagged = true;
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
           await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
             GuardrailTripwireTriggered
           );

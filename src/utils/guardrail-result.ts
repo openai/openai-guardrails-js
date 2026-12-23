@@ -144,17 +144,39 @@ function withStageSetter(
     }
   }
   const original: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
-  const metadata = Object.getOwnPropertyDescriptors(info);
+  const metadata: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(info);
+  const restoreDescriptors = () => {
+    try {
+      restoreFields(info, metadata);
+    } finally {
+      restoreFields(source, original);
+    }
+  };
   const restore = (captured: boolean) => {
+    let prior = info;
     try {
       // Restore through the setter while the staged state is visible.
       // A setter can update private state before throwing. Pass the real
       // previous object to a replacement setter and the previous contents
       // to an in-place setter.
-      const inPlace = source.info === info;
+      // The getter can reject staged reads. Compare the original record
+      // directly so a failed assignment cannot detach untouched metadata.
+      const keys = Reflect.ownKeys(metadata);
+      const inPlace =
+        keys.length !== Reflect.ownKeys(info).length ||
+        keys.some((key) => {
+          const current = Object.getOwnPropertyDescriptor(info, key);
+          return (
+            !current ||
+            !Object.is(current.value, metadata[key].value) ||
+            current.get !== metadata[key].get ||
+            current.set !== metadata[key].set
+          );
+        });
       // If a setter locks its argument and stores it in a public field,
       // protect the check's metadata. The field is restored by descriptor.
       const locksPublicRecord =
+        Object.isExtensible(info) &&
         Reflect.ownKeys(original).some(
           (key) =>
             original[key].value === info &&
@@ -163,16 +185,22 @@ function withStageSetter(
         Reflect.ownKeys(next).some(
           (key) => !Object.getOwnPropertyDescriptor(next, key)?.configurable
         );
-      source.info =
-        inPlace || locksPublicRecord ? Object.create(Object.getPrototypeOf(info), metadata) : info;
+      if (inPlace || locksPublicRecord)
+        prior = Object.create(Object.getPrototypeOf(info), metadata);
+      source.info = prior;
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
       if (captured) throw error;
     } finally {
+      restoreDescriptors();
+    }
+    // A result may store one alias publicly and another privately. Do not
+    // leave a private pointer to the temporary metadata after public rollback.
+    if (prior !== info && source.info === prior) {
       try {
-        restoreFields(info, metadata);
+        source.info = info;
       } finally {
-        restoreFields(source, original);
+        restoreDescriptors();
       }
     }
   };
@@ -209,9 +237,20 @@ function callAnnotationSetter(
 ) {
   const setter = field.set;
   if (!setter) return;
-  const previous = restore && field.get?.call(receiver);
+  const getter = field.get;
+  if (restore && getter) {
+    const previous = getter.call(receiver);
+    // Register first. A setter can store the raw value before rejecting it.
+    restore.push(() => {
+      try {
+        setter.call(receiver, previous);
+      } catch (error) {
+        // A frozen backing field can reject both writes without changing.
+        if (!Object.is(getter.call(receiver), previous)) throw error;
+      }
+    });
+  }
   setter.call(receiver, value);
-  if (restore && field.get) restore.push(() => setter.call(receiver, previous));
 }
 
 // Computed scores and redactions can reference the original record through
@@ -226,6 +265,22 @@ export function withTurnReceiver(
   }
   const original = Object.getOwnPropertyDescriptors(source);
   const restore: (() => void)[] = [];
+  const undo = () => {
+    try {
+      // An inverse setter can also throw. Still unwind earlier fields.
+      let failure: Error | undefined;
+      for (const reset of restore.reverse()) {
+        try {
+          reset();
+        } catch (error) {
+          failure ??= error instanceof Error ? error : new Error('Cannot restore turn metadata');
+        }
+      }
+      if (failure) throw failure;
+    } finally {
+      restoreFields(source, original);
+    }
+  };
   try {
     return annotate(source, (record, key, value) => {
       if (record !== source) return withGuardrailAnnotation(record, key, value, restore);
@@ -257,11 +312,7 @@ export function withTurnReceiver(
       return source;
     });
   } finally {
-    try {
-      for (const reset of restore.reverse()) reset();
-    } finally {
-      restoreFields(source, original);
-    }
+    undo();
   }
 }
 
@@ -373,16 +424,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     // Keep the original stage visible to all reads, including diagnostic
     // getters, proxy traps, and decisions closed over the returned record.
     const original = Object.getOwnPropertyDescriptor(source, 'info');
-    if (mode === 'hidden') {
-      Object.defineProperty(source, 'info', {
-        value: decisionInfo,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      source.info = decisionInfo;
-    }
     try {
+      source.info = decisionInfo;
       captured = capture(source);
       return captured;
     } finally {
@@ -509,6 +552,9 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         else if (fields[key] === info) fields[key] = previous ??= withGuardrailFields(info, values);
       }
       snapshot = withGuardrailFields(result, fields);
+      // Ordinary assignment makes an inherited field enumerable. Preserve
+      // its original diagnostic visibility only after reading the decision.
+      if (mode === 'hidden') Object.defineProperty(snapshot, 'info', { enumerable: false });
     }
     if (originalException && sanitize) {
       Object.defineProperty(snapshot, 'originalException', {

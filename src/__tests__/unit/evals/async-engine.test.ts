@@ -422,6 +422,44 @@ it('rejects frozen private metadata when a redaction cannot see the turn role', 
   expect(info.turn_index).toBe(-1);
 });
 
+it.each(['role', 'message'])(
+  'undoes a rejected private %s assignment before the next sample',
+  async (kind) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    class Details {
+      #role: string | undefined;
+      #message: unknown;
+      get trigger_role() {
+        return this.#role;
+      }
+      set trigger_role(value) {
+        this.#role = value;
+        if (kind === 'role' && value === 'user') throw new Error('rejected');
+      }
+      get trigger_message() {
+        return this.#message;
+      }
+      set trigger_message(value: unknown) {
+        this.#message = value;
+        if (kind === 'message' && value && this.#role === 'user') throw new Error('rejected');
+      }
+    }
+    const info = new Details();
+    guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+    const first = createConversationSample([{ role: 'user', content: 'private turn' }]);
+    await expect(engine.run(context, [first], 1)).rejects.toThrow('Guardrail evaluation failed');
+    expect(info.trigger_message).toBeUndefined();
+    expect(info.trigger_role).toBeUndefined();
+    const message = { role: 'assistant', content: 'safe' };
+    const [safe] = await engine.run(context, [createConversationSample([message])], 1);
+    expect(safe.details.Jailbreak).toMatchObject({
+      trigger_role: 'assistant',
+      trigger_message: message,
+    });
+    expect(JSON.stringify(safe.details)).not.toContain('private turn');
+  }
+);
+
 it('restores private turn fields and public diagnostics after scoring fails', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {
