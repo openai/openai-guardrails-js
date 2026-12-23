@@ -171,7 +171,7 @@ export function snapshotStageResult(
       }
     });
   const values = readMetadata(info);
-  const annotatedInfo = withGuardrailFields(info, values, stage);
+  const annotatedInfo = withGuardrailFields(info, values, stage, true);
   const result = withGuardrailAnnotation(
     mode === 'setter' ? detachInfoAliases(source, info) : source,
     'info',
@@ -330,7 +330,8 @@ export function withGuardrailAnnotation<T extends object>(
 function withGuardrailFields<T extends object>(
   source: T,
   values: Record<PropertyKey, unknown>,
-  annotations: Record<string, unknown> = {}
+  annotations: Record<string, unknown> = {},
+  enumerableStage = false
 ): T {
   const proxy = types.isProxy(source);
   let descriptors: PropertyDescriptorMap;
@@ -346,8 +347,8 @@ function withGuardrailFields<T extends object>(
     descriptors = Object.create(null);
   }
 
-  // Preserve the visibility of check-owned fields. Only newly added SDK
-  // annotations should be enumerable by default.
+  // Preserve visibility except for the stage fields the SDK always added
+  // via spread. A custom setter can spread this record again.
   const fields: Record<PropertyKey, unknown> = { ...values, ...annotations };
   const keys = Reflect.ownKeys(fields);
   for (const key of keys) {
@@ -360,7 +361,10 @@ function withGuardrailFields<T extends object>(
     }
     descriptors[key] = {
       value,
-      enumerable: descriptors[key]?.enumerable ?? !supplied,
+      enumerable:
+        enumerableStage && Object.prototype.propertyIsEnumerable.call(annotations, key)
+          ? true
+          : (descriptors[key]?.enumerable ?? !supplied),
       configurable: true,
       writable: true,
     };

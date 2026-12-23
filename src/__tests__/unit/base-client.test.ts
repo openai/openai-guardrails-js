@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GuardrailResultsImpl,
   GuardrailsBaseClient,
+  prepareRequest,
   type StageGuardrails,
 } from '../../base-client';
 import { GuardrailTripwireTriggered } from '../../exceptions';
@@ -341,6 +342,33 @@ describe('GuardrailsBaseClient helpers', () => {
       const [second] = await client.runStageGuardrails('output', 'last', undefined, true);
       expect(JSON.stringify([first, second])).toBe('["safe","<hidden>"]');
       expect(details).toEqual({ text: 'private' });
+    });
+
+    it('supplies enumerable SDK fields to a spreading stage setter', async () => {
+      class Details {
+        [key: string]: unknown;
+        get stage_name() {
+          return 'initial';
+        }
+      }
+      const result = {
+        details: new Details() as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          this.details = { ...next };
+        },
+        get tripwireTriggered() {
+          return this.info.stage_name === 'output';
+        },
+      };
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      expect(result.info.stage_name).toBe('initial');
     });
 
     it.each(['own', 'inherited', 'getter'])(
@@ -692,6 +720,66 @@ describe('GuardrailsBaseClient helpers', () => {
         const input = 'private example';
         const results = await client.runStageGuardrails('pre_flight', input);
         expect(client.applyPreflightModifications(input, results)).toBe('<ID> <NAME>');
+      }
+    );
+
+    it.each([false, true])(
+      'applies a frozen text-only mask to its own turn (literal=%s)',
+      async (literal) => {
+        const input = 'token sample';
+        const checks = [
+          createGuardrail('Text', (_ctx, text) =>
+            Object.freeze({
+              tripwireTriggered: false,
+              info: {
+                detected_entities: {},
+                checked_text: String(text).replace('token', '<MASKED>'),
+              },
+            })
+          ),
+        ];
+        if (literal)
+          checks.push(
+            createGuardrail('Literal', () => ({
+              tripwireTriggered: false,
+              info: { detected_entities: { ID: ['sample'] } },
+            }))
+          );
+        client.setGuardrails({
+          pre_flight: checks as StageGuardrails['pre_flight'],
+          input: [],
+          output: [],
+        });
+        const expected = literal ? '<MASKED> <ID>' : '<MASKED> sample';
+        const single = await prepareRequest(client, input, false, undefined);
+        expect(single.data).toBe(expected);
+        const messages: Message[] = [
+          { role: 'user', content: '  token sample  ' },
+          { role: 'assistant', content: 'response' },
+          { role: 'user', content: 'next' },
+        ];
+        const history = await prepareRequest(client, messages, false, undefined);
+        expect(history.data).toEqual([
+          { role: 'user', content: `  ${expected}  ` },
+          { role: 'assistant', content: 'response' },
+          { role: 'user', content: 'next' },
+        ]);
+        const part = { type: 'input_text', text: input };
+        const image = { type: 'input_image', image_url: 'fixture' };
+        const parts = await prepareRequest(
+          client,
+          [{ role: 'user', content: [part, image] }],
+          false,
+          undefined
+        );
+        expect(parts.data).toEqual([
+          { role: 'user', content: [{ ...part, text: expected }, image] },
+        ]);
+        await expect(
+          prepareRequest(client, [{ role: 'user', content: [part, image, part] }], false, undefined)
+        ).rejects.toThrow('multiple text parts');
+        const other: Message[] = [{ role: 'user', content: 'next' }];
+        expect(client.applyPreflightModifications(other, single.preflightResults)).toEqual(other);
       }
     );
 
