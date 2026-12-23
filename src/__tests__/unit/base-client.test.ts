@@ -1630,28 +1630,45 @@ describe('GuardrailsBaseClient helpers', () => {
     ])(
       'keeps a deleted %s mask from exposing a previous prototype value after a %s',
       async (key, kind) => {
-        const previous = { checked_text: 'previous <ID>', detected_entities: { ID: ['public'] } };
+        const previous = {
+          checked_text: 'previous <ID>',
+          detected_entities: { ID: ['public'] },
+          input_text: 'previous',
+          token_usage: 99,
+        };
         const info: GuardrailResult['info'] = Object.assign(Object.create(previous), {
           checked_text: 'fresh <ID>',
           detected_entities: {},
+          input_text: 'current',
+          token_usage: 1,
         });
+        function removeFields(record: GuardrailResult['info']) {
+          delete record[key];
+          delete record.input_text;
+          delete record.token_usage;
+        }
+        function toJSON(this: GuardrailResult) {
+          return { text: this.info.input_text };
+        }
         const result =
           kind === 'decision'
             ? {
                 info,
+                toJSON,
                 get tripwireTriggered() {
-                  delete this.info[key];
+                  removeFields(this.info);
                   return false;
                 },
               }
             : {
                 tripwireTriggered: false,
                 details: info,
+                toJSON,
                 get info() {
                   return this.details;
                 },
                 set info(next) {
-                  delete next[key];
+                  removeFields(next);
                   this.details = next;
                 },
               };
@@ -1663,6 +1680,9 @@ describe('GuardrailsBaseClient helpers', () => {
         const request = await prepareRequest(client, 'public', false, undefined);
         expect(request.data).toBe('public');
         expect(request.preflightResults[0].info[key]).toBeUndefined();
+        expect(request.preflightResults[0].info.input_text).toBeUndefined();
+        expect(request.preflightResults[0].info.token_usage).toBeUndefined();
+        expect(JSON.stringify(request.preflightResults)).toBe('[{}]');
       }
     );
 
@@ -1774,19 +1794,30 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toThrow('Cannot verify preflight replacement');
     });
 
-    it.each(['assign', 'read', 'spread', 'hidden'])(
+    it.each(['assign', 'read', 'spread', 'hidden', 'decision', 'status'])(
       'never sends a previous replacement after a failed preflight %s',
       async (kind) => {
         let fail = false;
         class Result {
           #details: GuardrailResult['info'] = {};
-          tripwireTriggered = false;
+          get tripwireTriggered() {
+            if (fail && kind === 'decision') throw new Error('decision failed');
+            return false;
+          }
+          get executionFailed() {
+            if (fail && kind === 'status') throw new Error('status failed');
+            return false;
+          }
           get info() {
             return this.#details;
           }
           set info(next) {
             if (fail && (kind === 'assign' || kind === 'hidden'))
               throw new Error('assignment failed');
+            if (fail && (kind === 'decision' || kind === 'status')) {
+              this.#details = next;
+              return;
+            }
             this.#details = {
               ...next,
               detected_entities: { ID: ['alpha'] },

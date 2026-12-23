@@ -535,24 +535,19 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           values = readMetadata(info, false, known);
           const diagnostics = withGuardrailFields(info, values, stage, true);
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
+          const prototype = Object.getPrototypeOf(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
-            // Dropping an own mask can expose an older prototype value.
-            // Whether a setter or a decision removed it, only the current
-            // stage record can replace a mask that shadowed that value.
-            if (
-              preflight &&
-              key in known &&
-              (key === 'checked_text' || key === 'detected_entities')
-            ) {
+            // Never expose a previous value through the old prototype when
+            // the setter or decision deleted a field from the stage record.
+            const supplied = Object.getOwnPropertyDescriptor(spread, key);
+            const mask = preflight && (key === 'checked_text' || key === 'detected_entities');
+            if ((supplied && prototype && key in prototype) || (mask && key in known)) {
               hidden[key] = { value: undefined, configurable: true, writable: true };
-              continue;
-            }
-            // A setter can also delete or hide a previously public field.
-            // Never restore the value that was present before that edit.
-            if (hidden[key].enumerable || Object.getOwnPropertyDescriptor(spread, key))
+            } else if (hidden[key].enumerable || supplied) {
               Reflect.deleteProperty(hidden, key);
+            }
           }
-          effective = Object.create(Object.getPrototypeOf(diagnostics), {
+          effective = Object.create(prototype, {
             ...hidden,
             ...Object.getOwnPropertyDescriptors(effective),
           });
@@ -626,7 +621,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         mode === 'setter' &&
         typeof effective.checked_text === 'string' &&
         (hiddenReplacement || values.checked_text === effective.checked_text);
-      if (stageFailed || (maskUnavailable && stale)) {
+      if (stageFailed || (sanitize && stale)) {
         preflightMaskFailures.set(snapshot, 'unverified');
         delete snapshot.info.checked_text;
       } else if (maskUnavailable) {
