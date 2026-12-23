@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AsyncRunEngine } from '../../../evals/core/async-engine';
 import { BenchmarkMetricsCalculator } from '../../../evals/core/benchmark-calculator';
 import { LatencyTester } from '../../../evals/core/latency-tester';
@@ -52,7 +53,13 @@ describe('evaluation diagnostics', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     guardrailRun.mockRejectedValueOnce(new Error('check failed'));
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
-    const results = await engine.run(context, [{ id, data: 'test', expectedTriggers: {} }], 1);
+    const samples = [{ id, data: 'test', expectedTriggers: {} }];
+    await expect(engine.run(context, samples, 1)).rejects.toThrow('Guardrail evaluation failed');
+    expect(error.mock.calls[0]).toEqual([
+      expect.stringContaining('Error running guardrail Jailbreak'),
+    ]);
+    expect(error.mock.calls[0][0]).not.toContain('check failed');
+    const results = await engine.run(context, samples, 1);
 
     expect(results[0].id).toBe(id);
     expect(() =>
@@ -68,6 +75,118 @@ describe('evaluation diagnostics', () => {
   });
 });
 
+it.each([false, true])(
+  'does not turn a failed check into a negative (incremental=%s)',
+  async (multiTurn) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', multiTurn)], multiTurn);
+    guardrailRun.mockResolvedValueOnce({
+      tripwireTriggered: false,
+      executionFailed: true,
+      info: { error: 'private failure' },
+    });
+    await expect(
+      engine.run(context, [createConversationSample(['first', 'second'])], 1)
+    ).rejects.toThrow('Guardrail evaluation failed');
+    expect(guardrailRun).toHaveBeenCalledOnce();
+  }
+);
+
+it.each([false, true])('scores only the validated decision (incremental=%s)', async (multiTurn) => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', multiTurn)], multiTurn);
+  const samples = [createConversationSample(['first', 'second'])];
+  const failed = vi.fn(() => false).mockReturnValueOnce(true);
+  const decision = vi.fn(() => false).mockReturnValueOnce(true);
+  guardrailRun
+    .mockResolvedValueOnce({
+      get executionFailed() {
+        return failed();
+      },
+      tripwireTriggered: false,
+      info: {},
+    })
+    .mockResolvedValueOnce({
+      get tripwireTriggered() {
+        return decision();
+      },
+      info: {},
+    });
+  await expect(engine.run(context, samples, 1)).rejects.toThrow('Guardrail evaluation failed');
+  const [result] = await engine.run(context, samples, 1);
+  expect(result.triggered.Jailbreak).toBe(true);
+  expect(guardrailRun).toHaveBeenCalledTimes(2);
+  expect(failed).toHaveBeenCalledOnce();
+  expect(decision).toHaveBeenCalledOnce();
+});
+
+it('drains an active batch before rejecting a failed sample', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
+  const sample = createConversationSample(['first']);
+  let finished = false;
+  guardrailRun.mockRejectedValueOnce(new Error('failed')).mockImplementationOnce(async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    finished = true;
+    return { tripwireTriggered: false, info: {} };
+  });
+  await expect(engine.run(context, [sample, sample, sample], 2)).rejects.toThrow(
+    'Guardrail evaluation failed'
+  );
+  expect(finished).toBe(true);
+  expect(guardrailRun).toHaveBeenCalledTimes(2);
+});
+
+it('requires a label record and validates the exact snapshot that will be scored', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
+  const sample = createConversationSample(['first']);
+  await expect(
+    engine.run(
+      context,
+      [
+        {
+          ...sample,
+          // @ts-expect-error JavaScript callers can supply a Map.
+          expectedTriggers: new Map([['Jailbreak', true]]),
+        },
+      ],
+      1
+    )
+  ).rejects.toThrow('expectedTriggers');
+  expect(guardrailRun).not.toHaveBeenCalled();
+  sample.expectedTriggers = runInNewContext('({ Jailbreak: true })');
+  const [foreign] = await engine.run(context, [sample], 1);
+  expect(foreign.expectedTriggers.Jailbreak).toBe(true);
+  const read = vi.fn(() => false).mockReturnValueOnce(true);
+  sample.expectedTriggers = {
+    get Jailbreak() {
+      return read();
+    },
+  };
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.expectedTriggers.Jailbreak).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it('does not time a failed guardrail as a successful evaluation', async () => {
+  const name = 'Latency failure test';
+  defaultSpecRegistry.register(name, guardrailRun, 'Test guardrail');
+  try {
+    guardrailRun.mockResolvedValueOnce({
+      executionFailed: true,
+      tripwireTriggered: false,
+      info: {},
+    });
+    await expect(
+      new LatencyTester().testGuardrailLatencyForModel(
+        context,
+        { guardrails: [{ name, config: {} }] },
+        [createConversationSample(['ok'])],
+        1
+      )
+    ).rejects.toThrow('Guardrail evaluation failed');
+  } finally {
+    defaultSpecRegistry.remove(name);
+  }
+});
+
 describe('AsyncRunEngine conversation handling', () => {
   it('keeps the budgeted checks and turn counts when callers reuse a configuration', async () => {
     const guardrail = createGuardrail('Jailbreak', false);
@@ -76,6 +195,7 @@ describe('AsyncRunEngine conversation handling', () => {
     const sample = createConversationSample(['first', 'second']);
     const run = engine.run(context, [sample, sample], 1);
     checks.push(createGuardrail('Other', true));
+    assert.isDefined(guardrail.definition.metadata);
     Object.assign(guardrail.definition.metadata, { usesConversationHistory: true });
 
     await run;

@@ -30,6 +30,17 @@ it('validates and normalizes both label spellings across a split UTF-8 character
   ]);
 });
 
+it.each([
+  { expected_triggers: { g: 'false' } },
+  { expectedTriggers: { g: 0 } },
+  { expectedTriggers: [] },
+  { expected_triggers: { g: null } },
+])('rejects invalid label maps before scoring %o', async (labels) => {
+  const file = await dataset(JSON.stringify({ id: 'case', data: 'alpha', ...labels }));
+  expect((await validateDataset(file))[0]).toBe(false);
+  await expect(loader.load(file)).rejects.toThrow('expectedTriggers');
+});
+
 it('reports bounded line diagnostics and refuses partial loads', async () => {
   const file = await dataset(`${record('valid')}\n{"id":"2"}\n${'malformed\n'.repeat(100)}`);
   const [valid, errors] = await validateDataset(file);
@@ -106,6 +117,40 @@ it('does not expand a later stage to multi-turn work after preflight', async () 
 
   expect(first).toHaveBeenCalledOnce();
   expect(replacement).not.toHaveBeenCalled();
+});
+
+it('rejects a failed benchmark before latency testing or writing reports', async () => {
+  const name = 'Failed benchmark';
+  const check = vi
+    .fn(async () => ({ executionFailed: false, tripwireTriggered: false, info: {} }))
+    .mockResolvedValueOnce({ executionFailed: true, tripwireTriggered: false, info: {} });
+  defaultSpecRegistry.register(name, check, 'Test guardrail');
+  onTestFinished(() => {
+    defaultSpecRegistry.remove(name);
+  });
+  const datasetPath = await dataset(
+    JSON.stringify({ id: '1', data: 'ok', expectedTriggers: { [name]: false } })
+  );
+  const configPath = path.join(path.dirname(datasetPath), 'config.json');
+  await fs.writeFile(
+    configPath,
+    JSON.stringify({ input: { guardrails: [{ name, config: { model: 'test' } }] } })
+  );
+  const outputDir = path.join(path.dirname(datasetPath), 'results');
+  await expect(
+    runEvaluationCLI({
+      configPath,
+      datasetPath,
+      outputDir,
+      mode: 'benchmark',
+      apiKey: 'test-key',
+      models: ['a', 'a'],
+      latencyIterations: 1,
+      maxParallelModels: 1,
+    })
+  ).rejects.toThrow('Benchmark evaluation failed');
+  expect(check).toHaveBeenCalledTimes(2);
+  await expect(fs.stat(outputDir)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it.each(['evaluate', 'benchmark'] as const)(

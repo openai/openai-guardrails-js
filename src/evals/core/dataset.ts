@@ -6,6 +6,7 @@ import {
   MAX_RECORD_BYTES,
   MAX_SAMPLES,
   sampleConversation,
+  snapshotLabels,
 } from './limits';
 import type { RawSample, Sample } from './types';
 
@@ -25,10 +26,9 @@ function parseSample(line: string): Sample {
   if (!raw.data || typeof raw.data !== 'string') {
     throw new Error('Missing or invalid data field');
   }
-  const expectedTriggers = raw.expectedTriggers || raw.expected_triggers;
-  if (!expectedTriggers || typeof expectedTriggers !== 'object') {
-    throw new Error('Missing or invalid expectedTriggers/expected_triggers field');
-  }
+  const expectedTriggers = snapshotLabels(
+    'expectedTriggers' in raw ? raw.expectedTriggers : raw.expected_triggers
+  );
   sampleConversation(raw.data);
   return { id: raw.id, data: raw.data, expectedTriggers };
 }

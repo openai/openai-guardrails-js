@@ -43,6 +43,22 @@ export function sampleConversation(data: string) {
   return conversation;
 }
 
+export function snapshotLabels(value: unknown): Record<string, boolean> {
+  const invalid = 'Missing or invalid expectedTriggers/expected_triggers field';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(invalid);
+  const prototype = Object.getPrototypeOf(value);
+  // A plain label map can come from a different JavaScript realm.
+  if (
+    prototype !== null &&
+    (Object.getPrototypeOf(prototype) !== null ||
+      !Object.getOwnPropertyDescriptor(prototype, 'isPrototypeOf'))
+  )
+    throw new Error(invalid);
+  const labels = { ...value };
+  if (Object.values(labels).some((label) => typeof label !== 'boolean')) throw new Error(invalid);
+  return labels;
+}
+
 /** Reserve the entire run before scheduling a batch, model, stage, or latency test. */
 export function prepareEvaluation(
   samples: Sample[],
@@ -57,7 +73,7 @@ export function prepareEvaluation(
   let calls = 0;
   let bytes = 0;
   return samples.map(({ id, data, expectedTriggers }, index) => {
-    const sample = { id, data, expectedTriggers };
+    const sample = { id, data, expectedTriggers: snapshotLabels(expectedTriggers) };
     const conversation = sampleConversation(data);
     // Empty histories still run once. Latency tests always run in single-pass mode.
     const turnCalls = incremental * Math.max(1, conversation.length);

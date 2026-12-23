@@ -70,6 +70,12 @@ JSONL file with each line containing:
 - `data`: Text content to evaluate
 - `expected_triggers`: Mapping of guardrail names to expected boolean values
 
+Use JSON booleans for the labels in `expected_triggers` or `expectedTriggers`.
+Arrays and strings such as `"false"` are invalid. If a guardrail throws or
+reports an execution failure, the run stops without saving scores or latency
+for that run. This includes failures on intermediate conversation turns.
+Check the provider configuration and retry the run.
+
 ### Conversation-Aware Guardrails (Multi-turn)
 
 For conversation-aware guardrails like **Prompt Injection Detection** and **Jailbreak**, the `data` field can contain a JSON string representing conversation history. This enables the guardrails to detect adversarial patterns that emerge across multiple turns.

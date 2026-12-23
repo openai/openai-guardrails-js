@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import '../../../checks/keywords';
+import '../../../checks/moderation';
 import { GuardrailMetricsCalculator } from '../../../evals/core/calculator';
 import { JsonResultsReporter } from '../../../evals/core/json-reporter';
 import { GuardrailEval } from '../../../evals/guardrail-evals';
@@ -14,6 +15,40 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it('does not save successful metrics for a failed moderation request', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'guardrails-eval-'));
+  onTestFinished(() => fs.rm(dir, { recursive: true, force: true }));
+  const config = path.join(dir, 'pipeline.json');
+  const dataset = path.join(dir, 'dataset.jsonl');
+  const output = path.join(dir, 'results');
+  await fs.writeFile(
+    config,
+    JSON.stringify({
+      input: { guardrails: [{ name: 'Keyword Filter', config: { keywords: ['alpha'] } }] },
+      output: { guardrails: [{ name: 'Moderation', config: { categories: ['hate'] } }] },
+    })
+  );
+  await fs.writeFile(
+    dataset,
+    JSON.stringify({
+      id: 'case',
+      data: 'alpha',
+      expected_triggers: { 'Keyword Filter': true, Moderation: false },
+    })
+  );
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () => new Response(null, { status: 404 }));
+  onTestFinished(() => {
+    fetch.mockRestore();
+  });
+  await expect(
+    new GuardrailEval(config, dataset, null, 1, output, 'test-key').run()
+  ).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledOnce();
+  await expect(fs.stat(output)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('keeps results and metrics for each stage and concurrent run at the same instant', async () => {
