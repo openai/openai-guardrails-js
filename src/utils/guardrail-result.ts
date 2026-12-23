@@ -262,8 +262,10 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   key: K,
   metadata: MetadataCopy | undefined
 ): GuardrailResult[K] {
-  if (types.isProxy(source) || !(key in source)) return annotated[key];
-  for (const owner of recordOwners(source)) {
+  // The setter can remove a data property that cached a prototype getter.
+  // Classify the field after staging so that getter sees the real receiver.
+  if (types.isProxy(source) || !(key in annotated)) return annotated[key];
+  for (const owner of recordOwners(annotated)) {
     if (types.isProxy(owner)) return annotated[key];
     const property = Object.getOwnPropertyDescriptor(owner, key);
     if (!property) continue;
@@ -304,17 +306,19 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
           }
           continue;
         }
-        // For an in-place setter we already staged the metadata itself.
-        // Keep the original alias, including on frozen result objects.
-        if (metadata && next.value === metadata.copy) continue;
-        if (slot && 'value' in slot && Object.is(slot.value, next.value)) continue;
+        // The setter may save another reference to the original metadata.
+        // Keep existing aliases intact and expose newly assigned ones.
+        const alias = metadata && next.value === metadata.copy;
+        const value = alias ? metadata.original : next.value;
+        if (alias && Reflect.get(target, field) === value) continue;
+        if (slot && 'value' in slot && Object.is(slot.value, value)) continue;
         if (slot ? !slot.writable : !Object.isExtensible(target)) {
           throw new TypeError('Cannot expose staged guardrail metadata');
         }
         Object.defineProperty(
           target,
           field,
-          slot ? { value: next.value } : { ...next, configurable: true }
+          slot ? { value } : { ...next, value, configurable: true }
         );
         restore.push(() => {
           if (slot) Object.defineProperty(target, field, slot);

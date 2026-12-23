@@ -220,6 +220,55 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
   );
 
   it.each([true, false])(
+    'reads a decision getter revealed by cache invalidation on the original result (strict=%s)',
+    async (strict) => {
+      const blocked = new WeakSet<object>();
+      class Result {
+        details: GuardrailResult['info'] = {};
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = next;
+          Reflect.deleteProperty(this, 'tripwireTriggered');
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && blocked.has(this);
+        }
+      }
+      const result = new Result();
+      blocked.add(result);
+      Object.defineProperty(result, 'tripwireTriggered', { value: false, configurable: true });
+      const cache = Object.getOwnPropertyDescriptor(result, 'tripwireTriggered');
+      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      expect(Object.getOwnPropertyDescriptor(result, 'tripwireTriggered')).toEqual(cache);
+    }
+  );
+
+  it.each([true, false])(
+    'reads a new alias of the original metadata during the decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        details: GuardrailResult['info'] = Object.defineProperty({}, 'flagged', { value: true });
+        declare raw?: GuardrailResult['info'];
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.raw = this.details;
+          this.details = next;
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && this.raw?.flagged === true;
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      expect(result).not.toHaveProperty('raw');
+    }
+  );
+
+  it.each([true, false])(
     'stops dispatch when a private setter is needed for the input decision (strict=%s)',
     async (strict) => {
       class Result {
