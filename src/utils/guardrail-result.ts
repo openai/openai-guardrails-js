@@ -113,21 +113,30 @@ export function snapshotGuardrailFields<T extends object>(
   return withGuardrailFields(source, readGuardrailFields(source, fields));
 }
 
-// Setters and serializers may read the same metadata through a second name.
-// A setter must still see a difference between its old value and the new one.
+// An info setter can update an existing backing record in place. Keep that
+// record's own setters intact until the stage annotation has run.
 function detachInfoAliases(
   source: GuardrailResult,
-  info: GuardrailResult['info'],
-  values: Record<PropertyKey, unknown>
+  info: GuardrailResult['info']
 ): GuardrailResult {
   const aliases: Record<PropertyKey, unknown> = Object.create(null);
   let previous: GuardrailResult['info'] | undefined;
   try {
-    const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
-    for (const key of Reflect.ownKeys(fields)) {
-      if (key !== 'info' && fields[key].value === info && Reflect.get(source, key) === info) {
-        previous ??= withGuardrailFields(info, values);
+    for (const key of diagnosticKeys(source)) {
+      if (
+        key === 'info' ||
+        key === 'tripwireTriggered' ||
+        key === 'executionFailed' ||
+        key === 'originalException' ||
+        key === 'toJSON'
+      )
+        continue;
+      try {
+        if (Reflect.get(source, key) !== info) continue;
+        previous ??= withGuardrailFields(info, {});
         aliases[key] = previous;
+      } catch {
+        // The diagnostic may depend on the stage that is about to be set.
       }
     }
   } catch {
@@ -164,7 +173,7 @@ export function snapshotStageResult(
   const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage);
   const result = withGuardrailAnnotation(
-    detachInfoAliases(source, info, values),
+    mode === 'setter' ? detachInfoAliases(source, info) : source,
     'info',
     annotatedInfo
   );
@@ -194,8 +203,9 @@ export function snapshotStageResult(
   // A custom setter can produce its own metadata, including a replacement
   // redaction. Use that record for both masking and serialization.
   let effective = annotatedInfo;
+  let assigned = annotatedInfo;
   try {
-    const assigned = result.info;
+    assigned = result.info;
     if (assigned && (mode === 'setter' || assigned !== annotatedInfo)) {
       effective = withGuardrailFields(assigned, readMetadata(assigned));
     }
@@ -218,14 +228,25 @@ export function snapshotStageResult(
   }
   // A check's serializer can depend on an unreadable decision or metadata.
   // Return just the SDK's failure fields in that case, keeping the cause private.
-  const snapshot: GuardrailResult = sanitize
-    ? { tripwireTriggered, executionFailed: true, info: stage }
-    : snapshotGuardrailFields(result, {
-        tripwireTriggered,
-        info: effective,
-        executionFailed,
-        originalException,
-      });
+  let snapshot: GuardrailResult;
+  if (sanitize) {
+    snapshot = { tripwireTriggered, executionFailed: true, info: stage };
+  } else {
+    const fields = readGuardrailFields(result, {
+      tripwireTriggered,
+      info: effective,
+      executionFailed,
+      originalException,
+    });
+    // Serializers can refer to the metadata through other properties.
+    // Preserve those aliases without retaining the check-owned record.
+    let previous: GuardrailResult['info'] | undefined;
+    for (const key of Reflect.ownKeys(fields)) {
+      if (assigned && fields[key] === assigned) fields[key] = effective;
+      else if (fields[key] === info) fields[key] = previous ??= withGuardrailFields(info, values);
+    }
+    snapshot = withGuardrailFields(result, fields);
+  }
   if (originalException && sanitize) {
     Object.defineProperty(snapshot, 'originalException', {
       value: originalException,
@@ -240,7 +261,8 @@ export function snapshotStageResult(
         ? []
         : ['detected_entities', 'checked_text'].filter(
             (key) =>
-              (mode === 'setter' && effective[key] !== values[key]) ||
+              (mode === 'setter' &&
+                (assigned !== annotatedInfo || effective[key] !== values[key])) ||
               Object.prototype.propertyIsEnumerable.call(effective, key)
           );
     explicitMasks.set(snapshot.info, masks);
