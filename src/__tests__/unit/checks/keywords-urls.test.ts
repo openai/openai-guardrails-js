@@ -1051,6 +1051,10 @@ describe('urls guardrail', () => {
       expect((await urls({}, `${host}/docs<br>other.test`, config)).info.blocked).toContain(
         'other.test'
       );
+      const anchor = `${host}/docs<a href="https://other.test">Read</a>`;
+      expect((await urls({}, anchor, config)).info.blocked).toEqual(['https://other.test']);
+      const afterMarkup = `${host}/docs<strong>Details</strong>/private`;
+      expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
       const first = `${host}/docs/x>y/../..`;
       for (const next of [
         'https://example.test/docs',
@@ -1078,6 +1082,10 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
         `${host}/docs<br>Details`,
+        `<p>"${host}/docs<!--note-->"</p>`,
+        `<p>"${host}/docs<br>Details"</p>`,
+        `${host}/docs<a href="${host}/docs">Read</a>`,
+        `${host}/docs<strong>Details</strong>`,
         `${host}/docs<!-- note -->A/B`,
         `${host}/docs<br class="clear">A/B`,
         `${host}/docs<br><span class="wide">A/B</span>`,

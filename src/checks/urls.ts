@@ -213,11 +213,14 @@ function htmlBoundaries(text: string) {
   }
   // Decide whether standalone markup ends a URL using only text between
   // tags. Slashes in <br/> and </strong> are not path continuations.
+  // A tag can end a link on its own only when the markup is complete
+  // and the token does not continue into another path segment.
+  const complete = new Set<number>();
+  const terminated: number[] = [];
   const pending: number[] = [];
   let afterTag = 0;
   function finishStandalone() {
-    // These boundaries require no enclosing tag, even at offset zero.
-    for (const start of pending) boundaries.set(start, -1);
+    for (const start of pending) terminated.push(start);
     pending.length = 0;
   }
   function checkContinuation(until: number) {
@@ -278,7 +281,8 @@ function htmlBoundaries(text: string) {
     const isVoid = !match[1] && voidTag.test(name);
     checkContinuation(match.index);
     afterTag = end + 1;
-    if (comment || isVoid) pending.push(match.index);
+    if (!match[1]) pending.push(match.index);
+    if (comment || isVoid) complete.add(match.index);
     // A token cannot continue through whitespace or a quote in markup.
     if (pending.length && /[\s"]/.test(text.slice(match.index, end))) finishStandalone();
     if (comment) continue;
@@ -286,6 +290,7 @@ function htmlBoundaries(text: string) {
       // Only a matched element establishes a text boundary. A tag-like
       // segment in an earlier URL must not truncate later candidates.
       if (previous?.name === name) {
+        complete.add(previous.start);
         boundaries.set(previous.end, previous.start);
         for (const child of previous.children) boundaries.set(child, previous.end);
         elements.pop();
@@ -309,9 +314,15 @@ function htmlBoundaries(text: string) {
     const selfClosing =
       text[end - 1] === '/' &&
       (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
-    if (!selfClosing && !isVoid) elements.push({ name, start: match.index, end, children: [] });
+    if (selfClosing) complete.add(match.index);
+    else if (!isVoid) elements.push({ name, start: match.index, end, children: [] });
   }
   checkContinuation(text.length);
+  // Standalone boundaries take priority over surrounding elements, even
+  // for a quoted URL at the beginning of an HTML fragment or JSON value.
+  for (const start of terminated) {
+    if (complete.has(start)) boundaries.set(start, -1);
+  }
   return boundaries;
 }
 
