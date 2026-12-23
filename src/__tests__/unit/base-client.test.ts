@@ -353,6 +353,65 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(results[0].info).not.toBe(info);
     });
 
+    it('preserves redacted preflight text when a proxy also hides field presence', async () => {
+      const info = new Proxy(
+        { checked_text: 'private', detected_entities: {} },
+        {
+          get: (target, key) => (key === 'checked_text' ? undefined : Reflect.get(target, key)),
+          has: (target, key) => key !== 'checked_text' && Reflect.has(target, key),
+        }
+      );
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', 'safe');
+      expect(client.applyPreflightModifications('safe', results)).toBe('safe');
+      expect(JSON.stringify(results)).not.toContain('private');
+    });
+
+    it('keeps computed token usage separate between calls', async () => {
+      let total = 3;
+      const info = Object.freeze({
+        get token_usage() {
+          return { total_tokens: total };
+        },
+      });
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      const [first] = await client.runStageGuardrails('output', 'one');
+      total = 7;
+      const [second] = await client.runStageGuardrails('output', 'another');
+      expect(first.info.token_usage).toEqual({ total_tokens: 3 });
+      expect(second.info.token_usage).toEqual({ total_tokens: 7 });
+    });
+
+    it('does not lose a tripwire when an inherited masking field is unavailable', async () => {
+      const failure = new Error('mask unavailable');
+      class Details {
+        [key: string]: unknown;
+        get checked_text(): string {
+          throw failure;
+        }
+      }
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: true,
+        info: new Details(),
+      })) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [guard] });
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      await expect(client.runStageGuardrails('pre_flight', 'text')).rejects.toBe(failure);
+      await expect(
+        client.runStageGuardrails('pre_flight', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    });
+
     it('does not consult optional error diagnostics to enforce a tripwire', async () => {
       const guard = createGuardrail('Blocked', () => ({
         tripwireTriggered: true,

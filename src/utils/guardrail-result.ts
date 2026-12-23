@@ -9,15 +9,27 @@ export function snapshotStageResult(
   if (!source || typeof source !== 'object') {
     throw new TypeError('Invalid guardrail result');
   }
-  // Keep masking fields stable and checked_text writable on the SDK's copy.
+  // Preserve the old spread's one-time reads, plus preflight masks exposed
+  // by a prototype. Never let a diagnostic erase a field's decision.
   const info = source.info ?? {};
-  const result = withGuardrailFields(source, {
-    info: withGuardrailFields(
-      info,
-      { checked_text: info.checked_text, detected_entities: info.detected_entities },
-      stage
-    ),
-  });
+  const keys = new Set(Object.keys(info));
+  if (stage.stage_name === 'pre_flight') {
+    if ('checked_text' in info) keys.add('checked_text');
+    if ('detected_entities' in info) keys.add('detected_entities');
+  }
+  const values: Record<string, unknown> = Object.create(null);
+  let metadataFailure: Error | undefined;
+  for (const key of keys) {
+    if (key in stage || key === 'toJSON') continue;
+    try {
+      values[key] = info[key];
+    } catch (error) {
+      metadataFailure ??=
+        error instanceof Error ? error : new Error('Guardrail metadata unavailable');
+      values[key] = key === 'detected_entities' ? {} : undefined;
+    }
+  }
+  const result = withGuardrailFields(source, { info: withGuardrailFields(info, values, stage) });
 
   // Read status and decision independently. A faulty getter must not discard
   // a known failure or tripwire, or expose private diagnostics in the logs.
@@ -37,6 +49,10 @@ export function snapshotStageResult(
     executionFailed = true;
     originalException ??=
       error instanceof Error ? error : new Error('Guardrail decision unavailable');
+  }
+  if (metadataFailure && !executionFailed) {
+    executionFailed = true;
+    originalException = metadataFailure;
   }
   return withGuardrailFields(result, {
     tripwireTriggered,
@@ -62,7 +78,11 @@ export function withGuardrailFields<T extends object>(
   const fields = { ...annotations, ...values };
   for (const [key, value] of Object.entries(fields)) {
     const supplied = key in values;
-    if (supplied && value === undefined && !(key in source)) continue;
+    if (supplied && value === undefined && !(key in source)) {
+      // A proxy may hide even an own data property behind its get/has traps.
+      Reflect.deleteProperty(descriptors, key);
+      continue;
+    }
     descriptors[key] = {
       value,
       enumerable: descriptors[key]?.enumerable ?? !supplied,
@@ -79,7 +99,7 @@ export function withGuardrailFields<T extends object>(
   return new Proxy(copy, {
     get(target, key, receiver) {
       return keys.has(key)
-        ? Reflect.get(target, key, receiver)
+        ? Object.getOwnPropertyDescriptor(target, key)?.value
         : Reflect.get(source, key, receiver);
     },
   });

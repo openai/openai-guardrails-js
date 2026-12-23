@@ -332,7 +332,10 @@ export class AsyncRunEngine implements RunEngine {
     // A proxy may compute redactions from the role even when it omits it.
     // Give those getters context without adding an enumerable message.
     if (types.isProxy(info) && message?.role && annotated.trigger_role === undefined) {
-      annotated = withGuardrailFields(annotated, { trigger_role: message.role });
+      const field = Object.getOwnPropertyDescriptor(info, 'trigger_role');
+      if (!field || ('value' in field && field.value === undefined)) {
+        annotated = withGuardrailFields(annotated, { trigger_role: message.role });
+      }
     }
     result.info = withGuardrailFields(annotated, {
       trigger_role: annotated.trigger_role,

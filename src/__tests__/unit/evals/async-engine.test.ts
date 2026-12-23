@@ -257,6 +257,29 @@ it('retains scores and redactions from a proxy shared across sequential samples'
   expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
+it('honors a proxy that hides an existing role to redact its message', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = new Proxy(
+    {
+      trigger_role: 'user',
+      get trigger_message() {
+        return this.trigger_role ? 'private turn' : '<hidden>';
+      },
+    },
+    {
+      get: (target, key, receiver) =>
+        key === 'trigger_role' ? undefined : Reflect.get(target, key, receiver),
+    }
+  );
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toMatchObject({
+    trigger_role: undefined,
+    trigger_message: '<hidden>',
+  });
+});
+
 it('does not supply a raw turn when a proxy hides the message', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const info = new Proxy(
