@@ -1,6 +1,10 @@
 import { types } from 'node:util';
 import type { GuardrailResult } from '../types';
 
+// Histories for alternatives in one Chat response share pending checks.
+// Separate requests never wait for one another.
+export const choiceChecks = new WeakMap<object, Map<object, Promise<GuardrailResult>>>();
+
 // Only SDK snapshots distinguish newly supported masks from those the old
 // stage assignment applied. Direct callers have always supplied masks as-is.
 const explicitMasks = new WeakMap<object, string[]>();
@@ -8,6 +12,11 @@ const explicitMasks = new WeakMap<object, string[]>();
 // Keep the distinction between a negative and an unreadable decision through
 // deferred enforcement (including streams) without adding fields to results.
 const unavailableDecisions = new WeakSet<GuardrailResult>();
+const uncertainReplacements = new WeakSet<GuardrailResult>();
+
+export function hasUncertainReplacement(result: GuardrailResult): boolean {
+  return uncertainReplacements.has(result);
+}
 
 export function isDecisionUnavailable(result: GuardrailResult): boolean {
   return unavailableDecisions.has(result);
@@ -384,10 +393,14 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       if (masks) explicitMasks.set(failure.info, masks);
       return failure;
     }
+    // A setter can write the current redaction before throwing. Inspect
+    // its actual receiver once, without replaying the assignment.
+    if (mode === 'setter') return capture(source, true);
     return capture(withGuardrailFields(source, { info: decisionInfo }), true);
   }
 
   function capture(result: GuardrailResult, decisionUnavailable = false): GuardrailResult {
+    let stageFailed = decisionUnavailable;
     // Read status and decision independently. A faulty getter must not discard
     // a known failure or tripwire, or expose private diagnostics in the logs.
     let executionFailed: boolean | undefined;
@@ -413,17 +426,17 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           error instanceof Error ? error : new Error('Guardrail decision unavailable');
       }
     }
-    // A custom setter can produce its own metadata, including a replacement
-    // redaction. Use that record for both masking and serialization.
+    // Both setters and computed decisions can produce redactions. Read
+    // the stage record after the decision, even if it was edited in place.
     let effective = annotatedInfo;
     let assigned = decisionInfo;
     try {
       assigned = result.info;
-      if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
+      if (assigned) {
         effective = withGuardrailFields(assigned, readMetadata(assigned, true));
         if (assigned === decisionInfo) {
-          // The setter kept the stage record. Restore only the diagnostics
-          // omitted by spread, giving the setter's own edits precedence.
+          // Restore only the diagnostics omitted by spread, giving the
+          // check's own edits precedence.
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(annotatedInfo);
           for (const key of Reflect.ownKeys(hidden)) {
             if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
@@ -435,6 +448,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         }
       }
     } catch (error) {
+      stageFailed = true;
       decisionUnavailable = true;
       sanitize = true;
       originalException ??=
@@ -494,6 +508,17 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       });
     }
     if (preflight) {
+      // A failed assignment or read can leave the previous request's
+      // replacement in place. Never replay that text under suppression.
+      if (
+        mode === 'setter' &&
+        (stageFailed || maskUnavailable) &&
+        typeof values.checked_text === 'string' &&
+        values.checked_text === effective.checked_text
+      ) {
+        uncertainReplacements.add(snapshot);
+        delete snapshot.info.checked_text;
+      }
       // A setter runs after the old spread. Its replacement masks were
       // effective even when they were intentionally hidden from JSON.
       const masks = recovered

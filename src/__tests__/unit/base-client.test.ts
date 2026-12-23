@@ -1302,6 +1302,121 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(client.applyPreflightModifications(input, results)).toBe('<hidden>');
     });
 
+    it.each([true, false])(
+      'reads masks created while deciding on writable metadata (strict=%s)',
+      async (strict) => {
+        const result = {
+          info: {} as GuardrailResult['info'],
+          get tripwireTriggered() {
+            this.info.detected_entities = { ID: ['private'] };
+            this.info.checked_text = '<ID>';
+            return false;
+          },
+        };
+        const guard = createGuardrail(
+          'Custom',
+          () => result
+        ) as StageGuardrails['pre_flight'][number];
+        client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+        client.raiseGuardrailErrors = strict;
+        expect((await prepareRequest(client, 'private', false, undefined)).data).toBe('<ID>');
+        expect(
+          (await prepareRequest(client, [{ role: 'user', content: 'private' }], false, undefined))
+            .data
+        ).toEqual([{ role: 'user', content: '<ID>' }]);
+        expect(result.info).toEqual({});
+      }
+    );
+
+    it.each(['merge', 'replace'])(
+      'keeps the current redaction when a %s setter throws after writing it',
+      async (kind) => {
+        const cause = new Error('annotation failed');
+        let label = 'first';
+        class Result {
+          #details: GuardrailResult['info'] = {};
+          tripwireTriggered = false;
+          writes = 0;
+          get info() {
+            return this.#details;
+          }
+          set info(next) {
+            this.writes++;
+            const masked = {
+              ...next,
+              detected_entities: { ID: [label === 'first' ? 'alpha' : 'beta'] },
+              checked_text: `${label} <ID>`,
+            };
+            if (kind === 'merge') Object.assign(this.#details, masked);
+            else this.#details = masked;
+            if (label === 'second') throw cause;
+          }
+        }
+        const result = new Result();
+        const guard = createGuardrail(
+          'Custom',
+          () => result
+        ) as StageGuardrails['pre_flight'][number];
+        client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+        client.raiseGuardrailErrors = false;
+        const first = await prepareRequest(client, 'first alpha', true, undefined);
+        label = 'second';
+        const second = await prepareRequest(client, 'second beta', true, undefined);
+        expect(second.data).toBe('second <ID>');
+        expect(second.preflightResults[0].executionFailed).toBe(true);
+        expect(second.preflightResults[0].originalException).toBe(cause);
+        expect(first.preflightResults[0].info.checked_text).toBe('first <ID>');
+        expect(result.writes).toBe(2);
+        await expect(prepareRequest(client, 'second beta', false, undefined)).rejects.toThrow(
+          'Guardrail decision unavailable'
+        );
+        client.raiseGuardrailErrors = true;
+        await expect(prepareRequest(client, 'second beta', true, undefined)).rejects.toBe(cause);
+      }
+    );
+
+    it.each(['assign', 'read'])(
+      'never sends a previous replacement after a failed preflight %s',
+      async (kind) => {
+        let fail = false;
+        class Result {
+          #details: GuardrailResult['info'] = {};
+          tripwireTriggered = false;
+          get info() {
+            return this.#details;
+          }
+          set info(next) {
+            if (fail && kind === 'assign') throw new Error('assignment failed');
+            this.#details = {
+              ...next,
+              detected_entities: { ID: ['alpha'] },
+              checked_text: 'first <ID>',
+            };
+            if (fail)
+              Object.defineProperty(this, 'info', {
+                get() {
+                  throw new Error('read failed');
+                },
+              });
+          }
+        }
+        const result = new Result();
+        const guard = createGuardrail(
+          'Custom',
+          () => result
+        ) as StageGuardrails['pre_flight'][number];
+        client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+        client.raiseGuardrailErrors = false;
+        expect((await prepareRequest(client, 'first alpha', true, undefined)).data).toBe(
+          'first <ID>'
+        );
+        fail = true;
+        await expect(prepareRequest(client, 'second beta', true, undefined)).rejects.toThrow(
+          GuardrailExecutionError
+        );
+      }
+    );
+
     it('retains explicit masks when a second metadata field throws', async () => {
       const cause = new Error('optional mask unavailable');
       class Details {

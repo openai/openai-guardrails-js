@@ -29,7 +29,13 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { isExplicitMask, maskForMessage, snapshotStageResult } from './utils/guardrail-result';
+import {
+  choiceChecks,
+  hasUncertainReplacement,
+  isExplicitMask,
+  maskForMessage,
+  snapshotStageResult,
+} from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -456,6 +462,7 @@ export abstract class GuardrailsBaseClient {
           : undefined;
       const start = output && outputStarts.get(output);
       const stream = output && streamChecks.get(output);
+      const pending = output && choiceChecks.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
       if (stream) fields.push(...stream.textFields);
@@ -506,7 +513,16 @@ export abstract class GuardrailsBaseClient {
       for (const [index, field] of fields.entries()) {
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
-        const promises = checks.map((guardrail) => run(guardrail, field));
+        const promises = checks.map((guardrail) => {
+          // Keep alternatives and independent checks concurrent. A given
+          // check must finish capturing its result before it can reuse it.
+          const previous = pending?.get(guardrail);
+          const current = previous
+            ? previous.then(() => run(guardrail, field))
+            : run(guardrail, field);
+          pending?.set(guardrail, current);
+          return current;
+        });
         // run converts check errors into results. Never discard a rejection
         // if even constructing that failure result throws.
         results.push(...(await Promise.all(promises)));
@@ -616,25 +632,24 @@ export abstract class GuardrailsBaseClient {
             (choice) => ({ ...llmResponse, choices: [choice] }) as OpenAIResponseType
           )
         : [llmResponse];
-    // A check can reuse its result. Capture each choice before the same
-    // check sees the next one. Checks within a choice still run in parallel.
-    const resultsByChoice: GuardrailResult[][] = [];
-    for (const response of responses) {
-      const completeConversation = this.appendLlmResponseToConversation(
-        normalizedHistory,
-        response
-      );
-      outputStarts.set(completeConversation, normalizedHistory.length);
-      resultsByChoice.push(
-        await this.runStageGuardrails(
+    const pending = responses.length > 1 ? new Map<object, Promise<GuardrailResult>>() : undefined;
+    const resultsByChoice = await Promise.all(
+      responses.map((response) => {
+        const completeConversation = this.appendLlmResponseToConversation(
+          normalizedHistory,
+          response
+        );
+        outputStarts.set(completeConversation, normalizedHistory.length);
+        if (pending) choiceChecks.set(completeConversation, pending);
+        return this.runStageGuardrails(
           'output',
           this.extractResponseText(response),
           completeConversation,
           true,
           false
-        )
-      );
-    }
+        );
+      })
+    );
     const outputResults = resultsByChoice.flat();
     const failure = getGuardrailFailure(outputResults, suppressTripwire, this.raiseGuardrailErrors);
     if (failure) throw failure.error;
@@ -774,6 +789,11 @@ export async function prepareRequest(
     );
     preflightResults.push(...results);
     for (const result of results) {
+      if (hasUncertainReplacement(result)) {
+        throw new GuardrailExecutionError(
+          'Cannot verify preflight replacement for the current input'
+        );
+      }
       if (
         text &&
         result.info?.guardrail_name === 'Contains PII' &&
