@@ -52,7 +52,7 @@ function* recordOwners(source: object): Generator<object> {
 
 // A frozen result or a getter-only info field used to reject the stage
 // assignment. Its masks should never displace a working check's redaction.
-function stageInfoMode(source: GuardrailResult): 'setter' | 'readonly' | 'writable' {
+function stageInfoMode(source: GuardrailResult): 'setter' | 'readonly' | 'writable' | 'hidden' {
   for (const owner of recordOwners(source)) {
     let field: PropertyDescriptor | undefined;
     try {
@@ -62,21 +62,10 @@ function stageInfoMode(source: GuardrailResult): 'setter' | 'readonly' | 'writab
     }
     if (!field) continue;
     if (!('value' in field)) return field.set ? 'setter' : 'readonly';
-    return field.writable && (owner === source || Object.isExtensible(source))
-      ? 'writable'
-      : 'readonly';
+    if (!field.writable || (owner !== source && !Object.isExtensible(source))) return 'readonly';
+    return owner !== source && !field.enumerable ? 'hidden' : 'writable';
   }
   return types.isProxy(source) || Object.isExtensible(source) ? 'writable' : 'readonly';
-}
-
-// Select the serializer now, but only invoke it when the caller serializes
-// the result. Never fall back to raw data if a custom selector fails.
-function readGuardrailSerializer(source: object, receiver: object): unknown {
-  try {
-    return Reflect.get(source, 'toJSON', receiver);
-  } catch {
-    return () => undefined;
-  }
 }
 
 // Include hidden own fields, symbol keys and computed diagnostics on classes.
@@ -154,31 +143,31 @@ function withStageSetter(
       throw new TypeError('Cannot safely remove a cached guardrail field');
     }
   }
-  const original = Object.getOwnPropertyDescriptors(source);
+  const original: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
   const metadata = Object.getOwnPropertyDescriptors(info);
-  let assigned = false;
-  try {
-    source.info = next;
-    assigned = true;
-    return capture(source);
-  } finally {
+  const restore = (captured: boolean) => {
     try {
-      // Reverse the assignment while the setter can still see the staged
-      // fields. Otherwise a stage comparison can skip resetting private state.
+      // Restore through the setter while the staged state is visible.
+      // A setter can update private state before throwing. Pass the real
+      // previous object to a replacement setter and the previous contents
+      // to an in-place setter.
       const inPlace = source.info === info;
-      if (assigned || !inPlace) {
-        // Keep the original reference unless it changed in place or the
-        // setter could irreversibly change its descriptors.
-        const locked =
-          !Object.isExtensible(next) ||
-          Reflect.ownKeys(next).some(
-            (key) => !Object.getOwnPropertyDescriptor(next, key)?.configurable
-          );
-        source.info =
-          !Object.isFrozen(info) && (inPlace || locked)
-            ? Object.create(Object.getPrototypeOf(info), metadata)
-            : info;
-      }
+      // If a setter locks its argument and stores it in a public field,
+      // protect the check's metadata. The field is restored by descriptor.
+      const locksPublicRecord =
+        Reflect.ownKeys(original).some(
+          (key) =>
+            original[key].value === info &&
+            Object.getOwnPropertyDescriptor(source, key)?.value === next
+        ) &&
+        Reflect.ownKeys(next).some(
+          (key) => !Object.getOwnPropertyDescriptor(next, key)?.configurable
+        );
+      source.info =
+        inPlace || locksPublicRecord ? Object.create(Object.getPrototypeOf(info), metadata) : info;
+    } catch (error) {
+      // Preserve the original assignment error if reversal failed as well.
+      if (captured) throw error;
     } finally {
       try {
         restoreFields(info, metadata);
@@ -186,6 +175,14 @@ function withStageSetter(
         restoreFields(source, original);
       }
     }
+  };
+  let captured: GuardrailResult | undefined;
+  try {
+    source.info = next;
+    captured = capture(source);
+    return captured;
+  } finally {
+    restore(captured !== undefined);
   }
 }
 
@@ -282,22 +279,6 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     if ('value' in property) return annotated[key];
     break;
   }
-  if (stageInfoMode(source) === 'writable') {
-    const original = Object.getOwnPropertyDescriptor(source, 'info');
-    Object.defineProperty(
-      source,
-      'info',
-      original
-        ? { value: annotated.info }
-        : { value: annotated.info, writable: true, configurable: true, enumerable: true }
-    );
-    try {
-      return source[key];
-    } finally {
-      if (original) Object.defineProperty(source, 'info', original);
-      else Reflect.deleteProperty(source, 'info');
-    }
-  }
   // A read-only result did not previously accept the stage assignment.
   let staged: GuardrailResult[K];
   try {
@@ -328,6 +309,35 @@ export function snapshotStageResult(
   if (!source || typeof source !== 'object') {
     throw new TypeError('Invalid guardrail result');
   }
+  try {
+    return captureStage(source, stage);
+  } catch (error) {
+    // A custom record can reject a metadata read before staging even
+    // begins. Keep the cause out of logs and retain any readable positive.
+    let tripwireTriggered = false;
+    try {
+      tripwireTriggered = source.tripwireTriggered === true;
+    } catch {
+      // The decision is unavailable.
+    }
+    return failedSnapshot(stage, tripwireTriggered, error);
+  }
+}
+
+function failedSnapshot(
+  info: GuardrailResult['info'],
+  tripwireTriggered: boolean,
+  cause: unknown
+): GuardrailResult {
+  const failure: GuardrailResult = { tripwireTriggered, executionFailed: true, info };
+  Object.defineProperty(failure, 'originalException', {
+    value: cause instanceof Error ? cause : new Error('Guardrail metadata unavailable'),
+  });
+  if (!tripwireTriggered) unavailableDecisions.add(failure);
+  return failure;
+}
+
+function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): GuardrailResult {
   const info = source.info ?? {};
   const mode = stageInfoMode(source);
   let metadataFailure: Error | undefined;
@@ -359,7 +369,26 @@ export function snapshotStageResult(
         return captured;
       });
     }
-    return capture(withGuardrailAnnotation(source, 'info', decisionInfo));
+    if (mode === 'readonly') return capture(withGuardrailFields(source, { info: decisionInfo }));
+    // Keep the original stage visible to all reads, including diagnostic
+    // getters, proxy traps, and decisions closed over the returned record.
+    const original = Object.getOwnPropertyDescriptor(source, 'info');
+    if (mode === 'hidden') {
+      Object.defineProperty(source, 'info', {
+        value: decisionInfo,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      source.info = decisionInfo;
+    }
+    try {
+      captured = capture(source);
+      return captured;
+    } finally {
+      if (original) Object.defineProperty(source, 'info', original);
+      else delete (source as Partial<GuardrailResult>).info;
+    }
   } catch (error) {
     // A failed setter or restoration can leave a readable but stale negative.
     // Retain any known positive and masks, and never dispatch on that negative.
@@ -368,22 +397,18 @@ export function snapshotStageResult(
     if (captured) {
       // Restoration failed after a successful read. Never replace an
       // already captured tripwire or redaction with the unstaged values.
-      const failure: GuardrailResult = {
-        tripwireTriggered: captured.tripwireTriggered,
-        executionFailed: true,
-        info: preflight
+      const failure = failedSnapshot(
+        preflight
           ? withGuardrailFields(stage, {
               checked_text: captured.info.checked_text,
               detected_entities: captured.info.detected_entities,
             })
           : stage,
-      };
-      Object.defineProperty(failure, 'originalException', {
-        value: captured.originalException ?? metadataFailure,
-      });
+        captured.tripwireTriggered,
+        captured.originalException ?? metadataFailure
+      );
       const masks = explicitMasks.get(captured.info);
       if (masks) explicitMasks.set(failure.info, masks);
-      if (!failure.tripwireTriggered) unavailableDecisions.add(failure);
       return failure;
     }
     return capture(withGuardrailFields(source, { info: decisionInfo }), true);
@@ -509,17 +534,16 @@ export function snapshotStageResult(
   }
 }
 
-/** Apply SDK annotations in order. A setter can initialize other fields
- * used by decisions and redactions, so run it on a separate receiver. */
+/** Apply a turn annotation on a separate writable receiver when required. */
 function withGuardrailAnnotation<T extends object>(
   source: T,
-  key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
+  key: TurnField,
   value: unknown,
   restore?: (() => void)[]
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
   for (const owner of recordOwners(source)) {
-    if (types.isProxy(owner) && key !== 'info') {
+    if (types.isProxy(owner)) {
       // Do not inject a raw message or an undeclared role into a proxy.
       if (key === 'trigger_message') return source;
       if (key === 'trigger_role') {
@@ -528,13 +552,7 @@ function withGuardrailAnnotation<T extends object>(
       }
       break;
     }
-    let field: PropertyDescriptor | undefined;
-    try {
-      field = Object.getOwnPropertyDescriptor(owner, key);
-    } catch (error) {
-      if (!types.isProxy(owner)) throw error;
-      break;
-    }
+    const field = Object.getOwnPropertyDescriptor(owner, key);
     if (!field) continue;
     if (field.set) {
       // A setter can update backing fields on an otherwise frozen record.
@@ -543,34 +561,17 @@ function withGuardrailAnnotation<T extends object>(
       for (const property of Reflect.ownKeys(descriptors)) {
         const descriptor = descriptors[property];
         if ('value' in descriptor) {
-          if (types.isProxy(source)) descriptor.value = Reflect.get(source, property);
           descriptor.writable = true;
         }
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       callAnnotationSetter(field, copy, value, restore);
-      if (types.isProxy(source) && !Object.getOwnPropertyDescriptor(copy, 'toJSON')) {
-        return withGuardrailFields(copy, { toJSON: readGuardrailSerializer(source, copy) });
-      }
       return copy;
     }
     if (optional && !('value' in field)) return source;
-    // A normal assignment shadows inherited public metadata with an
-    // enumerable own field. Keep hidden metadata out of JSON.
-    if (
-      key === 'info' &&
-      owner !== source &&
-      field.enumerable &&
-      field.writable &&
-      Object.isExtensible(source)
-    ) {
-      return withGuardrailFields(source, {}, { info: value });
-    }
     break;
   }
-  return key === 'info'
-    ? withGuardrailFields(source, { info: value })
-    : withGuardrailFields(source, {}, { [key]: value });
+  return withGuardrailFields(source, {}, { [key]: value });
 }
 
 /**
