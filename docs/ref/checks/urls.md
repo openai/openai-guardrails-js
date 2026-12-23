@@ -28,6 +28,9 @@ original link text.
   such as `https://example.com/docs,https://other.example`, and checks both
   the full token and the links it identifies. Other punctuation and link
   combinations may be treated as part of a single URL.
+- Literal angle brackets can be part of a URL path. For a path in plain
+  text the filter also checks the uninterrupted token across the bracket.
+  Percent-encode angle brackets in URLs and separate links with whitespace.
 - To limit repeated parsing of the same text, the filter tracks overlapping
   candidates separately in each scan. Explicit and scheme-relative URLs
   share one scan. Paths on bare domains and paths on bare IPv4 addresses

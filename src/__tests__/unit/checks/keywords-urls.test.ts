@@ -977,6 +977,43 @@ describe('urls guardrail', () => {
     }
   );
 
+  it.each(['https://example.test', '//example.test', 'example.test', '192.0.2.1'])(
+    'checks the full path across literal angle brackets on %s',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      for (const segment of ['x<', 'x>', 'x>suffix', 'x<y>z']) {
+        const link = `${host}/docs/${segment}/../../private`;
+        for (const message of [link, JSON.stringify({ url: link })]) {
+          const result = await urls({}, message, config);
+          expect(result.info.blocked).toContain(link);
+        }
+      }
+      const link = `${host}/docs/file<part`;
+      expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
+      for (const text of [
+        `<${host}/docs>`,
+        `<p>${host}/docs</p>`,
+        `<p>${host}/docs</p><p>Details</p>`,
+        `<a href=${host}/docs>Open here</a>`,
+        `<a href=${host}/docs>open</a>`,
+      ]) {
+        expect((await urls({}, text, config)).tripwireTriggered).toBe(false);
+      }
+    }
+  );
+
+  it.each(['//example.test', 'example.test', '192.0.2.1'])(
+    'bounds overlapping angle-separated paths on %s without hiding another link',
+    async (host) => {
+      const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs', '192.0.2.1/docs'] });
+      const token = Array<string>(16).fill(`${host}/docs/x`).join('>');
+      expect((await urls({}, token, config)).tripwireTriggered).toBe(false);
+      const outer = `${token}>${host}/docs/x`;
+      const result = await urls({}, `${outer} https://other.test`, config);
+      expect(result.info.blocked).toEqual(expect.arrayContaining([outer, 'https://other.test']));
+    }
+  );
+
   it('keeps separate hosts visible after an internal Markdown delimiter', async () => {
     const config = UrlsConfig.parse({ url_allow_list: ['example.test/docs'] });
     const result = await urls({}, '[x](//example.test/docs/a><evil.test>)', config);

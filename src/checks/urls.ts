@@ -194,6 +194,33 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
+// Angle brackets delimit links in prose but are also legal input to the
+// WHATWG path parser. Check the uninterrupted path as well. Only call this
+// under the same overlap budget as other full-token interpretations.
+function anglePathEnd(text: string, start: number, host: number, end: number): number {
+  if (text[end] !== '<' && text[end] !== '>') return end;
+  if (!/[\\/]/.test(text.slice(host, end))) return end;
+  // A closing angle wrapper and the start of another Markdown label
+  // separate links. Complete Markdown destinations have their own bounds.
+  if (
+    text[end] === '>' &&
+    (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
+  )
+    return end;
+  // A closing HTML tag can be followed by another element. Recognize it
+  // before scanning the rest of a long document without whitespace.
+  if (/^<\/[a-z][\w:-]*>(?=<|\s|$)/i.test(text.slice(end))) return end;
+  let next = end + 1;
+  while (next < text.length && !/[\s"]/.test(text[next])) next++;
+  // Keep the label outside an unquoted attribute.
+  if (
+    text[precedingNonSpace(text, start)] === '=' &&
+    /^>[^<>\\/]*(?:<\/[a-z][\w:-]*>)?$/i.test(text.slice(end, next))
+  )
+    return end;
+  return next;
+}
+
 // A Markdown destination can cross text delimiters such as '>' or '"'.
 // Pair parentheses once, even for many nested or unclosed ]( prefixes.
 // ASCII whitespace separates the URL from its title. Unicode spaces
@@ -491,7 +518,15 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // A full destination can overlap later links whenever it extends
       // past the point where scanning resumes, regardless of its source.
       const markdownEnd = checkFull ? markdownEnds.get(start) : undefined;
-      reportEnd = Math.max(tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
+      const continued =
+        checkFull &&
+        destinationEnd === undefined &&
+        markdownEnd === undefined &&
+        !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
+          ? anglePathEnd(text, start, end, tokenEnd)
+          : tokenEnd;
+      if (continued > tokenEnd) detectedUrls.push(text.slice(start, tokenEnd));
+      reportEnd = Math.max(continued, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && reportEnd > end) {
         // A later mail field can change the host or canonical path. Check
@@ -706,7 +741,15 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const target = combined ? match : mailTarget(candidate.index, match);
         detectedUrls.push(target);
         const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
-        if (checkFull && reportEnd > pattern.lastIndex) {
+        const continued =
+          checkFull && destinationEnd === undefined
+            ? anglePathEnd(text, candidate.index, hostEnd, extendedPath?.end ?? end)
+            : reportEnd;
+        if (continued > reportEnd) {
+          const full = text.slice(candidate.index, continued);
+          detectedUrls.push(full);
+          bareOverlaps.push({ end: continued, target: full });
+        } else if (checkFull && reportEnd > pattern.lastIndex) {
           bareOverlaps.push({ end: reportEnd, target });
         }
         if (candidate.index >= coveredEnd) {
