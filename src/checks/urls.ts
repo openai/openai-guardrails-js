@@ -199,7 +199,7 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 // elements can delimit a link in text between tags.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
-  const elements: { name: string; end: number; children: number[] }[] = [];
+  const elements: { name: string; start: number; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
   const fieldEnd = /"(?=\s*[:,}\]])/y;
@@ -211,7 +211,7 @@ function htmlBoundaries(text: string) {
     while (text[start - 1] === '\\') start--;
     return (index - start) % 2 === 0;
   }
-  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
+  const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
@@ -221,16 +221,22 @@ function htmlBoundaries(text: string) {
     }
     // Quotes can contain either angle bracket. Advance through the tag
     // once, including on a malformed attribute or a new opening bracket.
+    const comment = match[0] === '<!--';
     delimiter.lastIndex = tags.lastIndex;
     let end: number | undefined;
     let quote: string | undefined;
     for (let part = delimiter.exec(text); part; part = delimiter.exec(text)) {
       // An unfinished tag or attribute cannot span JSON keys or values.
-      if (endsField(part.index) || (!quote && part[0] === '<')) {
+      if (endsField(part.index) || (!comment && !quote && part[0] === '<')) {
         tags.lastIndex = part.index;
         break;
       }
       tags.lastIndex = delimiter.lastIndex;
+      if (comment) {
+        if (!text.startsWith('-->', part.index - 2)) continue;
+        end = part.index;
+        break;
+      }
       if (quote) {
         if (quote === part[0]) quote = undefined;
       } else if (part[0] === '>') {
@@ -241,24 +247,31 @@ function htmlBoundaries(text: string) {
       }
     }
     if (end === undefined) continue;
-    const name = match[2].toLowerCase();
     const previous = elements[elements.length - 1];
     previous?.children.push(match.index);
+    if (comment) continue;
+    const name = match[2].toLowerCase();
     if (match[1]) {
       // Only a matched element establishes a text boundary. A tag-like
       // segment in an earlier URL must not truncate later candidates.
       if (previous?.name === name) {
+        boundaries.set(previous.end, previous.start);
         for (const child of previous.children) boundaries.set(child, previous.end);
         elements.pop();
       }
       continue;
     }
-    boundaries.set(end, match.index);
+    // A tag-like fragment attached to a path can run into the next
+    // space-separated link. Require a closing tag for that interpretation.
+    let prefix = match.index;
+    while (prefix > 0 && !/[\s<>"\\/]/.test(text[prefix - 1])) prefix--;
+    if (prefix === 0 || !/[\\/]/.test(text[prefix - 1])) boundaries.set(end, match.index);
     // A slash before '>' may be part of an unquoted URL attribute.
     const selfClosing =
       text[end - 1] === '/' &&
       (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
-    if (!selfClosing && !voidTag.test(name)) elements.push({ name, end, children: [] });
+    if (!selfClosing && !voidTag.test(name))
+      elements.push({ name, start: match.index, end, children: [] });
   }
   return boundaries;
 }

@@ -1014,6 +1014,11 @@ describe('urls guardrail', () => {
       const keyed = JSON.stringify({ '<a>': `See ${path}` });
       expect((await urls({}, keyed, config)).info.blocked).toContain(path);
       const target = `${host}/docs<a>b/private`;
+      const later = `${host}/docs/x>y/../../private`;
+      const assignment = `${host}/docs/x<y url=${later}`;
+      for (const message of [assignment, JSON.stringify({ body: assignment })]) {
+        expect((await urls({}, message, config)).info.blocked).toContain(later);
+      }
       const pair = `${host}/docs/x<y>z then ${target}`;
       for (const message of [pair, JSON.stringify({ body: pair })]) {
         expect((await urls({}, message, config)).info.blocked).toContain(target);
@@ -1055,6 +1060,10 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
         `<p>${host}/docs<br>Details</p>`,
+        `<p>${host}/docs<!--note--></p>`,
+        `<p>${host}/docs<!-- <b>note</b> --></p>`,
+        `Read<a href=${host}/docs>here</a>`,
+        `Read<img src=${host}/docs>`,
         `<a href=${host}/docs>Open here</a>`,
         `<a title="2 > 1" href=${host}/docs>Read</a>`,
         `<a title='1 < 2' href=${host}/docs>Read</a>`,
