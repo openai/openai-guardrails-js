@@ -1,5 +1,5 @@
 import { APIUserAbortError } from 'openai';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { GuardrailsBaseClient, type GuardrailsResponse } from '../../base-client';
 import { GuardrailExecutionError, GuardrailTripwireTriggered } from '../../exceptions';
 import { StreamingMixin } from '../../streaming';
@@ -225,6 +225,7 @@ describe('guarded streaming', () => {
     const { client, stage, iterator } = setup(source());
     client.disableOutput();
     expect((await iterator.next()).value).toMatchObject(chat('hello'));
+    assert.isDefined(iterator.return);
     await iterator.return(undefined);
     expect(close).toHaveBeenCalledOnce();
     expect(stage).not.toHaveBeenCalled();
