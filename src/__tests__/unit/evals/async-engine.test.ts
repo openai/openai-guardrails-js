@@ -355,31 +355,40 @@ it('keeps proxy redactions when serializing turn details', async () => {
   expect(JSON.stringify(result.details.Jailbreak)).toBe('"<redacted>"');
 });
 
-it('runs index, role and message setters in order on the annotated copy', async () => {
-  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
-  const info: Record<string, unknown> = {
-    set turn_index(index: number) {
-      this.index = index;
-    },
-    get turn_index() {
-      return Number(this.index);
-    },
-    set trigger_message(_message: unknown) {
-      if (this.index === 0 && this.trigger_role === 'user') this.input_text = '<hidden>';
-    },
-    get confidence() {
-      return this.input_text === '<hidden>' ? 0.8 : 0.1;
-    },
-    input_text: 'private',
-  };
-  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
-  const sample = createConversationSample([{ role: 'user', content: 'private' }]);
-  const [result] = await engine.run(context, [sample], 1);
-  expect(result.details.Jailbreak).toMatchObject({ confidence: 0.8, input_text: '<hidden>' });
-  expect(JSON.stringify(result.details)).not.toContain('private');
-  expect(info.input_text).toBe('private');
-  expect(info).not.toHaveProperty('index');
-});
+it.each([false, true])(
+  'runs annotation setters in order on the copy (frozen=%s)',
+  async (frozen) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    const info: Record<string, unknown> = {
+      set turn_index(index: number) {
+        this.index = index;
+      },
+      get turn_index() {
+        return Number(this.index);
+      },
+      set trigger_message(_message: unknown) {
+        if (this.index === 0 && this.trigger_role === 'user') this.input_text = '<hidden>';
+        this.trigger_role = 'restricted';
+      },
+      get confidence() {
+        return this.input_text === '<hidden>' ? 0.8 : 0.1;
+      },
+      input_text: 'private',
+      toJSON() {
+        return this.trigger_role === 'restricted' ? '<redacted>' : 'private';
+      },
+    };
+    if (frozen) Object.freeze(info);
+    guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+    const sample = createConversationSample([{ role: 'user', content: 'private' }]);
+    const [result] = await engine.run(context, [sample], 1);
+    expect(result.details.Jailbreak).toMatchObject({ confidence: 0.8, input_text: '<hidden>' });
+    expect(result.details.Jailbreak).toHaveProperty('trigger_role', 'restricted');
+    expect(JSON.stringify(result.details.Jailbreak)).toBe('"<redacted>"');
+    expect(info.input_text).toBe('private');
+    expect(info).not.toHaveProperty('index');
+  }
+);
 
 it('lets a custom role setter establish redaction on the annotated copy', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);

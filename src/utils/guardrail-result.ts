@@ -163,7 +163,14 @@ export function withGuardrailAnnotation<T extends object>(
     const field = Object.getOwnPropertyDescriptor(owner, key);
     if (!field) continue;
     if (field.set) {
-      const copy = withGuardrailFields(source, {});
+      // A setter can update backing fields on an otherwise frozen record.
+      // Keep their visibility while allowing assignment on our receiver.
+      const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+      for (const property of Reflect.ownKeys(descriptors)) {
+        const descriptor = descriptors[property];
+        if ('value' in descriptor) descriptor.writable = true;
+      }
+      const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       field.set.call(copy, value);
       return copy;
     }

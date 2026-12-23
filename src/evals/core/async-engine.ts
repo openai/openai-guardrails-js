@@ -304,10 +304,8 @@ export class AsyncRunEngine implements RunEngine {
     message: NormalizedConversationEntry | undefined
   ): void {
     let annotated = withGuardrailAnnotation(result.info ?? {}, 'turn_index', turnIndex);
-    let role = annotated.trigger_role;
-    if (message?.role && role === undefined) {
+    if (message?.role && annotated.trigger_role === undefined) {
       annotated = withGuardrailAnnotation(annotated, 'trigger_role', message.role);
-      role = annotated.trigger_role;
     }
     let trigger = annotated.trigger_message;
     if (message && trigger === undefined) {
@@ -317,7 +315,8 @@ export class AsyncRunEngine implements RunEngine {
     result.info = withGuardrailFields(annotated, {
       turn_index: annotated.turn_index,
       toJSON: readGuardrailSerializer(annotated),
-      trigger_role: role,
+      // The message setter may have changed the role to restrict disclosure.
+      trigger_role: annotated.trigger_role,
       trigger_message: trigger,
       confidence: annotated.confidence,
     });
