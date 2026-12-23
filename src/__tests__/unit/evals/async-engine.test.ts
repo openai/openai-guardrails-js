@@ -87,6 +87,33 @@ it.each([false, true])(
   }
 );
 
+it.each([false, true])('scores only the validated decision (incremental=%s)', async (multiTurn) => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', multiTurn)], multiTurn);
+  const samples = [createConversationSample(['first', 'second'])];
+  const failed = vi.fn(() => false).mockReturnValueOnce(true);
+  const decision = vi.fn(() => false).mockReturnValueOnce(true);
+  guardrailRun
+    .mockResolvedValueOnce({
+      get executionFailed() {
+        return failed();
+      },
+      tripwireTriggered: false,
+      info: {},
+    })
+    .mockResolvedValueOnce({
+      get tripwireTriggered() {
+        return decision();
+      },
+      info: {},
+    });
+  await expect(engine.run(context, samples, 1)).rejects.toThrow('Guardrail evaluation failed');
+  const [result] = await engine.run(context, samples, 1);
+  expect(result.triggered.Jailbreak).toBe(true);
+  expect(guardrailRun).toHaveBeenCalledTimes(2);
+  expect(failed).toHaveBeenCalledOnce();
+  expect(decision).toHaveBeenCalledOnce();
+});
+
 it('drains an active batch before rejecting a failed sample', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
   const sample = createConversationSample(['first']);

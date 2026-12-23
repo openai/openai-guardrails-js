@@ -17,6 +17,15 @@ import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
 
+// Read the decision once, including for custom checks with computed properties.
+function requireDecision(result: GuardrailResult): GuardrailResult {
+  const { executionFailed, tripwireTriggered } = result;
+  if (executionFailed || typeof tripwireTriggered !== 'boolean') {
+    throw new Error('Missing guardrail decision');
+  }
+  return { tripwireTriggered, info: result.info };
+}
+
 /**
  * Extract plain text from message content, handling multi-part structures.
  *
@@ -153,9 +162,6 @@ export class AsyncRunEngine implements RunEngine {
           sample.data,
           conversation
         );
-        if (result.executionFailed || typeof result.tripwireTriggered !== 'boolean') {
-          throw new Error('Missing guardrail decision');
-        }
         triggered[name] = result.tripwireTriggered;
         if (result.info) details[name] = result.info;
       } catch {
@@ -183,7 +189,7 @@ export class AsyncRunEngine implements RunEngine {
   ): Promise<GuardrailResult> {
     if (!usesConversationHistory) {
       const userPayload = this.extractLatestUserPayload(sampleData, conversation);
-      return await guardrail.run(context as GuardrailLLMContext, userPayload);
+      return requireDecision(await guardrail.run(context as GuardrailLLMContext, userPayload));
     }
 
     // Preserve isolation between guardrails even when a custom check mutates its context.
@@ -198,7 +204,7 @@ export class AsyncRunEngine implements RunEngine {
     }
 
     const guardrailContext = this.createConversationContext(context, history);
-    return await guardrail.run(guardrailContext, sampleData);
+    return requireDecision(await guardrail.run(guardrailContext, sampleData));
   }
 
   private extractLatestUserPayload(
@@ -241,13 +247,9 @@ export class AsyncRunEngine implements RunEngine {
       const payload =
         this.extractLatestInput(latestMessage, '') || safeStringify(historySlice, sampleData);
 
-      const result = await guardrail.run(
-        guardrailContext as GuardrailLLMContextWithHistory,
-        payload
+      const result = requireDecision(
+        await guardrail.run(guardrailContext as GuardrailLLMContextWithHistory, payload)
       );
-
-      // A later successful turn must not overwrite a failed check.
-      if (result.executionFailed || typeof result.tripwireTriggered !== 'boolean') return result;
       finalResult = result;
       this.annotateIncrementalResult(result, turnIndex, latestMessage);
 
