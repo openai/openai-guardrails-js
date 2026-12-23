@@ -1057,6 +1057,12 @@ describe('urls guardrail', () => {
       );
       const anchor = `${host}/docs<a href="https://other.test">Read</a>`;
       expect((await urls({}, anchor, config)).info.blocked).toEqual(['https://other.test']);
+      const list = `<ol><li>${host}/docs<li>https://other.test</ol>`;
+      expect((await urls({}, list, config)).info.blocked).toEqual(['https://other.test']);
+      const interrupted = `${host}/docs/x>y/../../private`;
+      expect((await urls({}, `<ul><li>${interrupted}</ul>`, config)).info.blocked).toContain(
+        interrupted
+      );
       const afterMarkup = `${host}/docs<strong>Details</strong>/private`;
       expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
       const backslash = JSON.stringify({ body: `${host}/docs<br>\\private` });
@@ -1130,6 +1136,13 @@ describe('urls guardrail', () => {
         `${host}/docs<br/>More`,
         `${host}/docs<img src=${host}/docs>`,
         `<p>${host}/docs<br>Details</p>`,
+        `<ul><li>${host}/docs</ul>`,
+        `<ul><li>${host}/docs<li>More</ul>`,
+        `<ol><li><p>${host}/docs<li>${host}/docs</ol>`,
+        `<div><p>${host}/docs</div>`,
+        `<dl><dt>${host}/docs<dd>More</dl>`,
+        `<table><tbody><tr><td>${host}/docs<td>More</table>`,
+        `<select><optgroup><option>${host}/docs<option>More</select>`,
         `<p>${host}/docs<!--note--></p>`,
         `<p>${host}/docs<!-- <b>note</b> --></p>`,
         `Read<a href=${host}/docs>here</a>`,

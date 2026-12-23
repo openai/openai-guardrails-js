@@ -202,6 +202,8 @@ function htmlBoundaries(text: string) {
   const elements: { name: string; start: number; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+  const optionalEnd =
+    /^(?:head|body|li|dt|dd|p|rt|rp|optgroup|option|colgroup|thead|tbody|tfoot|tr|td|th)$/;
   const fieldEnd = /"(?=\s*[:,}\]])/y;
   function endsField(index: number) {
     if (!structured || text[index] !== '"') return false;
@@ -297,14 +299,27 @@ function htmlBoundaries(text: string) {
     if (pending.length && /[\s"]/.test(text.slice(match.index, end))) finishStandalone();
     if (comment) continue;
     if (match[1]) {
-      // Only a matched element establishes a text boundary. A tag-like
-      // segment in an earlier URL must not truncate later candidates.
-      if (previous?.name === name) {
-        complete.add(previous.start);
-        boundaries.set(previous.end, previous.start);
-        for (const child of previous.children) boundaries.set(child, previous.end);
-        elements.pop();
+      // A container can close children with optional end tags, such
+      // as <ul><li>one<li>two</ul>. Consume each stack entry once,
+      // but only trust the boundaries of a matched container.
+      let parent = elements.length - 1;
+      while (
+        parent >= 0 &&
+        elements[parent].name !== name &&
+        optionalEnd.test(elements[parent].name)
+      )
+        parent--;
+      if (elements[parent]?.name !== name) {
+        elements.length = parent + 1;
+        continue;
       }
+      for (let index = parent; index < elements.length; index++) {
+        const element = elements[index];
+        complete.add(element.start);
+        boundaries.set(element.end, element.start);
+        for (const child of element.children) boundaries.set(child, element.end);
+      }
+      elements.length = parent;
       continue;
     }
     // Void elements have no closing tag. Other standalone tags need a
