@@ -1076,7 +1076,7 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each(['merge', 'replace'])(
+    it.each(['merge', 'replace', 'stage cache'])(
       'clears absent stage fields before an in-place setter recomputes a cached decision (%s)',
       async (kind) => {
         class Result {
@@ -1086,6 +1086,16 @@ describe('GuardrailsBaseClient helpers', () => {
             return this.#details;
           }
           set info(next) {
+            if (kind === 'stage cache') {
+              if (this.#details.stage_name === next.stage_name) return;
+              if (this.#details.stage_name) this.#blocked = true;
+              for (const key of Object.keys(this.#details)) {
+                if (!(key in next)) delete this.#details[key];
+              }
+              Object.assign(this.#details, next);
+              if (next.stage_name === 'pre_flight') this.#blocked = false;
+              return;
+            }
             if (this.#details.guardrail_name === next.guardrail_name) return;
             if (kind === 'replace') {
               for (const key of Object.keys(this.#details)) {
@@ -1120,6 +1130,46 @@ describe('GuardrailsBaseClient helpers', () => {
         }
       }
     );
+
+    it('reverses an in-place stage change before restoring a cached negative', async () => {
+      const blocked = new WeakSet<object>();
+      class Result {
+        #blocked = false;
+        details: GuardrailResult['info'] = {};
+        cached?: boolean = false;
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          if (this.details.stage_name === next.stage_name) return;
+          this.details.stage_name = next.stage_name;
+          const flagged = next.stage_name === 'input' && blocked.has(this);
+          if (flagged !== this.#blocked) {
+            this.#blocked = flagged;
+            delete this.cached;
+          }
+        }
+        get tripwireTriggered() {
+          return this.cached ?? this.#blocked;
+        }
+      }
+      const result = new Result();
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        blocked.add(result);
+        for (const text of ['first', 'second']) {
+          await expect(prepareRequest(client, text, false, undefined)).rejects.toBeInstanceOf(
+            GuardrailTripwireTriggered
+          );
+          expect(result.details).toEqual({});
+          expect(result.cached).toBe(false);
+        }
+        blocked.delete(result);
+        await prepareRequest(client, 'safe', false, undefined);
+      }
+    });
 
     it('retains private metadata getters when undoing an in-place stage assignment', async () => {
       class Details {

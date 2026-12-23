@@ -172,10 +172,26 @@ function withStageSetter(
       // without changing a single descriptor on the metadata object.
       const assigned = captured?.assigned;
       if (assigned ? assigned === info : changed()) {
-        // Remove newly added fields before the setter recalculates its
-        // decision. A missing field can differ from an explicit undefined.
-        removeAddedFields(info, metadata);
+        // Reverse while the setter can still see which stage it is leaving.
+        // Replacement semantics require absent keys to stay absent.
         source.info = previous;
+        // A merge setter may leave SDK fields in place. In that case
+        // repeat the transition with explicit clears for those fields so
+        // the setter recomputes private state using the original values.
+        const retained = Object.keys(stage).filter(
+          (key) =>
+            !(key in values) && Object.getOwnPropertyDescriptor(info, key)?.value !== undefined
+        );
+        // Never replay a rejected stage assignment.
+        if (captured && retained.length) {
+          const clear = Object.fromEntries(retained.map((key) => [key, undefined]));
+          const reset = withGuardrailFields(previous, {}, clear, true);
+          try {
+            source.info = next;
+          } finally {
+            source.info = reset;
+          }
+        }
       } else {
         source.info = info;
       }
@@ -200,16 +216,12 @@ function withStageSetter(
   }
 }
 
-function removeAddedFields(record: object, original: PropertyDescriptorMap) {
+function restoreFields(record: object, original: PropertyDescriptorMap) {
   for (const key of Reflect.ownKeys(record)) {
     if (!Object.getOwnPropertyDescriptor(original, key) && !Reflect.deleteProperty(record, key)) {
       throw new TypeError('Cannot restore guardrail field');
     }
   }
-}
-
-function restoreFields(record: object, original: PropertyDescriptorMap) {
-  removeAddedFields(record, original);
   Object.defineProperties(record, original);
 }
 
