@@ -5,7 +5,6 @@
  * It supports batch processing, error handling, and progress reporting for large-scale evaluation workflows.
  */
 
-import { types } from 'node:util';
 import { GuardrailExecutionError } from '../../exceptions';
 import type { ConfiguredGuardrail } from '../../runtime';
 import type {
@@ -14,7 +13,11 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
-import { readGuardrailSerializer, withGuardrailFields } from '../../utils/guardrail-result';
+import {
+  readGuardrailSerializer,
+  withGuardrailAnnotation,
+  withGuardrailFields,
+} from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -26,17 +29,6 @@ function requireDecision(result: GuardrailResult): GuardrailResult {
     throw new Error('Missing guardrail decision');
   }
   return { tripwireTriggered, info: result.info };
-}
-
-// Fill missing or undefined data on our copy, even when the source is frozen.
-// An accessor or proxy may intentionally hide the role or the raw message.
-function needsTurnDefault(info: object, key: string): boolean {
-  for (let owner: object | null = info; owner; owner = Object.getPrototypeOf(owner)) {
-    if (types.isProxy(owner)) return false;
-    const field = Object.getOwnPropertyDescriptor(owner, key);
-    if (field) return 'value' in field && field.value === undefined;
-  }
-  return true;
 }
 
 /**
@@ -311,36 +303,22 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    const info = result.info ?? {};
-    const annotations: GuardrailResult['info'] = { turn_index: turnIndex };
-    if (message) {
-      if (message.role && needsTurnDefault(info, 'trigger_role')) {
-        annotations.trigger_role = message.role;
-      }
-      if (needsTurnDefault(info, 'trigger_message')) annotations.trigger_message = message;
-    }
-    // Read scores and redactions in the context of this turn.
-    let annotated = withGuardrailFields(info, {}, annotations);
-    // Only fill an explicit, empty role slot. A proxy may hide the role
-    // entirely or use an inherited accessor to implement redaction.
+    let annotated = withGuardrailAnnotation(result.info ?? {}, 'turn_index', turnIndex);
     let role = annotated.trigger_role;
     if (message?.role && role === undefined) {
-      if (types.isProxy(info)) {
-        const field = Object.getOwnPropertyDescriptor(info, 'trigger_role');
-        if (field && 'value' in field && field.value === undefined) {
-          annotated = withGuardrailFields(annotated, { trigger_role: message.role });
-          role = message.role;
-        }
-      } else {
-        // Let a role setter initialize redaction on the copy. Getter-only
-        // fields remain untouched.
-        if (Reflect.set(annotated, 'trigger_role', message.role)) role = annotated.trigger_role;
-      }
+      annotated = withGuardrailAnnotation(annotated, 'trigger_role', message.role);
+      role = annotated.trigger_role;
+    }
+    let trigger = annotated.trigger_message;
+    if (message && trigger === undefined) {
+      annotated = withGuardrailAnnotation(annotated, 'trigger_message', message);
+      trigger = annotated.trigger_message;
     }
     result.info = withGuardrailFields(annotated, {
+      turn_index: annotated.turn_index,
       toJSON: readGuardrailSerializer(annotated),
       trigger_role: role,
-      trigger_message: annotated.trigger_message,
+      trigger_message: trigger,
       confidence: annotated.confidence,
     });
   }

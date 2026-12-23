@@ -81,7 +81,7 @@ export function snapshotStageResult(
       else if (!(key in stage)) values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
-  const result = withGuardrailFields(source, { info: withGuardrailFields(info, values, stage) });
+  const result = withGuardrailAnnotation(source, 'info', withGuardrailFields(info, values, stage));
 
   // Read status and decision independently. A faulty getter must not discard
   // a known failure or tripwire, or expose private diagnostics in the logs.
@@ -140,6 +140,39 @@ export function snapshotStageResult(
     explicitMasks.set(snapshot.info, masks);
   }
   return snapshot;
+}
+
+/** Apply SDK annotations in order. A setter can initialize other fields
+ * used by decisions and redactions, so run it on a separate receiver. */
+export function withGuardrailAnnotation<T extends object>(
+  source: T,
+  key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
+  value: unknown
+): T {
+  const optional = key === 'trigger_role' || key === 'trigger_message';
+  for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
+    if (types.isProxy(owner)) {
+      // Do not inject a raw message or an undeclared role into a proxy.
+      if (key === 'trigger_message') return source;
+      if (key === 'trigger_role') {
+        const slot = Object.getOwnPropertyDescriptor(owner, key);
+        if (!slot || !('value' in slot) || slot.value !== undefined) return source;
+      }
+      break;
+    }
+    const field = Object.getOwnPropertyDescriptor(owner, key);
+    if (!field) continue;
+    if (field.set) {
+      const copy = withGuardrailFields(source, {});
+      field.set.call(copy, value);
+      return copy;
+    }
+    if (optional && !('value' in field)) return source;
+    break;
+  }
+  return key === 'info'
+    ? withGuardrailFields(source, { info: value })
+    : withGuardrailFields(source, {}, { [key]: value });
 }
 
 /**

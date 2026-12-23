@@ -292,6 +292,27 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info).toEqual({});
     });
 
+    it('applies stage annotations through a custom info setter on the copy', async () => {
+      const result = {
+        details: { flagged: true } as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(value) {
+          this.details = value;
+        },
+        get tripwireTriggered() {
+          return this.details.stage_name === 'output' && this.details.flagged === true;
+        },
+      };
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      expect(result.details).toEqual({ flagged: true });
+    });
+
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
         get tripwireTriggered() {
