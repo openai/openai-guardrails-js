@@ -13,11 +13,7 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
-import {
-  snapshotGuardrailFields,
-  withGuardrailAnnotation,
-  withTurnReceiver,
-} from '../../utils/guardrail-result';
+import { snapshotGuardrailFields, withTurnReceiver } from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -303,28 +299,24 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    const source = result.info ?? {};
-    let annotated = withGuardrailAnnotation(source, 'turn_index', turnIndex);
-    if (
-      message?.role &&
-      withTurnReceiver(source, annotated, (fields) => fields.trigger_role) === undefined
-    ) {
-      annotated = withGuardrailAnnotation(annotated, 'trigger_role', message.role);
-    }
-    let trigger = withTurnReceiver(source, annotated, (fields) => fields.trigger_message);
-    if (message && trigger === undefined) {
-      annotated = withGuardrailAnnotation(annotated, 'trigger_message', message);
-      trigger = withTurnReceiver(source, annotated, (fields) => fields.trigger_message);
-    }
-    result.info = withTurnReceiver(source, annotated, (fields) =>
-      snapshotGuardrailFields(fields, {
+    result.info = withTurnReceiver(result.info ?? {}, (source, set) => {
+      let fields = set(source, 'turn_index', turnIndex);
+      if (message?.role && fields.trigger_role === undefined) {
+        fields = set(fields, 'trigger_role', message.role);
+      }
+      let trigger = fields.trigger_message;
+      if (message && trigger === undefined) {
+        fields = set(fields, 'trigger_message', message);
+        trigger = fields.trigger_message;
+      }
+      return snapshotGuardrailFields(fields, {
         turn_index: fields.turn_index,
         // The message setter may have changed the role to restrict disclosure.
         trigger_role: fields.trigger_role,
         trigger_message: trigger,
         confidence: fields.confidence,
-      })
-    );
+      });
+    });
   }
 
   private createConversationContext(

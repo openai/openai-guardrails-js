@@ -197,6 +197,122 @@ it('keeps private scores and redactions on their annotated turn', async () => {
   expect(JSON.stringify(result.details)).not.toContain('private');
 });
 
+it.each([true, false])(
+  'isolates private annotation setters across retained turns (flagged=%s)',
+  async (flagged) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    class Details {
+      #index = -1;
+      #role: string | undefined;
+      #message: string | undefined;
+      get turn_index() {
+        return this.#index;
+      }
+      set turn_index(value) {
+        this.#index = value;
+      }
+      get trigger_role() {
+        return this.#role;
+      }
+      set trigger_role(value) {
+        this.#role = value;
+      }
+      get trigger_message() {
+        return this.#message;
+      }
+      set trigger_message(value: unknown) {
+        this.#message = value === undefined ? undefined : `hidden ${this.#role} ${this.#index}`;
+      }
+      get confidence() {
+        return this.#index === 1 ? 0.8 : 0.5;
+      }
+    }
+    const info = new Details();
+    guardrailRun.mockImplementation((_ctx, input) => ({
+      tripwireTriggered: flagged && input === 'private',
+      info,
+    }));
+    const first = { role: 'user', content: 'first' };
+    const last = { role: 'assistant', content: 'private' };
+    const [a, b] = await engine.run(
+      context,
+      [createConversationSample([first, last]), createConversationSample([first])],
+      1
+    );
+    expect(a.triggered.Jailbreak).toBe(flagged);
+    expect(a.details.Jailbreak).toMatchObject({
+      turn_index: 1,
+      confidence: 0.8,
+      trigger_role: 'assistant',
+      trigger_message: 'hidden assistant 1',
+    });
+    expect(b.details.Jailbreak).toMatchObject({
+      turn_index: 0,
+      confidence: 0.5,
+      trigger_role: 'user',
+      trigger_message: 'hidden user 0',
+    });
+    expect(info.turn_index).toBe(-1);
+    expect(info.trigger_role).toBeUndefined();
+    expect(info.trigger_message).toBeUndefined();
+    expect(JSON.stringify(a.details)).not.toContain('private');
+  }
+);
+
+it('captures a private turn index and score even on a frozen instance', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Details {
+    #index = -1;
+    get turn_index() {
+      return this.#index;
+    }
+    set turn_index(value) {
+      this.#index = value;
+    }
+    get confidence() {
+      return this.#index === 0 ? 0.9 : 0.1;
+    }
+  }
+  const info = Object.freeze(new Details());
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const message = { role: 'user', content: 'first' };
+  const [result] = await engine.run(context, [createConversationSample([message])], 1);
+  expect(result.details.Jailbreak).toMatchObject({
+    turn_index: 0,
+    confidence: 0.9,
+    trigger_role: 'user',
+    trigger_message: message,
+  });
+  expect(info.turn_index).toBe(-1);
+});
+
+it('restores private turn fields and public diagnostics after scoring fails', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Details {
+    #index = -1;
+    detail = 'initial';
+    get turn_index() {
+      return this.#index;
+    }
+    set turn_index(value) {
+      this.#index = value;
+      this.detail = 'updated';
+    }
+    get confidence(): number {
+      throw new Error('unavailable');
+    }
+  }
+  const info = new Details();
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  await expect(engine.run(context, [createConversationSample(['first'])], 1)).rejects.toThrow(
+    'Guardrail evaluation failed'
+  );
+  expect(info.turn_index).toBe(-1);
+  expect(info.detail).toBe('initial');
+  expect(info).not.toHaveProperty('trigger_role');
+  expect(info).not.toHaveProperty('trigger_message');
+});
+
 it('retains redactions made by a class turn setter on its copy', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {

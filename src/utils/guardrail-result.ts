@@ -177,41 +177,69 @@ function classReceiver(source: object): boolean {
   return !!prototype && prototype !== Object.prototype;
 }
 
-// Class getters can use private fields as well as the SDK's turn annotations.
-// Only overlay ordinary data fields. Custom setters and immutable slots
-// require the independent receiver used for annotation.
-export function withTurnReceiver<T>(
-  source: GuardrailResult['info'],
-  annotated: GuardrailResult['info'],
-  read: (fields: GuardrailResult['info']) => T
-): T {
-  if (!classReceiver(source)) return read(annotated);
-  const keys = ['turn_index', 'trigger_role', 'trigger_message'];
+type TurnInfo = GuardrailResult['info'];
+type TurnField = 'turn_index' | 'trigger_role' | 'trigger_message';
+type SetTurnField = (info: TurnInfo, key: TurnField, value: unknown) => TurnInfo;
+
+// Keep setters on the copy where possible. Class accessors that require
+// private state need the actual receiver during the synchronous snapshot.
+export function withTurnReceiver(
+  source: TurnInfo,
+  annotate: (info: TurnInfo, set: SetTurnField) => TurnInfo
+): TurnInfo {
+  if (!classReceiver(source)) return annotate(source, withGuardrailAnnotation);
+  const keys: TurnField[] = ['turn_index', 'trigger_role', 'trigger_message'];
+  const fields = new Map<TurnField, PropertyDescriptor>();
   for (const owner of recordOwners(source)) {
-    if (
-      types.isProxy(owner) ||
-      keys.some((key) => Object.getOwnPropertyDescriptor(owner, key)?.set)
-    ) {
-      return read(annotated);
+    if (types.isProxy(owner)) return annotate(source, withGuardrailAnnotation);
+    for (const key of keys) {
+      const field = Object.getOwnPropertyDescriptor(owner, key);
+      if (field && !fields.has(key)) fields.set(key, field);
     }
   }
-  const restore = new Map<string, PropertyDescriptor | undefined>();
-  try {
-    for (const key of keys) {
-      const field = Object.getOwnPropertyDescriptor(annotated, key);
-      if (!field) continue;
-      const current = Object.getOwnPropertyDescriptor(source, key);
-      if (!('value' in field) || (current ? !current.writable : !Object.isExtensible(source))) {
-        return read(annotated);
-      }
-      restore.set(key, current);
-      Object.defineProperty(source, key, current ? { value: field.value } : field);
+  if (!Object.isExtensible(source) || keys.some((key) => fields.get(key)?.set)) {
+    try {
+      return annotate(source, withGuardrailAnnotation);
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
     }
-    return read(source);
+  }
+
+  const original = Object.getOwnPropertyDescriptors(source);
+  const restore: (() => void)[] = [];
+  const defaults: TurnInfo = {};
+  try {
+    const snapshot = annotate(source, (_, key, value) => {
+      const field = fields.get(key);
+      if (field?.set) {
+        const setter = field.set;
+        if (field.get) {
+          const previous = source[key];
+          restore.push(() => setter.call(source, previous));
+        }
+        setter.call(source, value);
+      } else if (key === 'turn_index' || !field?.get) {
+        const slot = original[key]
+          ? { value }
+          : { value, writable: true, enumerable: true, configurable: true };
+        if (!Reflect.defineProperty(source, key, slot)) {
+          // Private setters can still work on frozen instances. Supply
+          // missing ordinary fields on the snapshot in that case.
+          defaults[key] = value;
+        }
+      }
+      return source;
+    });
+    return Object.keys(defaults).length ? withGuardrailFields(snapshot, {}, defaults) : snapshot;
   } finally {
-    for (const [key, field] of restore) {
-      if (field) Object.defineProperty(source, key, field);
-      else Reflect.deleteProperty(source, key);
+    try {
+      for (const reset of restore.reverse()) reset();
+    } finally {
+      // Setters may also have updated ordinary backing fields.
+      for (const key of Reflect.ownKeys(source)) {
+        if (!Object.getOwnPropertyDescriptor(original, key)) Reflect.deleteProperty(source, key);
+      }
+      Object.defineProperties(source, original);
     }
   }
 }
@@ -397,7 +425,7 @@ export function snapshotStageResult(
 
 /** Apply SDK annotations in order. A setter can initialize other fields
  * used by decisions and redactions, so run it on a separate receiver. */
-export function withGuardrailAnnotation<T extends object>(
+function withGuardrailAnnotation<T extends object>(
   source: T,
   key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
   value: unknown

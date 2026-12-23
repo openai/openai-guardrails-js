@@ -2,7 +2,9 @@
 "@openai/guardrails": patch
 ---
 
-Chat Completions and Responses now keep each custom guardrail decision separate when a check reuses or freezes its result. Incremental evaluations also add turn details without modifying the check's metadata. For proxy metadata, supply the trigger role and message explicitly if needed. Evaluations avoid injecting raw messages or undeclared roles into proxies. Return plain data from custom checks. If a serializer relies on private class fields, bind it to a fresh instance for each result.
+Chat Completions and Responses now keep each custom guardrail decision separate when a check reuses or freezes its result. Incremental evaluations capture turn details separately. Return plain data from custom checks. If a serializer relies on private class fields, bind it to a fresh instance for each result.
+
+For evaluation metadata with private fields, use reversible setters with matching getters. The SDK can call setters on the original instance and restore readable values after capturing the turn. Return a fresh instance if a setter is write-only or has other side effects. For proxy metadata, supply the trigger role and message explicitly if needed. Evaluations avoid injecting raw messages or undeclared roles into proxies.
 
 For class-based decision getters that use private fields, make `info` a writable data property on the instance. The SDK restores the original field after each synchronous read. If the stage setter rejects the copy or the decision getter throws, the SDK stops the request or withholds the output even with `raiseGuardrailErrors: false`. Explicit tripwire suppression in reporting mode still returns the failure and applies readable masks.
 
