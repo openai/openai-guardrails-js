@@ -246,8 +246,7 @@ export abstract class GuardrailsBaseClient {
       recoveredTextOnly !== undefined &&
       (!maskedTextOverride || primary(normalizePii(data), data).length)
     ) {
-      const normalized = normalizePii(recoveredTextOnly);
-      return maskPii(recoveredTextOnly, normalized, findMatches(normalized, recoveredTextOnly));
+      return combineTextMask(data, recoveredTextOnly, findMatches);
     }
     maskedTextOverride ||= fallbackText;
     const originalStringData = typeof data === 'string' ? data : undefined;
@@ -657,6 +656,44 @@ export function snapshotInput(input: string | Message[]): string | Message[] {
 
 function hasLiteralMasks(detected: object): boolean {
   return Object.values(detected).some((values) => values.length > 0);
+}
+
+// A text-only edit can remove part of a sensitive value, preventing a
+// literal match on the result. Only combine masks when each original match
+// still lies in an unchanged prefix or suffix and is covered at that offset.
+function combineTextMask(
+  original: string,
+  replacement: string,
+  match: ReturnType<typeof piiMatcher>
+): string {
+  const before = normalizePii(original);
+  const after = normalizePii(replacement);
+  const spans = match(after, replacement);
+  const protectedSpans = match(before, original);
+  if (protectedSpans.length) {
+    const limit = Math.min(before.length, after.length);
+    let prefix = 0;
+    while (prefix < limit && before[prefix] === after[prefix]) prefix++;
+    let suffix = 0;
+    while (
+      suffix < limit - prefix &&
+      before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+    )
+      suffix++;
+    const coverage = new Set(spans.map(({ start, end }) => `${start}:${end}`));
+    for (const { start, end } of protectedSpans) {
+      const offset = end <= prefix ? 0 : after.length - before.length;
+      if (
+        (end > prefix && start < before.length - suffix) ||
+        !coverage.has(`${start + offset}:${end + offset}`)
+      ) {
+        throw new GuardrailExecutionError(
+          'Cannot combine a text replacement with an overlapping PII mask'
+        );
+      }
+    }
+  }
+  return maskPii(replacement, after, spans);
 }
 
 /** Prepare the exact request and history used by both guarded create methods. */

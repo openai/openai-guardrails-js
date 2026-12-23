@@ -13,7 +13,8 @@ import {
   prepareRequest,
   type StageGuardrails,
 } from '../../base-client';
-import { GuardrailTripwireTriggered } from '../../exceptions';
+import { PIIConfig, PIIEntity, pii } from '../../checks/pii';
+import { GuardrailExecutionError, GuardrailTripwireTriggered } from '../../exceptions';
 import type {
   GuardrailLLMContext,
   GuardrailResult,
@@ -723,16 +724,17 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each([false, true])(
-      'applies a frozen text-only mask to its own turn (literal=%s)',
-      async (literal) => {
+    it.each(['alone', 'literal', 'omitted'])(
+      'applies a frozen text-only mask to its own turn (%s)',
+      async (kind) => {
+        const literal = kind === 'literal';
         const input = 'token sample';
         const checks = [
           createGuardrail('Text', (_ctx, text) =>
             Object.freeze({
               tripwireTriggered: false,
               info: {
-                detected_entities: {},
+                ...(kind === 'omitted' ? {} : { detected_entities: {} }),
                 checked_text: String(text).replace('token', '<MASKED>'),
               },
             })
@@ -780,6 +782,36 @@ describe('GuardrailsBaseClient helpers', () => {
         ).rejects.toThrow('multiple text parts');
         const other: Message[] = [{ role: 'user', content: 'next' }];
         expect(client.applyPreflightModifications(other, single.preflightResults)).toEqual(other);
+      }
+    );
+
+    it.each([true, false])(
+      'stops when a replacement changes a PII mask (strict=%s)',
+      async (strict) => {
+        const email = 'alice+tag@example.org';
+        const text = `Contact ${email}`;
+        const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], block: false });
+        const checks = [
+          createGuardrail('Contains PII', (_ctx, input) => pii({}, input, config)),
+          createGuardrail('Custom', (_ctx, input) =>
+            Object.freeze({
+              tripwireTriggered: false,
+              info: { detected_entities: {}, checked_text: input.replace('+tag', '') },
+            })
+          ),
+        ] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        client.raiseGuardrailErrors = strict;
+        const inputs: (string | Message[])[] = [
+          text,
+          [{ role: 'user', content: text }],
+          [{ role: 'user', content: [{ type: 'input_text', text }] }],
+        ];
+        for (const input of inputs) {
+          await expect(prepareRequest(client, input, false, undefined)).rejects.toBeInstanceOf(
+            GuardrailExecutionError
+          );
+        }
       }
     );
 

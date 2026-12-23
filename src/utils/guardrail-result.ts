@@ -218,6 +218,16 @@ export function snapshotStageResult(
     sanitize = true;
     if (!executionFailed) originalException ??= metadataFailure;
   }
+  // Read-only records used to fail before dispatch. A custom check may
+  // provide only checked_text. Treat that as a mask with no literal spans.
+  if (
+    preflight &&
+    mode === 'readonly' &&
+    typeof effective.checked_text === 'string' &&
+    effective.detected_entities === undefined
+  ) {
+    effective = withGuardrailFields(effective, { detected_entities: {} });
+  }
   // If another diagnostic failed, still mask successfully detected text
   // in reporting mode. Keep those inputs out of serialized failures.
   if (sanitize && preflight) {
