@@ -255,7 +255,10 @@ function htmlBoundaries(text: string) {
     }
     boundaries.set(end, match.index);
     // A slash before '>' may be part of an unquoted URL attribute.
-    if (!voidTag.test(name)) elements.push({ name, end, children: [] });
+    const selfClosing =
+      text[end - 1] === '/' &&
+      (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
+    if (!selfClosing && !voidTag.test(name)) elements.push({ name, end, children: [] });
   }
   return boundaries;
 }
@@ -263,30 +266,30 @@ function htmlBoundaries(text: string) {
 // Angle brackets delimit links in prose but are also legal input to the
 // WHATWG path parser. Check the uninterrupted path as well. Only call this
 // under the same overlap budget as other full-token interpretations.
-function anglePathEnd(
+function scanAnglePath(
   text: string,
   start: number,
   host: number,
   end: number,
   boundaries: Map<number, number>,
   inLabel: boolean
-): number {
-  if (text[end] !== '<' && text[end] !== '>') return end;
-  if (!/[\\/]/.test(text.slice(host, end))) return end;
+) {
+  if (text[end] !== '<' && text[end] !== '>') return undefined;
+  if (!/[\\/]/.test(text.slice(host, end))) return undefined;
   // A closing angle wrapper and the start of another Markdown label
   // separate links. Complete Markdown destinations have their own bounds.
   if (
     text[end] === '>' &&
     (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
   )
-    return end;
+    return undefined;
   // Reuse the same matching wrappers for the complete path, including
   // parentheses, single quotes and bracketed hosts.
   return scanUrlBody(text, start, host, {
     kind: 'url',
     inLabel,
     angleBoundaries: boundaries,
-  }).tokenEnd;
+  });
 }
 
 // A Markdown destination can cross text delimiters such as '>' or '"'.
@@ -595,10 +598,11 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? anglePathEnd(text, start, end, tokenEnd, boundaries, inLabel)
-          : tokenEnd;
-      if (continued > tokenEnd) detectedUrls.push(text.slice(start, tokenEnd));
-      reportEnd = Math.max(continued, destinationEnd ?? 0, markdownEnd ?? 0);
+          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel)
+          : undefined;
+      if (continued && continued.tokenEnd > tokenEnd)
+        detectedUrls.push(text.slice(start, tokenEnd));
+      reportEnd = Math.max(continued?.tokenEnd ?? tokenEnd, destinationEnd ?? 0, markdownEnd ?? 0);
       end = split ?? tokenEnd;
       if (checkFull && reportEnd > end) {
         // A later mail field can change the host or canonical path. Check
@@ -606,7 +610,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         if (context.resume !== undefined && context.resume < tokenEnd) {
           detectedUrls.push(text.slice(start, context.resume));
         }
-        const adjacentEnd = body.adjacentEnds[0];
+        const adjacentEnd = body.adjacentEnds[0] ?? continued?.adjacentEnds[0];
         const full = text.slice(start, reportEnd);
         overlapping.push({
           end: reportEnd,
@@ -816,7 +820,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
         const continued =
           checkFull && destinationEnd === undefined
-            ? anglePathEnd(
+            ? scanAnglePath(
                 text,
                 candidate.index,
                 hostEnd,
@@ -824,11 +828,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
                 boundaries,
                 bareLabel(candidate.index)
               )
-            : reportEnd;
-        if (continued > reportEnd) {
-          const full = text.slice(candidate.index, continued);
+            : undefined;
+        if (continued && continued.tokenEnd > reportEnd) {
+          const first = continued.adjacentEnds[0];
+          if (first > reportEnd) detectedUrls.push(text.slice(candidate.index, first));
+          const full = text.slice(candidate.index, continued.tokenEnd);
           detectedUrls.push(full);
-          bareOverlaps.push({ end: continued, target: full });
+          bareOverlaps.push({ end: continued.tokenEnd, target: full });
         } else if (checkFull && reportEnd > pattern.lastIndex) {
           bareOverlaps.push({ end: reportEnd, target });
         }

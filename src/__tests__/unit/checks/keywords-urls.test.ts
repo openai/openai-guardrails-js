@@ -1028,6 +1028,17 @@ describe('urls guardrail', () => {
         const wrapped = `${host}/docs/x>y/../..`;
         expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
       }
+      const first = `${host}/docs/x>y/../..`;
+      for (const next of [
+        'https://example.test/docs',
+        '//example.test/docs',
+        'example.test/docs',
+      ]) {
+        const adjacent = `${first},${next}`;
+        for (const message of [adjacent, JSON.stringify({ url: adjacent })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(first);
+        }
+      }
       const link = `${host}/docs/file<part`;
       expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
       for (const text of [
@@ -1037,6 +1048,7 @@ describe('urls guardrail', () => {
         `<p>See "guide" at ${host}/docs</p>`,
         JSON.stringify({ body: `<p>See "guide", visit ${host}/docs</p>` }),
         `<p><strong>Read</strong> ${host}/docs</p>`,
+        `<p><svg><path d="M0 0"/><path/></svg>${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
