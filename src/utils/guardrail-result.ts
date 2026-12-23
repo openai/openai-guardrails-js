@@ -1,6 +1,17 @@
 import { types } from 'node:util';
 import type { GuardrailResult } from '../types';
 
+// Failed checks hide recovered masks from JSON. Preserve only the original
+// field visibility for mask ordering, without retaining the source record.
+const recoveredMaskKeys = new WeakMap<object, string[]>();
+
+export function isExplicitMask(info: object, key: 'detected_entities' | 'checked_text'): boolean {
+  return (
+    recoveredMaskKeys.get(info)?.includes(key) ??
+    Object.getOwnPropertyDescriptor(info, key)?.enumerable === true
+  );
+}
+
 // Select the serializer now, but only invoke it when the caller serializes
 // the result. Never fall back to raw data if a custom selector fails.
 export function readGuardrailSerializer(source: object): unknown {
@@ -22,13 +33,23 @@ export function snapshotStageResult(
   // Preserve the old spread's one-time reads, plus preflight masks exposed
   // by a prototype. Never let a diagnostic erase a field's decision.
   const info = source.info ?? {};
-  const keys = new Set(Object.keys(info));
+  const visible = Object.keys(info);
+  const keys = new Set(visible);
   if (stage.stage_name === 'pre_flight') {
     keys.add('checked_text');
     keys.add('detected_entities');
   }
   const values: Record<string, unknown> = Object.create(null);
   if (!keys.has('toJSON')) values.toJSON = readGuardrailSerializer(info);
+  if (!keys.has('token_usage')) {
+    // Capture optional inherited usage once. Unavailable hidden diagnostics
+    // were omitted by the old spread and must not turn a check into a failure.
+    try {
+      values.token_usage = info.token_usage;
+    } catch {
+      values.token_usage = undefined;
+    }
+  }
   let metadataFailure: Error | undefined;
   for (const key of keys) {
     try {
@@ -75,6 +96,7 @@ export function snapshotStageResult(
       detected_entities: values.detected_entities,
       checked_text: values.checked_text,
     });
+    recoveredMaskKeys.set(stage, visible);
   }
   const snapshot = withGuardrailFields(
     result,

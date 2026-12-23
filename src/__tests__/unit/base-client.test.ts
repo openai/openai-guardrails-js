@@ -396,6 +396,11 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(results[0].originalException).toBe(cause);
       expect(results[0].executionFailed).toBe(true);
       expect(JSON.stringify(results)).not.toContain('private');
+      results.push({
+        tripwireTriggered: false,
+        info: { detected_entities: { NAME: ['example'] }, checked_text: 'private <NAME>' },
+      });
+      expect(client.applyPreflightModifications('private example', results)).toBe('<ID> <NAME>');
     });
 
     it('prefers explicit masked text to an earlier inherited default', async () => {
@@ -540,24 +545,28 @@ describe('GuardrailsBaseClient helpers', () => {
       if (key === 'toJSON') expect(JSON.stringify(reported)).not.toContain('private');
     });
 
-    it('keeps computed token usage separate between calls', async () => {
-      let total = 3;
-      const info = Object.freeze({
-        get token_usage() {
-          return { total_tokens: total };
-        },
-      });
-      const guard = createGuardrail('Custom', () => ({
-        tripwireTriggered: false,
-        info,
-      })) as StageGuardrails['output'][number];
-      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
-      const [first] = await client.runStageGuardrails('output', 'one');
-      total = 7;
-      const [second] = await client.runStageGuardrails('output', 'another');
-      expect(first.info.token_usage).toEqual({ total_tokens: 3 });
-      expect(second.info.token_usage).toEqual({ total_tokens: 7 });
-    });
+    it.each([true, false])(
+      'keeps computed token usage separate (inherited=%s)',
+      async (inherited) => {
+        let total = 3;
+        const usage = {
+          get token_usage() {
+            return { total_tokens: total };
+          },
+        };
+        const info = Object.freeze(inherited ? Object.create(usage) : usage);
+        const guard = createGuardrail('Custom', () => ({
+          tripwireTriggered: false,
+          info,
+        })) as StageGuardrails['output'][number];
+        client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+        const [first] = await client.runStageGuardrails('output', 'one');
+        total = 7;
+        const [second] = await client.runStageGuardrails('output', 'another');
+        expect(first.info.token_usage).toEqual({ total_tokens: 3 });
+        expect(second.info.token_usage).toEqual({ total_tokens: 7 });
+      }
+    );
 
     it('does not lose a tripwire when an inherited masking field is unavailable', async () => {
       const failure = new Error('mask unavailable');

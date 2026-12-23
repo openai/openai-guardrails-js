@@ -29,7 +29,7 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { snapshotStageResult } from './utils/guardrail-result';
+import { isExplicitMask, snapshotStageResult } from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -194,10 +194,7 @@ export abstract class GuardrailsBaseClient {
         const detected = result.info.detected_entities as Record<string, string[]>;
         // Optional prototype fields can be present without a mapping. Keep
         // rejecting malformed explicit mappings as before.
-        const explicit = Object.getOwnPropertyDescriptor(
-          result.info,
-          'detected_entities'
-        )?.enumerable;
+        const explicit = isExplicitMask(result.info, 'detected_entities');
         if (detected == null && !explicit) continue;
         const mappings = explicit ? explicitMappings : fallbackMappings;
         for (const [entityType, entities] of Object.entries(detected)) {
@@ -206,10 +203,7 @@ export abstract class GuardrailsBaseClient {
           }
         }
         if (typeof result.info.checked_text === 'string' && !maskedTextOverride) {
-          if (
-            explicit &&
-            Object.getOwnPropertyDescriptor(result.info, 'checked_text')?.enumerable
-          ) {
+          if (explicit && isExplicitMask(result.info, 'checked_text')) {
             maskedTextOverride = result.info.checked_text;
           } else if (!fallbackText) {
             fallbackText = result.info.checked_text;
