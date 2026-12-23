@@ -8,6 +8,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { AzureOpenAI, OpenAI } from 'openai';
+import { GuardrailExecutionError } from '../exceptions';
 import { defaultSpecRegistry } from '../registry';
 import {
   type GuardrailBundle,
@@ -304,6 +305,7 @@ export class GuardrailEval {
           console.warn(`Stage '${stage}' evaluation returned no results`);
         }
       } catch (error) {
+        if (error instanceof GuardrailExecutionError) throw error;
         console.error(`Failed to evaluate stage '${stage}': ${error}`);
       }
     }
@@ -591,6 +593,7 @@ export class GuardrailEval {
 
       return { results: stageResults, metrics: stageMetrics };
     } catch (error) {
+      if (error instanceof GuardrailExecutionError) throw error;
       console.error(`Failed to evaluate stage '${stage}': ${error}`);
       return null;
     }
@@ -742,6 +745,9 @@ export class GuardrailEval {
     }
     console.info(`event="benchmark_total_models" duration_ms=0 total=${this.models.length}`);
 
+    if (failedModels.length) {
+      throw new Error('Benchmark evaluation failed for one or more models');
+    }
     return { resultsByModel, metricsByModel };
   }
 

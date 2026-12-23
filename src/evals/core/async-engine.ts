@@ -5,6 +5,7 @@
  * It supports batch processing, error handling, and progress reporting for large-scale evaluation workflows.
  */
 
+import { GuardrailExecutionError } from '../../exceptions';
 import type { ConfiguredGuardrail } from '../../runtime';
 import type {
   GuardrailLLMContext,
@@ -139,49 +140,26 @@ export class AsyncRunEngine implements RunEngine {
     const triggered: Record<string, boolean> = {};
     const details: Record<string, GuardrailResult['info']> = {};
 
-    for (const { name } of this.guardrails) {
-      triggered[name] = false;
-    }
-
-    try {
-      for (const { name, guardrail, usesConversationHistory } of this.guardrails) {
-        try {
-          const result = await this.runGuardrailWithIncrementalSupport(
-            context,
-            guardrail,
-            usesConversationHistory,
-            sample.data,
-            conversation
-          );
-
-          triggered[name] = result.tripwireTriggered;
-          if (result.info) {
-            details[name] = result.info;
-          }
-        } catch (guardrailError) {
-          console.error(
-            `Error running guardrail ${name} on sample ${formatSampleId(sample.id)}:`,
-            guardrailError
-          );
-          triggered[name] = false;
-          details[name] = {
-            input_text: sample.data,
-            error:
-              guardrailError instanceof Error ? guardrailError.message : String(guardrailError),
-          };
+    for (const { name, guardrail, usesConversationHistory } of this.guardrails) {
+      try {
+        const result = await this.runGuardrailWithIncrementalSupport(
+          context,
+          guardrail,
+          usesConversationHistory,
+          sample.data,
+          conversation
+        );
+        if (result.executionFailed || typeof result.tripwireTriggered !== 'boolean') {
+          throw new Error('Missing guardrail decision');
         }
+        triggered[name] = result.tripwireTriggered;
+        if (result.info) details[name] = result.info;
+      } catch {
+        // A failed measurement cannot be scored as a negative. Keep provider
+        // responses and sample data out of the diagnostic and saved reports.
+        console.error(`Error running guardrail ${name} on sample ${formatSampleId(sample.id)}`);
+        throw new GuardrailExecutionError('Guardrail evaluation failed');
       }
-    } catch (error) {
-      console.error(`Error evaluating sample ${formatSampleId(sample.id)}:`, error);
-      return {
-        id: sample.id,
-        expectedTriggers: sample.expectedTriggers,
-        triggered,
-        details: {
-          ...details,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      };
     }
 
     return {
@@ -264,6 +242,8 @@ export class AsyncRunEngine implements RunEngine {
         payload
       );
 
+      // A later successful turn must not overwrite a failed check.
+      if (result.executionFailed || typeof result.tripwireTriggered !== 'boolean') return result;
       finalResult = result;
       this.annotateIncrementalResult(result, turnIndex, latestMessage);
 

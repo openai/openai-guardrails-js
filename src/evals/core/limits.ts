@@ -43,6 +43,17 @@ export function sampleConversation(data: string) {
   return conversation;
 }
 
+export function checkLabels(value: unknown): asserts value is Record<string, boolean> {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.values(value).some((label) => typeof label !== 'boolean')
+  ) {
+    throw new Error('Missing or invalid expectedTriggers/expected_triggers field');
+  }
+}
+
 /** Reserve the entire run before scheduling a batch, model, stage, or latency test. */
 export function prepareEvaluation(
   samples: Sample[],
@@ -57,7 +68,8 @@ export function prepareEvaluation(
   let calls = 0;
   let bytes = 0;
   return samples.map(({ id, data, expectedTriggers }, index) => {
-    const sample = { id, data, expectedTriggers };
+    checkLabels(expectedTriggers);
+    const sample = { id, data, expectedTriggers: { ...expectedTriggers } };
     const conversation = sampleConversation(data);
     // Empty histories still run once. Latency tests always run in single-pass mode.
     const turnCalls = incremental * Math.max(1, conversation.length);

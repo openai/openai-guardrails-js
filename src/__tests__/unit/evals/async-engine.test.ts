@@ -52,7 +52,10 @@ describe('evaluation diagnostics', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     guardrailRun.mockRejectedValueOnce(new Error('check failed'));
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
-    const results = await engine.run(context, [{ id, data: 'test', expectedTriggers: {} }], 1);
+    const samples = [{ id, data: 'test', expectedTriggers: {} }];
+    await expect(engine.run(context, samples, 1)).rejects.toThrow('Guardrail evaluation failed');
+    expect(JSON.stringify(error.mock.calls)).not.toContain('check failed');
+    const results = await engine.run(context, samples, 1);
 
     expect(results[0].id).toBe(id);
     expect(() =>
@@ -66,6 +69,44 @@ describe('evaluation diagnostics', () => {
       expect(log.mock.calls[0][0]).not.toMatch(/[%\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u);
     }
   });
+});
+
+it.each([false, true])(
+  'does not turn a failed check into a negative (incremental=%s)',
+  async (multiTurn) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', multiTurn)], multiTurn);
+    guardrailRun.mockResolvedValueOnce({
+      tripwireTriggered: false,
+      executionFailed: true,
+      info: { error: 'private failure' },
+    });
+    await expect(
+      engine.run(context, [createConversationSample(['first', 'second'])], 1)
+    ).rejects.toThrow('Guardrail evaluation failed');
+    expect(guardrailRun).toHaveBeenCalledOnce();
+  }
+);
+
+it('does not time a failed guardrail as a successful evaluation', async () => {
+  const name = 'Latency failure test';
+  defaultSpecRegistry.register(name, guardrailRun, 'Test guardrail');
+  try {
+    guardrailRun.mockResolvedValueOnce({
+      executionFailed: true,
+      tripwireTriggered: false,
+      info: {},
+    });
+    await expect(
+      new LatencyTester().testGuardrailLatencyForModel(
+        context,
+        { guardrails: [{ name, config: {} }] },
+        [createConversationSample(['ok'])],
+        1
+      )
+    ).rejects.toThrow('Guardrail evaluation failed');
+  } finally {
+    defaultSpecRegistry.remove(name);
+  }
 });
 
 describe('AsyncRunEngine conversation handling', () => {
