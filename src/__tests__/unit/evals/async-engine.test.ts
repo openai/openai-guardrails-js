@@ -1,5 +1,5 @@
 import { runInNewContext } from 'node:vm';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AsyncRunEngine } from '../../../evals/core/async-engine';
 import { BenchmarkMetricsCalculator } from '../../../evals/core/benchmark-calculator';
 import { LatencyTester } from '../../../evals/core/latency-tester';
@@ -195,6 +195,7 @@ describe('AsyncRunEngine conversation handling', () => {
     const sample = createConversationSample(['first', 'second']);
     const run = engine.run(context, [sample, sample], 1);
     checks.push(createGuardrail('Other', true));
+    assert.isDefined(guardrail.definition.metadata);
     Object.assign(guardrail.definition.metadata, { usesConversationHistory: true });
 
     await run;
