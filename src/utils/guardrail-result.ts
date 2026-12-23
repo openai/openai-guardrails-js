@@ -9,6 +9,23 @@ export function isExplicitMask(info: object, key: 'detected_entities' | 'checked
   return explicitMasks.get(info)?.includes(key) ?? true;
 }
 
+// Checks see trimmed message text. Restore its exact boundaries on the
+// candidate replacement before matching literals against the full content.
+export function maskForMessage(
+  result: GuardrailResult,
+  text: string,
+  content: string
+): GuardrailResult {
+  if (content === text || typeof result.info?.checked_text !== 'string') return result;
+  const replacement = result.info.checked_text;
+  const info = withGuardrailFields(result.info, {
+    checked_text: content.replace(text, () => replacement),
+  });
+  const keys = explicitMasks.get(result.info);
+  if (keys) explicitMasks.set(info, keys);
+  return withGuardrailFields(result, { info });
+}
+
 // A forwarding proxy can expose a class setter on its prototype. A proxy
 // that denies reflection can still provide a readable decision.
 function* recordOwners(source: object): Generator<object> {

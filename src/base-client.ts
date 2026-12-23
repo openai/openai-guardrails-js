@@ -29,7 +29,7 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-import { isExplicitMask, snapshotStageResult } from './utils/guardrail-result';
+import { isExplicitMask, maskForMessage, snapshotStageResult } from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -185,8 +185,8 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const explicitMappings: Record<string, string> = {};
-    const fallbackMappings: Record<string, string> = {};
+    const explicitMappings: Record<string, string> = Object.create(null);
+    const fallbackMappings: Record<string, string> = Object.create(null);
     let maskedTextOverride: string | undefined;
     let fallbackText: string | undefined;
     let recoveredTextOnly = false;
@@ -796,8 +796,11 @@ export async function prepareRequest(
       if (recovered && textOnly) {
         // Only this turn owns the checked text. Preserve the whitespace
         // trimmed by extractTextFromMessage and never replay it on other turns.
-        const masked = client.applyPreflightModifications(text, results) as string;
-        const replace = (content: string) => content.replace(text, () => masked);
+        const replace = (content: string) =>
+          client.applyPreflightModifications(
+            content,
+            results.map((result) => maskForMessage(result, text, content))
+          ) as string;
         if (typeof message.content === 'string') {
           data[index] = { ...message, content: replace(message.content) };
         } else if (Array.isArray(message.content)) {

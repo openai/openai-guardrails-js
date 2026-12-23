@@ -850,6 +850,57 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each(['string', 'text', 'input_text'])(
+      'matches literals against untrimmed %s content',
+      async (kind) => {
+        const text = ' Bob and Bob sample';
+        const message = (): Message => ({
+          role: 'user',
+          content: kind === 'string' ? text : [{ type: kind, text }],
+        });
+        let overlap = false;
+        const checks = [
+          createGuardrail('Literal', (_ctx, input) => ({
+            tripwireTriggered: false,
+            info: { detected_entities: { NAME: input.match(/ Bob/g) } },
+          })),
+          createGuardrail('Text', (_ctx, input) =>
+            Object.freeze({
+              tripwireTriggered: false,
+              info: {
+                checked_text: overlap
+                  ? input.replace('Bob', 'Bo')
+                  : input.replace('sample', '<SAMPLE>'),
+              },
+            })
+          ),
+        ] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        const { data } = await prepareRequest(client, [message()], false, undefined);
+        expect(JSON.stringify(data)).toContain('<NAME> and<NAME> <SAMPLE>');
+        overlap = true;
+        await expect(prepareRequest(client, [message()], false, undefined)).rejects.toBeInstanceOf(
+          GuardrailExecutionError
+        );
+      }
+    );
+
+    it.each([true, false])('keeps literal property names as data (frozen=%s)', async (frozen) => {
+      const result = {
+        tripwireTriggered: false,
+        info: { detected_entities: { ID: ['accountA', '__proto__'] }, checked_text: '<ID> <ID>' },
+      };
+      const check = createGuardrail('Literal', () =>
+        frozen ? Object.freeze(result) : result
+      ) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [check], input: [], output: [] });
+      const input = 'accountA __proto__';
+      expect((await prepareRequest(client, input, false, undefined)).data).toBe('<ID> <ID>');
+      expect(
+        (await prepareRequest(client, [{ role: 'user', content: input }], false, undefined)).data
+      ).toEqual([{ role: 'user', content: '<ID> <ID>' }]);
+    });
+
     it('keeps explicit outer masks when a hidden mapping matches an inner label', async () => {
       const input = 'Secret\u2066Name\u2069';
       const hidden = Object.freeze(
