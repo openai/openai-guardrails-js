@@ -665,7 +665,7 @@ describe('GuardrailsBaseClient helpers', () => {
     });
 
     it.each(['frozen', 'proxy', 'failed', 'unchanged'])(
-      'keeps valid masks ahead of %s results',
+      'keeps valid masks and rejects an unverifiable overlap with %s results',
       async (kind) => {
         const input = 'private example';
         const first = {
@@ -695,7 +695,17 @@ describe('GuardrailsBaseClient helpers', () => {
           false,
           false
         );
-        expect(client.applyPreflightModifications(input, results)).toBe('<masked>');
+        if (kind === 'unchanged') {
+          expect(client.applyPreflightModifications(input, results)).toBe('<masked>');
+        } else {
+          // A replacement that removes the matched literal could also
+          // retain part of it. Require evidence of the complete redaction.
+          expect(() => client.applyPreflightModifications(input, results)).toThrow(
+            GuardrailExecutionError
+          );
+          results[1].info.checked_text = 'private <NAME>';
+          expect(client.applyPreflightModifications(input, results)).toBe('private <NAME>');
+        }
       }
     );
 
@@ -785,32 +795,57 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each([true, false])(
-      'stops when a replacement changes a PII mask (strict=%s)',
-      async (strict) => {
+    it.each(['literal', 'text'])(
+      'stops when a replacement changes a PII mask (frozen=%s)',
+      async (frozen) => {
         const email = 'alice+tag@example.org';
         const text = `Contact ${email}`;
         const config = PIIConfig.parse({ entities: [PIIEntity.EMAIL_ADDRESS], block: false });
         const checks = [
-          createGuardrail('Contains PII', (_ctx, input) => pii({}, input, config)),
-          createGuardrail('Custom', (_ctx, input) =>
-            Object.freeze({
+          createGuardrail('Contains PII', async (_ctx, input) => {
+            const result = await pii({}, input, config);
+            return frozen === 'literal' ? Object.freeze(result) : result;
+          }),
+          createGuardrail('Custom', (_ctx, input) => {
+            const result = {
               tripwireTriggered: false,
               info: { detected_entities: {}, checked_text: input.replace('+tag', '') },
-            })
-          ),
+            };
+            return frozen === 'text' ? Object.freeze(result) : result;
+          }),
         ] as StageGuardrails['pre_flight'];
         client.setGuardrails({ pre_flight: checks, input: [], output: [] });
-        client.raiseGuardrailErrors = strict;
         const inputs: (string | Message[])[] = [
           text,
           [{ role: 'user', content: text }],
           [{ role: 'user', content: [{ type: 'input_text', text }] }],
         ];
-        for (const input of inputs) {
-          await expect(prepareRequest(client, input, false, undefined)).rejects.toBeInstanceOf(
-            GuardrailExecutionError
-          );
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
+          for (const input of inputs) {
+            await expect(prepareRequest(client, input, false, undefined)).rejects.toBeInstanceOf(
+              GuardrailExecutionError
+            );
+          }
+        }
+      }
+    );
+
+    it.each([false, true])(
+      'combines frozen text replacements only when they agree (same=%s)',
+      async (same) => {
+        const input = 'alpha beta';
+        const checks = ['<KEY> beta', same ? '<KEY> beta' : 'alpha <ID>'].map((checked_text, i) =>
+          createGuardrail(String(i), () =>
+            Object.freeze({ tripwireTriggered: false, info: { checked_text } })
+          )
+        ) as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        const inputs: (string | Message[])[] = [input, [{ role: 'user', content: input }]];
+        for (const data of inputs) {
+          const request = prepareRequest(client, data, false, undefined);
+          if (same) expect(JSON.stringify((await request).data)).toContain('<KEY> beta');
+          else await expect(request).rejects.toBeInstanceOf(GuardrailExecutionError);
         }
       }
     );

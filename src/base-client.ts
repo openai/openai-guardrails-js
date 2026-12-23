@@ -189,7 +189,8 @@ export abstract class GuardrailsBaseClient {
     const fallbackMappings: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
     let fallbackText: string | undefined;
-    let recoveredTextOnly: string | undefined;
+    let recoveredTextOnly = false;
+    const replacements = new Set<string>();
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
@@ -205,11 +206,13 @@ export abstract class GuardrailsBaseClient {
         }
         const checkedText = result.info.checked_text;
         if (typeof checkedText === 'string' && checkedText !== data) {
+          const textOnly = !hasLiteralMasks(detected);
+          if (textOnly) replacements.add(checkedText);
           if (explicit && isExplicitMask(result.info, 'checked_text')) {
             maskedTextOverride ||= checkedText;
           } else {
             fallbackText ||= checkedText;
-            if (!hasLiteralMasks(detected)) recoveredTextOnly ??= checkedText;
+            recoveredTextOnly ||= textOnly;
           }
         }
       }
@@ -225,15 +228,6 @@ export abstract class GuardrailsBaseClient {
 
     const primary = piiMatcher(explicitMappings);
     const extra = extraKeys.length ? piiMatcher(fallbackMappings) : undefined;
-    if (
-      extra &&
-      typeof data === 'string' &&
-      maskedTextOverride &&
-      !primary(normalizePii(data), data).length
-    ) {
-      const normalized = normalizePii(maskedTextOverride);
-      return maskPii(maskedTextOverride, normalized, extra(normalized, maskedTextOverride));
-    }
     // Match each group independently so a newly recognized mapping cannot
     // make an existing match look like a label. Resolve overlaps at render time.
     const findMatches: typeof primary = extra
@@ -241,12 +235,16 @@ export abstract class GuardrailsBaseClient {
       : primary;
     // A recovered text-only mask has no literal spans to combine. Apply
     // disjoint literal masks to its text, retaining legacy override priority.
-    if (
-      typeof data === 'string' &&
-      recoveredTextOnly !== undefined &&
-      (!maskedTextOverride || primary(normalizePii(data), data).length)
-    ) {
-      return combineTextMask(data, recoveredTextOnly, findMatches);
+    if (typeof data === 'string' && (recoveredTextOnly || extra)) {
+      if (maskedTextOverride && !primary(normalizePii(data), data).length) {
+        replacements.add(maskedTextOverride);
+      }
+      if (replacements.size > 1) {
+        throw new GuardrailExecutionError('Conflicting preflight text replacements');
+      }
+      for (const replacement of replacements) {
+        return combineTextMask(data, replacement, findMatches);
+      }
     }
     maskedTextOverride ||= fallbackText;
     const originalStringData = typeof data === 'string' ? data : undefined;
@@ -671,6 +669,16 @@ function combineTextMask(
   const spans = match(after, replacement);
   const protectedSpans = match(before, original);
   if (protectedSpans.length) {
+    if (
+      !replacement ||
+      replacement ===
+        maskPii(
+          original,
+          before,
+          protectedSpans.map((span) => ({ ...span }))
+        )
+    )
+      return replacement;
     const limit = Math.min(before.length, after.length);
     let prefix = 0;
     while (prefix < limit && before[prefix] === after[prefix]) prefix++;
@@ -774,17 +782,18 @@ export async function prepareRequest(
       data = client.applyPreflightModifications(data, results) as string;
     } else if (index >= 0) {
       const message = data[index];
-      const recovered = results.some(
-        ({ info }) =>
-          info &&
-          (!isExplicitMask(info, 'detected_entities') || !isExplicitMask(info, 'checked_text')) &&
-          info.detected_entities &&
-          typeof info.detected_entities === 'object' &&
-          !hasLiteralMasks(info.detected_entities) &&
-          typeof info.checked_text === 'string' &&
-          info.checked_text !== text
-      );
-      if (recovered) {
+      let recovered = false;
+      let textOnly = false;
+      for (const { info } of results) {
+        if (!info?.detected_entities || typeof info.detected_entities !== 'object') continue;
+        const literals = hasLiteralMasks(info.detected_entities);
+        const edited = typeof info.checked_text === 'string' && info.checked_text !== text;
+        textOnly ||= edited && !literals;
+        recovered ||=
+          ((edited || literals) && !isExplicitMask(info, 'detected_entities')) ||
+          (edited && !isExplicitMask(info, 'checked_text'));
+      }
+      if (recovered && textOnly) {
         // Only this turn owns the checked text. Preserve the whitespace
         // trimmed by extractTextFromMessage and never replay it on other turns.
         const masked = client.applyPreflightModifications(text, results) as string;
