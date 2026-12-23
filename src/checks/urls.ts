@@ -339,7 +339,8 @@ function scanAnglePath(
   end: number,
   boundaries: Map<number, number>,
   inLabel: boolean,
-  kind: 'url' | 'mailField'
+  kind: 'url' | 'mailField',
+  mailLinks: ReadonlyMap<number, MailPrefix>
 ) {
   if (text[end] !== '<' && text[end] !== '>') return undefined;
   if (!/[\\/]/.test(text.slice(host, end))) return undefined;
@@ -356,6 +357,7 @@ function scanAnglePath(
     kind,
     inLabel,
     angleBoundaries: boundaries,
+    mailLinks,
   });
 }
 
@@ -485,7 +487,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     // An ampersand can be part of the target. Only a matching wrapper
     // immediately before it proves the target has ended.
     const wrapper = MAIL_QUOTES[opening.trimStart()[0]];
-    if (wrapper && text[start + end] !== wrapper && !value.endsWith(wrapper)) {
+    if (
+      wrapper &&
+      text[start + end] !== wrapper &&
+      !value.endsWith(wrapper) &&
+      value.slice(-3).toLowerCase() !== `%${wrapper.charCodeAt(0).toString(16)}`
+    ) {
       const field = value.lastIndexOf(`${wrapper}&`);
       if (field !== -1 && /^&[^&=?#\s<>"]+=/.test(value.slice(field + 1))) end = field + 1;
     }
@@ -523,15 +530,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // ampersands. Resume mail-field detection at the next raw &name= even
   // when the full link extends beyond it.
   const mailFields: { queryStart: number; start: number; end: number }[] = [];
-  let queryEnd = 0;
-  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}>])(?=[>&])/gi;
-  let nextMailEnd: RegExpExecArray | null | undefined;
-  function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
-    const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
-    queryEnd = body.tokenEnd;
+  function recordMailLinks(queryStart: number, tail: string) {
     let wrapper: string | undefined;
-    const fields = /&[^&=?#\s<>"]+=/g;
-    const tail = text.slice(queryStart, queryEnd);
     // Encoded ASCII whitespace can separate links in a mail field. Look
     // for a prefix from its actual start so the hex digits cannot become
     // part of a scheme or hostname or hide a scheme-relative URL.
@@ -551,7 +551,18 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       wrapper = space[0].length > 3 ? decodeURIComponent(space[0]) : undefined;
       if (wrapper) mailOpeners.set(after, wrapper);
     }
-    if (text[start - 1] === '<' && /[<>]/.test(text[queryEnd])) {
+    return wrapper;
+  }
+  let queryEnd = 0;
+  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}>])(?=[>&]|%(?:20|0[9a-d]))/gi;
+  let nextMailEnd: RegExpExecArray | null | undefined;
+  function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
+    const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
+    queryEnd = body.tokenEnd;
+    const fields = /&[^&=?#\s<>"]+=/g;
+    const tail = text.slice(queryStart, queryEnd);
+    const wrapper = recordMailLinks(queryStart, tail);
+    if (/[<>]/.test(text[queryEnd])) {
       // An angle inside a quoted target can precede the actual mail
       // autolink terminator. Share the bounded search for a matching
       // wrapper before the next mail field or closing angle.
@@ -569,7 +580,15 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           }
         }
       }
-      if (text[end] === '>') boundaries.set(end, -1);
+      // The original query scan stopped at an internal angle. Keep any
+      // subsequent encoded link separators visible to both URL scans.
+      if (end > queryEnd && text[end] === '%') {
+        let stop = end;
+        while (stop < text.length && !/[\s<>"]/.test(text[stop])) stop++;
+        recordMailLinks(end, text.slice(end, stop));
+        queryEnd = end = stop;
+      }
+      if (text[start - 1] === '<' && text[end] === '>') boundaries.set(end, -1);
     }
     let from = queryStart;
     for (const adjacent of body.adjacentEnds) {
@@ -696,7 +715,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel, context.kind)
+          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel, context.kind, mailLinks)
           : undefined;
       if (continued && continued.tokenEnd > tokenEnd)
         detectedUrls.push(mailTarget(start, text.slice(start, tokenEnd)));
@@ -929,7 +948,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
                 extendedPath?.end ?? end,
                 boundaries,
                 bareLabel(candidate.index),
-                kind
+                kind,
+                mailLinks
               )
             : undefined;
         if (continued && continued.tokenEnd > reportEnd) {

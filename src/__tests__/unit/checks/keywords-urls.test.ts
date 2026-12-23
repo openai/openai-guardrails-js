@@ -2017,7 +2017,12 @@ describe('urls guardrail', () => {
         }
         for (const angle of ['<', '>']) {
           const continued = `${allowed}/x${angle}y/../..`;
-          for (const suffix of ['', '&subject=Hi']) {
+          for (const suffix of [
+            '',
+            '&subject=Hi',
+            '%20https://example.test/docs/file',
+            '%20example.test/docs/file',
+          ]) {
             const field = mail(continued) + suffix;
             for (const input of [field, `<${field}>`]) {
               expect((await urls({}, input, config)).info.blocked).toContain(continued);
@@ -2030,6 +2035,12 @@ describe('urls guardrail', () => {
         const input = `<mailto:user@example.test?body=See%20(${path})>`;
         expect((await urls({}, input, config)).info.blocked).toContain(path);
       }
+      const mixed = `${allowed}/f(v)&subject=y/../../private`;
+      expect((await urls({}, `mailto:?body=See%20(${mixed}%29`, config)).info.blocked).toContain(
+        mixed
+      );
+      const two = `<mailto:user@example.test?body=See%20%22${allowed}/x>y%22%20https://other.test>`;
+      expect((await urls({}, two, config)).info.blocked).toContain('https://other.test');
       const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
       expect((await urls({}, suffix, config)).info.blocked).toContain(blocked);
     }
