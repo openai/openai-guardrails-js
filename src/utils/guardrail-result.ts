@@ -441,30 +441,34 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     let readable = true;
     if (preflight) {
       // Recover masks independently without probing unrelated diagnostics.
+      const masks: GuardrailResult['info'] = {};
       try {
-        failure.info.detected_entities = unstagedValue(partial, 'detected_entities');
+        masks.detected_entities = unstagedValue(partial, 'detected_entities');
       } catch {
         readable = false;
       }
       try {
         const replacement = unstagedValue(partial, 'checked_text');
-        if (typeof replacement === 'string') failure.info.checked_text = replacement;
+        if (typeof replacement === 'string') masks.checked_text = replacement;
       } catch {
         readable = false;
       }
-      const text = failure.info.checked_text;
+      const text = masks.checked_text;
       if (typeof text === 'string') {
         if (
           mode === 'setter' &&
           (!previous || previous.hiddenReplacement || text === previous.text)
         ) {
           uncertainReplacements.add(failure);
-          delete failure.info.checked_text;
+          delete masks.checked_text;
         } else {
-          failure.info.detected_entities ??= {};
+          masks.detected_entities ??= {};
         }
       }
       if (!readable) uncertainReplacements.add(failure);
+      // Match other sanitized failures. Masking needs the literal values,
+      // but a serialized failure must not expose them.
+      failure.info = withGuardrailFields(stage, masks);
       explicitMasks.set(failure.info, []);
     }
     // Only an unrelated diagnostic failed. A data decision on a result

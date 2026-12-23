@@ -1541,6 +1541,7 @@ describe('GuardrailsBaseClient helpers', () => {
         expect(second.data).toBe('second <ID>');
         expect(second.preflightResults[0].executionFailed).toBe(true);
         expect(second.preflightResults[0].originalException).toBe(cause);
+        expect(JSON.stringify(second.preflightResults)).not.toMatch(/beta|second <ID>/);
         expect(first.preflightResults[0].info.checked_text).toBe('first <ID>');
         expect(result.writes).toBe(2);
         await expect(prepareRequest(client, 'second beta', false, undefined)).rejects.toThrow(
@@ -1602,6 +1603,30 @@ describe('GuardrailsBaseClient helpers', () => {
         );
       }
     );
+
+    it('keeps masks private when an unrelated diagnostic prevents assignment', async () => {
+      const info = Object.defineProperties(
+        {
+          get detail() {
+            throw new Error('unavailable');
+          },
+        },
+        {
+          detected_entities: { value: { ID: ['private'] } },
+          checked_text: { value: 'safe <ID>' },
+        }
+      );
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      client.raiseGuardrailErrors = false;
+      const request = await prepareRequest(client, 'safe private', false, undefined);
+      expect(request.data).toBe('safe <ID>');
+      expect(request.preflightResults[0].info.checked_text).toBe('safe <ID>');
+      expect(JSON.stringify(request.preflightResults)).not.toMatch(/private|safe <ID>/);
+    });
 
     it('retains explicit masks when a second metadata field throws', async () => {
       const cause = new Error('optional mask unavailable');
