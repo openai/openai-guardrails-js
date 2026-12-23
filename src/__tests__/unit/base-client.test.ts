@@ -487,6 +487,24 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(Object.keys(reported)).not.toContain('originalException');
     });
 
+    it('keeps readable tripwires when diagnostics cannot be enumerated', async () => {
+      const result = new Proxy(
+        { tripwireTriggered: true, info: {} },
+        {
+          ownKeys() {
+            throw new Error('private diagnostics');
+          },
+        }
+      );
+      const guard = createGuardrail('Private', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      for (const strict of [true, false]) {
+        await expect(
+          client.runStageGuardrails('input', 'text', undefined, false, strict)
+        ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      }
+    });
+
     it('reports primitive JavaScript results as execution failures', async () => {
       // @ts-expect-error JavaScript checks can return a boolean instead of a result.
       const guard = createGuardrail('Invalid', () => true) as StageGuardrails['input'][number];

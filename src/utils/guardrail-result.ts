@@ -71,18 +71,26 @@ export function withGuardrailFields<T extends object>(
   values: Record<string, unknown>,
   annotations: Record<string, unknown> = {}
 ): T {
-  const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+  const proxy = types.isProxy(source);
+  let descriptors: PropertyDescriptorMap;
+  let prototype: object | null;
+  try {
+    prototype = Object.getPrototypeOf(source);
+    descriptors = Object.getOwnPropertyDescriptors(source);
+  } catch (error) {
+    // A proxy may expose a decision but refuse to enumerate diagnostics.
+    // Keep only our fields and delegate other reads to its public interface.
+    if (!proxy) throw error;
+    prototype = null;
+    descriptors = Object.create(null);
+  }
 
   // Preserve the visibility of check-owned fields. Only newly added SDK
   // annotations should be enumerable by default.
   const fields = { ...annotations, ...values };
   for (const [key, value] of Object.entries(fields)) {
     const supplied = key in values;
-    if (supplied && value === undefined && !(key in source)) {
-      // A proxy may hide even an own data property behind its get/has traps.
-      Reflect.deleteProperty(descriptors, key);
-      continue;
-    }
+    if (supplied && value === undefined && !descriptors[key]) continue;
     descriptors[key] = {
       value,
       enumerable: descriptors[key]?.enumerable ?? !supplied,
@@ -90,8 +98,8 @@ export function withGuardrailFields<T extends object>(
       writable: true,
     };
   }
-  const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
-  if (!types.isProxy(source)) return copy;
+  const copy = Object.create(prototype, descriptors) as T;
+  if (!proxy) return copy;
 
   // A proxy can redact diagnostics or supply toJSON through its get trap.
   // Keep those reads lazy, but always use our own snapshot for SDK fields.

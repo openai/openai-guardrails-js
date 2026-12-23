@@ -249,8 +249,6 @@ export class AsyncRunEngine implements RunEngine {
     sampleData: string,
     conversation: NormalizedConversationEntry[]
   ): Promise<GuardrailResult> {
-    let finalResult: GuardrailResult | null = null;
-
     for (let turnIndex = 0; turnIndex < conversation.length; turnIndex += 1) {
       const historySlice = conversation.slice(0, turnIndex + 1);
       const guardrailContext = this.createConversationContext(context, historySlice);
@@ -263,28 +261,22 @@ export class AsyncRunEngine implements RunEngine {
       const result = requireDecision(
         await guardrail.run(guardrailContext as GuardrailLLMContextWithHistory, payload)
       );
-      finalResult = result;
-      this.annotateIncrementalResult(result, turnIndex, latestMessage);
-
-      if (result.tripwireTriggered) {
-        break;
+      if (result.tripwireTriggered || turnIndex === conversation.length - 1) {
+        this.annotateIncrementalResult(result, turnIndex, latestMessage);
+        return result;
       }
     }
 
-    if (!finalResult) {
-      return {
-        tripwireTriggered: false,
-        info: {
-          guardrail_name: guardrail.definition.name,
-          observation: 'No conversation turns evaluated',
-          flagged: false,
-          confidence: 0.0,
-          input_text: sampleData,
-        },
-      };
-    }
-
-    return finalResult;
+    return {
+      tripwireTriggered: false,
+      info: {
+        guardrail_name: guardrail.definition.name,
+        observation: 'No conversation turns evaluated',
+        flagged: false,
+        confidence: 0.0,
+        input_text: sampleData,
+      },
+    };
   }
 
   private extractLatestInput(
@@ -329,11 +321,11 @@ export class AsyncRunEngine implements RunEngine {
     }
     // Read scores and redactions in the context of this turn.
     let annotated = withGuardrailFields(info, {}, annotations);
-    // A proxy may compute redactions from the role even when it omits it.
-    // Give those getters context without adding an enumerable message.
+    // Only fill an explicit, empty role slot. A proxy may hide the role
+    // entirely or use an inherited accessor to implement redaction.
     if (types.isProxy(info) && message?.role && annotated.trigger_role === undefined) {
       const field = Object.getOwnPropertyDescriptor(info, 'trigger_role');
-      if (!field || ('value' in field && field.value === undefined)) {
+      if (field && 'value' in field && field.value === undefined) {
         annotated = withGuardrailFields(annotated, { trigger_role: message.role });
       }
     }

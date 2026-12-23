@@ -257,13 +257,31 @@ it('retains scores and redactions from a proxy shared across sequential samples'
   expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
-it('honors a proxy that hides an existing role to redact its message', async () => {
+it('only reads confidence for the retained turn', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const read = vi.fn(() => 0.1);
+  guardrailRun
+    .mockResolvedValueOnce({
+      tripwireTriggered: false,
+      info: {
+        get confidence() {
+          return read();
+        },
+      },
+    })
+    .mockResolvedValueOnce({ tripwireTriggered: true, info: { confidence: 0.9 } });
+  const [result] = await engine.run(context, [createConversationSample(['first', 'last'])], 1);
+  expect(result.details.Jailbreak).toMatchObject({ turn_index: 1, confidence: 0.9 });
+  expect(read).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('honors a proxy hiding a role (declared=%s)', async (declared) => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const info = new Proxy(
     {
-      trigger_role: 'user',
+      ...(declared && { trigger_role: 'user' }),
       get trigger_message() {
-        return this.trigger_role ? 'private turn' : '<hidden>';
+        return Reflect.get(this, 'trigger_role') ? 'private turn' : '<hidden>';
       },
     },
     {
@@ -274,10 +292,8 @@ it('honors a proxy that hides an existing role to redact its message', async () 
   guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
   const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
   const [result] = await engine.run(context, [sample], 1);
-  expect(result.details.Jailbreak).toMatchObject({
-    trigger_role: undefined,
-    trigger_message: '<hidden>',
-  });
+  expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<hidden>');
+  expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 
 it('does not supply a raw turn when a proxy hides the message', async () => {
