@@ -2093,6 +2093,26 @@ describe('urls guardrail', () => {
     }
   );
 
+  it('checks complete adjacent autolinks independently of the preceding path', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const first = 'https://example.test/docs';
+    for (const next of [
+      'mailto:user@example.test',
+      first,
+      '//example.test/docs',
+      'example.test/docs',
+    ]) {
+      expect((await urls({}, `${first}<${next}>`, config)).tripwireTriggered).toBe(false);
+    }
+    const mail = `${first}<mailto:user@example.test?body=evil.test>`;
+    expect((await urls({}, mail, config)).info.blocked).toEqual(['evil.test']);
+    const path = `${first}/x<mailto:user@example.test>/../../private`;
+    expect((await urls({}, path, config)).info.blocked).toContain(path);
+  });
+
   it('checks each mail query independently after a punctuated quoted link', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['mailto', 'https'],

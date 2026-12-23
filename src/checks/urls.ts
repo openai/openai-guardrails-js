@@ -251,12 +251,24 @@ function htmlBoundaries(text: string) {
       pending.length = 0;
     }
   }
-  const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
+  const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"|<([^<>"\s]+)>/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
     if (match[0] === '"') {
       if (endsField(match.index)) elements.length = 0;
+      continue;
+    }
+    // Treat a complete adjacent autolink like other standalone markup.
+    // Its own URL is still checked independently by the ordinary scans.
+    const autolink = match[3];
+    if (autolink) {
+      if (MAIL_PREFIX_RE.test(autolink) || BARE_HOST_RE.test(autolink)) {
+        checkContinuation(match.index);
+        afterTag = tags.lastIndex;
+        pending.push(match.index);
+        complete.add(match.index);
+      }
       continue;
     }
     // Quotes can contain either angle bracket. Advance through the tag
