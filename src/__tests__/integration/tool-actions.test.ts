@@ -211,6 +211,32 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
   });
 });
 
+it('stops pending legacy Chat function results without a text user goal', async () => {
+  const fetch = vi.fn(async () => Response.json(fixture('chat', 'ok')));
+  const client = await GuardrailsOpenAI.create(
+    {
+      pre_flight: {
+        guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+      },
+    },
+    { apiKey: 'test', fetch, maxRetries: 0 }
+  );
+  await expect(
+    client.chat.completions.create({
+      model: 'fixture',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image_url', image_url: { url: 'https://example.test/private' } }],
+        },
+        { role: 'assistant', content: '', function_call: { name: 'lookup', arguments: '{}' } },
+        { role: 'function', name: 'lookup', content: 'pending result' },
+      ],
+    })
+  ).rejects.toThrow(/user goal/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('checks legacy Chat function calls and malformed argument text', async () => {
   const fetch = vi.fn(async () =>
     Response.json({

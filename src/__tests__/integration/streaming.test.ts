@@ -446,6 +446,25 @@ describe('Responses stream snapshots and client actions', () => {
     return iterator.next();
   };
 
+  it('stops a streamed call before replay when scalar input is blank', async () => {
+    const fetch = vi.fn(async () => stream([completed(fn)]));
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    const iterator = await client.guardrails.responses.create({
+      model: 'fixture',
+      input: '  ',
+      stream: true,
+    });
+    await expect(iterator.next()).rejects.toThrow(/user goal/);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [itemDone(text('pri', 'vate', 'x')), completed(text('pri', 'vate'))],
     [

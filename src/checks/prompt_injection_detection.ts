@@ -477,7 +477,8 @@ function actionKind(message: NormalizedConversationEntry): 'call' | 'result' | u
     message.type === 'function_call_output' ||
     message.type === 'custom_tool_call_output' ||
     message.type === 'tool_result' ||
-    message.role === 'tool'
+    message.role === 'tool' ||
+    message.role === 'function'
   ) {
     return 'result';
   }
