@@ -6,7 +6,7 @@ Chat Completions and Responses now keep each custom guardrail decision separate 
 
 For evaluation metadata with private fields, use reversible setters with matching getters. The SDK can call setters on the original instance and restore readable values after capturing the turn. Evaluation stops if that instance cannot accept an annotation needed for scoring or redaction. Return a fresh instance if a setter is write-only or has other side effects. For proxy metadata, supply the trigger role and message explicitly if needed. Evaluations avoid injecting raw messages or undeclared roles into proxies.
 
-For decision getters, make `info` a writable data property on the original result. The SDK restores that field after each synchronous read. On frozen records, return `tripwireTriggered` as a boolean data property. A negative getter result with read-only `info` cannot be verified because the original object cannot receive the current stage.
+For decision and execution status getters, make `info` a writable data property on the original result. The SDK restores that field after each synchronous read. On frozen records, return `tripwireTriggered` and any `executionFailed` flag as boolean data properties. A negative getter result with read-only `info` cannot be verified because the original object cannot receive the current stage. An unverifiable execution status follows the configured execution error policy.
 
 If a decision cannot be verified, the stage setter rejects the copy or the decision getter throws, the SDK stops the request or withholds the output even with `raiseGuardrailErrors: false`. Explicit tripwire suppression in reporting mode still returns the failure and applies readable masks.
 

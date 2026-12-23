@@ -350,8 +350,9 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   const original = source[key];
   // Neither receiver has both identity and the stage. Two negative
   // getter reads cannot establish that the current input is safe.
-  if (!original && key === 'tripwireTriggered') {
-    throw new TypeError('Guardrail decision unavailable with read-only info');
+  if (!original && key !== 'originalException') {
+    const field = key === 'executionFailed' ? 'execution status' : 'decision';
+    throw new TypeError(`Guardrail ${field} unavailable with read-only info`);
   }
   return original ?? staged;
 }

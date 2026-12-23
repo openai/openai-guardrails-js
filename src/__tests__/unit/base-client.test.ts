@@ -1611,9 +1611,30 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(JSON.stringify(first.info)).toBe('"<hidden>"');
     });
 
+    it('reports an unverifiable frozen status and stops strict requests', async () => {
+      const failures = new WeakSet<object>();
+      const result = Object.freeze({
+        tripwireTriggered: false,
+        info: {} as GuardrailResult['info'],
+        get executionFailed() {
+          return failures.has(this) && this.info.stage_name === 'input';
+        },
+      });
+      failures.add(result);
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+        'Guardrail execution status unavailable'
+      );
+      client.raiseGuardrailErrors = false;
+      const { inputResults } = await prepareRequest(client, 'text', false, undefined);
+      expect(inputResults[0]).toMatchObject({ tripwireTriggered: false, executionFailed: true });
+      expect(result.info).toEqual({});
+    });
+
     it('keeps a later failure out of a successful result and its JSON', async () => {
       let cause: Error | undefined;
-      const result = Object.freeze({
+      const result = Object.seal({
         tripwireTriggered: false,
         info: {},
         get executionFailed() {
