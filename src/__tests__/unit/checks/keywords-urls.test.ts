@@ -2107,6 +2107,13 @@ describe('urls guardrail', () => {
       expect(rejected.info.blocked).toEqual([blocked]);
       expect((await urls({}, prefix + second(allowed), config)).tripwireTriggered).toBe(false);
     }
+    const punctuated = `<mailto:?body=See%20(${allowed}).>`;
+    for (const scheme of ['https://', '//']) {
+      const file = `${scheme}example.test/docs/Report(1)%20Final.pdf`;
+      for (const target of [file, `<${file}>`]) {
+        expect((await urls({}, punctuated + target, config)).tripwireTriggered).toBe(false);
+      }
+    }
   });
 
   it('keeps the full and individual paths across wrapped mail links', async () => {

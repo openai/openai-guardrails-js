@@ -592,9 +592,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   let queryEnd = 0;
   // A raw '>' also closes an autolink. The opening '<' inside a
   // mail field is always encoded, so look for its encoded closing pair.
-  // A new mailto starts its own query. Neither the wrapper search
-  // nor the following field scan may claim the next mail link.
-  const mailEnd = /([\s"]|mailto:)|(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/gi;
+  // A new mailto starts its own query. A separate link following
+  // an angle also cannot supply a missing mail wrapper.
+  const mailEnd = new RegExp(
+    `([\\s"]|mailto:|[<>](?=<?${ADJACENT_SCHEME_SOURCE}))|` +
+      /(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/.source,
+    'gi'
+  );
   const segmentBreak = /[\s<>"]|mailto:/gi;
   // Each wrapper type scans forward independently so an unmatched
   // delimiter in the path cannot end a differently quoted destination.
