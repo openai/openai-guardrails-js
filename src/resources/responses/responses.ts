@@ -124,6 +124,28 @@ export class Responses {
       return normalizedConversation;
     };
 
+    // A stored handle cannot be rewritten. Check fetched user text locally
+    // before any remote guardrail can receive that history.
+    for (const check of guardrails.pre_flight) {
+      if (check.definition.name !== 'Contains PII') continue;
+      for (const entry of priorHistory) {
+        if (entry.role !== 'user' || !entry.content) continue;
+        options?.signal?.throwIfAborted();
+        const result = await check.run({}, entry.content).catch(() => undefined);
+        if (
+          !result ||
+          result.executionFailed ||
+          result.tripwireTriggered ||
+          result.info?.encoded_analysis_incomplete ||
+          result.info?.pii_detected !== false
+        ) {
+          throw new GuardrailExecutionError(
+            'Cannot safely use stored Responses history. Start a new conversation with sanitized user text.'
+          );
+        }
+      }
+    }
+
     const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
       this.client,
       currentInput,

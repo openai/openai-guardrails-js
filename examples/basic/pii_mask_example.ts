@@ -114,7 +114,8 @@ export async function processInput(
   });
 
   // This pipeline has one preflight PII result per user turn, in request order.
-  const latest = response.guardrail_results.preflight.at(-1);
+  const { preflight } = response.guardrail_results;
+  const latest = preflight[preflight.length - 1];
   if (
     latest?.info.guardrail_name !== 'Contains PII' ||
     typeof latest.info.checked_text !== 'string'
