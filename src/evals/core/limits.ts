@@ -47,7 +47,13 @@ export function snapshotLabels(value: unknown): Record<string, boolean> {
   const invalid = 'Missing or invalid expectedTriggers/expected_triggers field';
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(invalid);
   const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) throw new Error(invalid);
+  // A plain label map can come from a different JavaScript realm.
+  if (
+    prototype !== null &&
+    (Object.getPrototypeOf(prototype) !== null ||
+      !Object.getOwnPropertyDescriptor(prototype, 'isPrototypeOf'))
+  )
+    throw new Error(invalid);
   const labels = { ...value };
   if (Object.values(labels).some((label) => typeof label !== 'boolean')) throw new Error(invalid);
   return labels;

@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AsyncRunEngine } from '../../../evals/core/async-engine';
 import { BenchmarkMetricsCalculator } from '../../../evals/core/benchmark-calculator';
@@ -54,7 +55,10 @@ describe('evaluation diagnostics', () => {
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
     const samples = [{ id, data: 'test', expectedTriggers: {} }];
     await expect(engine.run(context, samples, 1)).rejects.toThrow('Guardrail evaluation failed');
-    expect(JSON.stringify(error.mock.calls)).not.toContain('check failed');
+    expect(error.mock.calls[0]).toEqual([
+      expect.stringContaining('Error running guardrail Jailbreak'),
+    ]);
+    expect(error.mock.calls[0][0]).not.toContain('check failed');
     const results = await engine.run(context, samples, 1);
 
     expect(results[0].id).toBe(id);
@@ -147,6 +151,9 @@ it('requires a label record and validates the exact snapshot that will be scored
     )
   ).rejects.toThrow('expectedTriggers');
   expect(guardrailRun).not.toHaveBeenCalled();
+  sample.expectedTriggers = runInNewContext('({ Jailbreak: true })');
+  const [foreign] = await engine.run(context, [sample], 1);
+  expect(foreign.expectedTriggers.Jailbreak).toBe(true);
   const read = vi.fn(() => false).mockReturnValueOnce(true);
   sample.expectedTriggers = {
     get Jailbreak() {
