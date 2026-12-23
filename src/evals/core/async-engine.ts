@@ -13,7 +13,11 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
-import { snapshotGuardrailFields, withGuardrailAnnotation } from '../../utils/guardrail-result';
+import {
+  snapshotGuardrailFields,
+  withGuardrailAnnotation,
+  withTurnReceiver,
+} from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -299,22 +303,28 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    let annotated = withGuardrailAnnotation(result.info ?? {}, 'turn_index', turnIndex);
-    if (message?.role && annotated.trigger_role === undefined) {
+    const source = result.info ?? {};
+    let annotated = withGuardrailAnnotation(source, 'turn_index', turnIndex);
+    if (
+      message?.role &&
+      withTurnReceiver(source, annotated, (fields) => fields.trigger_role) === undefined
+    ) {
       annotated = withGuardrailAnnotation(annotated, 'trigger_role', message.role);
     }
-    let trigger = annotated.trigger_message;
+    let trigger = withTurnReceiver(source, annotated, (fields) => fields.trigger_message);
     if (message && trigger === undefined) {
       annotated = withGuardrailAnnotation(annotated, 'trigger_message', message);
-      trigger = annotated.trigger_message;
+      trigger = withTurnReceiver(source, annotated, (fields) => fields.trigger_message);
     }
-    result.info = snapshotGuardrailFields(annotated, {
-      turn_index: annotated.turn_index,
-      // The message setter may have changed the role to restrict disclosure.
-      trigger_role: annotated.trigger_role,
-      trigger_message: trigger,
-      confidence: annotated.confidence,
-    });
+    result.info = withTurnReceiver(source, annotated, (fields) =>
+      snapshotGuardrailFields(fields, {
+        turn_index: fields.turn_index,
+        // The message setter may have changed the role to restrict disclosure.
+        trigger_role: fields.trigger_role,
+        trigger_message: trigger,
+        confidence: fields.confidence,
+      })
+    );
   }
 
   private createConversationContext(

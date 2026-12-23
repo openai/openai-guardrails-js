@@ -163,6 +163,51 @@ function detachInfoAliases(
   return previous ? withGuardrailFields(source, aliases) : source;
 }
 
+function classReceiver(source: object): boolean {
+  if (types.isProxy(source)) return false;
+  const prototype = Object.getPrototypeOf(source);
+  return !!prototype && prototype !== Object.prototype;
+}
+
+// Class getters can use private fields as well as the SDK's turn annotations.
+// Only overlay ordinary data fields. Custom setters and immutable slots
+// require the independent receiver used for annotation.
+export function withTurnReceiver<T>(
+  source: GuardrailResult['info'],
+  annotated: GuardrailResult['info'],
+  read: (fields: GuardrailResult['info']) => T
+): T {
+  if (!classReceiver(source)) return read(annotated);
+  const keys = ['turn_index', 'trigger_role', 'trigger_message'];
+  for (const owner of recordOwners(source)) {
+    if (
+      types.isProxy(owner) ||
+      keys.some((key) => Object.getOwnPropertyDescriptor(owner, key)?.set)
+    ) {
+      return read(annotated);
+    }
+  }
+  const restore = new Map<string, PropertyDescriptor | undefined>();
+  try {
+    for (const key of keys) {
+      const field = Object.getOwnPropertyDescriptor(annotated, key);
+      if (!field) continue;
+      const current = Object.getOwnPropertyDescriptor(source, key);
+      if (!('value' in field) || (current ? !current.writable : !Object.isExtensible(source))) {
+        return read(annotated);
+      }
+      restore.set(key, current);
+      Object.defineProperty(source, key, current ? { value: field.value } : field);
+    }
+    return read(source);
+  } finally {
+    for (const [key, field] of restore) {
+      if (field) Object.defineProperty(source, key, field);
+      else Reflect.deleteProperty(source, key);
+    }
+  }
+}
+
 // A copy has the class prototype but lacks its private fields. Read class
 // decisions on the real instance when it has a writable metadata slot.
 // This is synchronous and restores the original descriptor even on failure.
@@ -171,9 +216,7 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   annotated: GuardrailResult,
   key: K
 ): GuardrailResult[K] {
-  if (types.isProxy(source)) return annotated[key];
-  const prototype = Object.getPrototypeOf(source);
-  if (!prototype || prototype === Object.prototype) return annotated[key];
+  if (!classReceiver(source)) return annotated[key];
   const slot = Object.getOwnPropertyDescriptor(source, 'info');
   if (slot?.writable) {
     Object.defineProperty(source, 'info', { value: annotated.info });
@@ -222,11 +265,19 @@ export function snapshotStageResult(
     });
   const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage, true);
-  const result = withGuardrailAnnotation(
-    mode === 'setter' ? detachInfoAliases(source, info) : source,
-    'info',
-    annotatedInfo
-  );
+  let result: GuardrailResult;
+  try {
+    result = withGuardrailAnnotation(
+      mode === 'setter' ? detachInfoAliases(source, info) : source,
+      'info',
+      annotatedInfo
+    );
+  } catch (error) {
+    // A setter (including private backing storage) can reject the copy.
+    // Report that error without discarding a readable decision or mask.
+    metadataFailure ??= error instanceof Error ? error : new Error('Guardrail annotation failed');
+    result = withGuardrailFields(source, { info: annotatedInfo });
+  }
 
   // Read status and decision independently. A faulty getter must not discard
   // a known failure or tripwire, or expose private diagnostics in the logs.

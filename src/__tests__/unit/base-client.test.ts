@@ -581,6 +581,32 @@ describe('GuardrailsBaseClient helpers', () => {
       await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
     });
 
+    it('preserves decisions and masks if a private metadata setter rejects the copy', async () => {
+      class Result {
+        #info: GuardrailResult['info'] = { detected_entities: { ID: ['private'] } };
+        get info() {
+          return this.#info;
+        }
+        set info(value) {
+          this.#info = value;
+        }
+        tripwireTriggered = true;
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [guard] });
+      await expect(
+        client.runStageGuardrails('output', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      result.tripwireTriggered = false;
+      client.raiseGuardrailErrors = false;
+      const { data } = await prepareRequest(client, 'private', false, undefined);
+      expect(data).toBe('<ID>');
+      expect(result.info).toBe(original);
+      expect(result.info.stage_name).toBeUndefined();
+    });
+
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
         get tripwireTriggered() {

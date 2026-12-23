@@ -4,6 +4,6 @@
 
 Chat Completions and Responses now keep each custom guardrail decision separate when a check reuses or freezes its result. Incremental evaluations also add turn details without modifying the check's metadata. For proxy metadata, supply the trigger role and message explicitly if needed. Evaluations avoid injecting raw messages or undeclared roles into proxies. Return plain data from custom checks. If a serializer relies on private class fields, bind it to a fresh instance for each result.
 
-For class-based decision getters that use private fields, keep `info` writable on the instance so the getter can read the current stage. The SDK restores the original field after each synchronous read.
+For class-based decision getters that use private fields, make `info` a writable data property on the instance. The SDK restores the original field after each synchronous read. A setter that rejects the copy produces an execution error. In reporting mode, readable tripwires and masks still apply.
 
 For writable results, include `detected_entities: {}` with text-only masks on string input and provide literal entity mappings for message arrays. A frozen result can supply `checked_text` alone for a string or a single text part. The client stops a request if a recovered replacement conflicts with another replacement, cannot be verified against literal masks, or would need to be split across multiple text parts.

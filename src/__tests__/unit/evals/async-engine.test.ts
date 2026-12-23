@@ -165,6 +165,54 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
+it('keeps private scores and redactions on their annotated turn', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Details {
+    #score = 0.75;
+    #message = '<hidden>';
+    turn_index = -1;
+    declare trigger_role?: string;
+    get confidence() {
+      return this.#score + this.turn_index / 10;
+    }
+    get trigger_message() {
+      return this.trigger_role === 'assistant' ? this.#message : 'other';
+    }
+  }
+  const info = new Details();
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'private' },
+  ]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toMatchObject({
+    confidence: 0.85,
+    turn_index: 1,
+    trigger_role: 'assistant',
+    trigger_message: '<hidden>',
+  });
+  expect(info.turn_index).toBe(-1);
+  expect(info).not.toHaveProperty('trigger_role');
+  expect(JSON.stringify(result.details)).not.toContain('private');
+});
+
+it('retains redactions made by a class turn setter on its copy', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Details {
+    input_text = 'private';
+    set trigger_message(_value: unknown) {
+      this.input_text = '<hidden>';
+    }
+  }
+  const info = new Details();
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(result.details.Jailbreak).toHaveProperty('input_text', '<hidden>');
+  expect(info.input_text).toBe('private');
+});
+
 it('does not replace a custom message accessor with the original turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const info = {
