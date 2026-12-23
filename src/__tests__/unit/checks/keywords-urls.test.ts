@@ -1042,7 +1042,7 @@ describe('urls guardrail', () => {
         const wrapped = `${host}/docs/x>y/../..`;
         expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
       }
-      for (const segment of ['x<br>', 'x<!--note-->y', 'x<br><wbr>', 'x<br>y<wbr>']) {
+      for (const segment of ['x<br>', 'x<p>y', 'x<!--note-->y', 'x<br><wbr>', 'x<br>y<wbr>']) {
         const continued = `${host}/docs/${segment}/../../private`;
         for (const message of [continued, JSON.stringify({ url: continued })]) {
           expect((await urls({}, message, config)).info.blocked).toContain(continued);
@@ -1057,6 +1057,8 @@ describe('urls guardrail', () => {
       );
       const anchor = `${host}/docs<a href="https://other.test">Read</a>`;
       expect((await urls({}, anchor, config)).info.blocked).toEqual(['https://other.test']);
+      const paragraphs = `<p>${host}/docs<p>https://other.test`;
+      expect((await urls({}, paragraphs, config)).info.blocked).toEqual(['https://other.test']);
       const list = `<ol><li>${host}/docs<li>https://other.test</ol>`;
       expect((await urls({}, list, config)).info.blocked).toEqual(['https://other.test']);
       const interrupted = `${host}/docs/x>y/../../private`;
@@ -1151,6 +1153,11 @@ describe('urls guardrail', () => {
         `${host}/docs<img src=${host}/docs>`,
         `<p>${host}/docs<br>Details</p>`,
         `<ul><li>${host}/docs</ul>`,
+        `<p>${host}/docs<p>More`,
+        `<p>${host}/docs<p>More<p>Last`,
+        `<p>${host}/docs<div>More</div>`,
+        `${host}/docs<p>More`,
+        JSON.stringify({ body: `<p>${host}/docs<p>More`, next: 'word' }),
         `<ul><li>${host}/docs<li>More</ul>`,
         `<ol><li><p>${host}/docs<li>${host}/docs</ol>`,
         `<div><p>${host}/docs</div>`,

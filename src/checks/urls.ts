@@ -218,6 +218,23 @@ function htmlBoundaries(text: string) {
   // A tag can end a link on its own only when the markup is complete
   // and the token does not continue into another path segment.
   const complete = new Set<number>();
+  function closeElements(parent: number) {
+    for (let index = parent; index < elements.length; index++) {
+      const element = elements[index];
+      complete.add(element.start);
+      boundaries.set(element.end, element.start);
+      for (const child of element.children) boundaries.set(child, element.end);
+    }
+    elements.length = parent;
+  }
+  function endFragment() {
+    let index = elements.length;
+    while (index && optionalEnd.test(elements[index - 1].name)) index--;
+    closeElements(index);
+    elements.length = 0;
+  }
+  const paragraphBreak =
+    /^(?:address|article|aside|blockquote|details|div|dl|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|main|menu|nav|ol|p|pre|search|section|table|ul)$/;
   const terminated: number[] = [];
   const pending: number[] = [];
   let afterTag = 0;
@@ -263,7 +280,7 @@ function htmlBoundaries(text: string) {
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
     if (match[0] === '"') {
-      if (endsField(match.index)) elements.length = 0;
+      if (endsField(match.index)) endFragment();
       continue;
     }
     // Treat a complete adjacent autolink like other standalone markup.
@@ -317,6 +334,12 @@ function htmlBoundaries(text: string) {
     // A token cannot continue through whitespace or a quote in markup.
     if (pending.length && /[\s"]/.test(text.slice(match.index, end))) finishStandalone();
     if (comment) continue;
+    // A new block can end a paragraph without an explicit closing tag.
+    // Its opening is also a child boundary for the surrounding element.
+    if (!match[1] && previous?.name === 'p' && paragraphBreak.test(name)) {
+      closeElements(elements.length - 1);
+      elements[elements.length - 1]?.children.push(match.index);
+    }
     if (match[1]) {
       // A container can close children with optional end tags, such
       // as <ul><li>one<li>two</ul>. Consume each stack entry once,
@@ -332,13 +355,7 @@ function htmlBoundaries(text: string) {
         elements.length = parent + 1;
         continue;
       }
-      for (let index = parent; index < elements.length; index++) {
-        const element = elements[index];
-        complete.add(element.start);
-        boundaries.set(element.end, element.start);
-        for (const child of element.children) boundaries.set(child, element.end);
-      }
-      elements.length = parent;
+      closeElements(parent);
       continue;
     }
     // Void elements have no closing tag. Other standalone tags need a
@@ -362,6 +379,7 @@ function htmlBoundaries(text: string) {
     else if (!isVoid) elements.push({ name, start: match.index, end, children: [] });
   }
   checkContinuation(text.length);
+  endFragment();
   // Standalone boundaries take priority over surrounding elements, even
   // for a quoted URL at the beginning of an HTML fragment or JSON value.
   for (const start of terminated) {
