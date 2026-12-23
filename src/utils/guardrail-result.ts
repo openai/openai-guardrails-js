@@ -181,6 +181,21 @@ type TurnInfo = GuardrailResult['info'];
 type TurnField = 'turn_index' | 'trigger_role' | 'trigger_message';
 type SetTurnField = (info: TurnInfo, key: TurnField, value: unknown) => TurnInfo;
 
+// An accessor on a copy may still share a closure or be bound to the
+// original instance. Undo paired turn setters on the receiver used to set them.
+function callAnnotationSetter(
+  field: PropertyDescriptor,
+  receiver: object,
+  value: unknown,
+  restore?: (() => void)[]
+) {
+  const setter = field.set;
+  if (!setter) return;
+  const previous = restore && field.get?.call(receiver);
+  setter.call(receiver, value);
+  if (restore && field.get) restore.push(() => setter.call(receiver, previous));
+}
+
 // Computed scores and redactions can reference the original record through
 // a closure or private fields. Apply annotations to that same receiver
 // synchronously, then restore its fields after capturing the turn.
@@ -201,20 +216,17 @@ export function withTurnReceiver(
   const restore: (() => void)[] = [];
   try {
     return annotate(source, (record, key, value) => {
-      if (record !== source) return withGuardrailAnnotation(record, key, value);
+      if (record !== source) return withGuardrailAnnotation(record, key, value, restore);
       const field = fields.get(key);
       if (field?.set) {
-        const setter = field.set;
-        const previous = field.get?.call(source);
         try {
-          setter.call(source, value);
+          callAnnotationSetter(field, source, value, restore);
         } catch (error) {
           // A setter can target a frozen backing field. Use a writable
           // copy in that case, preserving earlier successful annotations.
           if (!(error instanceof TypeError) || Object.isExtensible(source)) throw error;
-          return withGuardrailAnnotation(source, key, value);
+          return withGuardrailAnnotation(source, key, value, restore);
         }
-        if (field.get) restore.push(() => setter.call(source, previous));
       } else if (key === 'turn_index' || !field?.get) {
         const slot = original[key]
           ? { value }
@@ -222,7 +234,7 @@ export function withTurnReceiver(
         // Sealed records may still have writable fields. Move to a copy
         // only when the original cannot accept the current annotation.
         if (!Reflect.defineProperty(source, key, slot)) {
-          return withGuardrailAnnotation(source, key, value);
+          return withGuardrailAnnotation(source, key, value, restore);
         }
       }
       return source;
@@ -253,8 +265,9 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
   const mode = stageInfoMode(source);
   const slot = Object.getOwnPropertyDescriptor(source, 'info');
-  if (mode === 'writable') {
-    // Assignment to an inherited writable field creates an own property.
+  const readWithStage = () => {
+    // Shadow inherited metadata or a configurable accessor only while
+    // reading the decision. Never run the stage setter on the original.
     const value = annotated.info;
     Object.defineProperty(
       source,
@@ -267,9 +280,10 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
       if (slot) Object.defineProperty(source, 'info', slot);
       else Reflect.deleteProperty(source, 'info');
     }
-  }
-  // A read-only receiver can hold a positive decision in a WeakSet or a
-  // private field. A copy can silently return false or reject the read.
+  };
+  if (mode === 'writable') return readWithStage();
+  // Even after a successful setter, a copy can silently miss an
+  // identity-based decision or reject a private field read.
   let staged: GuardrailResult[K];
   try {
     staged = annotated[key];
@@ -280,7 +294,11 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     if (!value) throw error;
     return value;
   }
-  return mode === 'readonly' && !staged ? source[key] || staged : staged;
+  if (staged) return staged;
+  if (mode === 'setter' && (slot ? slot.configurable : Object.isExtensible(source))) {
+    return readWithStage() ?? staged;
+  }
+  return source[key] ?? staged;
 }
 
 /** Read each field's decision before the same check runs again. */
@@ -436,7 +454,8 @@ export function snapshotStageResult(
 function withGuardrailAnnotation<T extends object>(
   source: T,
   key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
-  value: unknown
+  value: unknown,
+  restore?: (() => void)[]
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
   for (const owner of recordOwners(source)) {
@@ -469,7 +488,7 @@ function withGuardrailAnnotation<T extends object>(
         }
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
-      field.set.call(copy, value);
+      callAnnotationSetter(field, copy, value, restore);
       if (types.isProxy(source) && !Object.getOwnPropertyDescriptor(copy, 'toJSON')) {
         return withGuardrailFields(copy, { toJSON: readGuardrailSerializer(source, copy) });
       }

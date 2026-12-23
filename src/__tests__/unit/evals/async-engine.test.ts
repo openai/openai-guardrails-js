@@ -237,6 +237,36 @@ it.each(['data', 'accessors', 'sealed', 'frozen accessors'])(
   }
 );
 
+it('restores a shared role after a frozen record needs a separate turn index', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  let role: string | undefined;
+  const info = Object.freeze({
+    get trigger_role() {
+      return role;
+    },
+    set trigger_role(value) {
+      role = value;
+    },
+    get trigger_message() {
+      return this.trigger_role === 'assistant' ? '<hidden>' : 'visible';
+    },
+  });
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const samples = ['user', 'assistant'].map((role) =>
+    createConversationSample([{ role, content: 'text' }])
+  );
+  const [first, second] = await engine.run(context, samples, 1);
+  expect(first.details.Jailbreak).toMatchObject({
+    trigger_role: 'user',
+    trigger_message: 'visible',
+  });
+  expect(second.details.Jailbreak).toMatchObject({
+    trigger_role: 'assistant',
+    trigger_message: '<hidden>',
+  });
+  expect(role).toBeUndefined();
+});
+
 it('keeps private scores and redactions on their annotated turn', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {

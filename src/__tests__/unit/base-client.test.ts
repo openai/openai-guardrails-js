@@ -534,26 +534,68 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each([true, false])(
-      'keeps a positive identity-based decision on a frozen receiver (strict=%s)',
-      async (strict) => {
+    it.each(['frozen', 'setter'])(
+      'keeps a positive identity-based decision on a %s receiver',
+      async (kind) => {
         const blocked = new WeakSet<object>();
-        const result = Object.freeze({
+        const decision = {
           info: {},
           get tripwireTriggered() {
             return blocked.has(this);
           },
-        });
+        };
+        const result =
+          kind === 'frozen'
+            ? Object.freeze(decision)
+            : Object.create(decision, {
+                details: { value: {}, writable: true },
+                info: {
+                  get() {
+                    return this.details;
+                  },
+                  set(value) {
+                    this.details = value;
+                  },
+                },
+              });
         blocked.add(result);
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
         client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-        client.raiseGuardrailErrors = strict;
-        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-          GuardrailTripwireTriggered
-        );
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
+          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+            GuardrailTripwireTriggered
+          );
+        }
         expect(result.info).toEqual({});
       }
     );
+
+    it('checks the current stage and receiver together for a result with an info setter', async () => {
+      const blocked = new WeakSet<object>();
+      const result = {
+        details: {} as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(value) {
+          this.details = value;
+        },
+        get tripwireTriggered() {
+          return blocked.has(this) && this.info.stage_name === 'input';
+        },
+      };
+      blocked.add(result);
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+      await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      const [safe] = await client.runStageGuardrails('output', 'text');
+      expect(safe.tripwireTriggered).toBe(false);
+      expect(result.info).toEqual({});
+      expect(Object.getOwnPropertyDescriptor(result, 'info')?.set).toBeDefined();
+    });
 
     it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
