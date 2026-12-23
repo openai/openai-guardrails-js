@@ -275,6 +275,11 @@ export const promptInjectionDetectionCheck: CheckFn<
     const checkedText = JSON.stringify(recentMessages, null, 2);
 
     if (!userIntent.most_recent_message) {
+      // A media-only conversation can acquire its first tool action in
+      // model output, after the request history check has already run.
+      if (outputStarts.has(ctx) && actionableMessages.length) {
+        throw new Error('Prompt Injection Detection requires a text user goal for tool output');
+      }
       return createSkipResult(
         'No LLM actions or user intent to evaluate',
         config.confidence_threshold,

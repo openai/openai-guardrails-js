@@ -53,7 +53,11 @@ async function setup(
           : [],
       },
     },
-    { apiKey: 'test-key', fetch, maxRetries: 0 }
+    {
+      apiKey: 'test-key',
+      fetch: (url, init) => fetch(url instanceof Request ? url.url : String(url), init ?? {}),
+      maxRetries: 0,
+    }
   );
   return { client, fetch, judge, dispatch };
 }
@@ -66,7 +70,9 @@ describe('Responses history', () => {
         expect(url.pathname).toBe('/v1/conversations/conv123/items');
         expect(url.searchParams.get('order')).toBe('asc');
         expect(new Headers(init.headers).get('openai-project')).toBe('test-project');
-        return url.searchParams.has('after') ? page([call]) : page([goal], true, goal.id);
+        return url.searchParams.has('after')
+          ? page([{ ...call, namespace: 'transit_catalog' }])
+          : page([goal], true, goal.id);
       });
       await expect(
         client
@@ -75,6 +81,7 @@ describe('Responses history', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
       expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
       expect(JSON.stringify(judge.mock.calls)).toContain(result.output);
+      expect(JSON.stringify(judge.mock.calls)).toContain('transit_catalog');
       expect(dispatch).not.toHaveBeenCalled();
     }
   );
@@ -327,6 +334,44 @@ describe('Responses history', () => {
     expect(judge).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'requires a text goal for newly returned tools (stream=%s)',
+    async (stream) => {
+      const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'GET') return page([]);
+        const response = { object: 'response', output: [call] };
+        if (!stream) return json(response);
+        return new Response(
+          `data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`,
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          }
+        );
+      });
+      const client = await GuardrailsOpenAI.create(
+        {
+          output: {
+            guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+          },
+        },
+        { apiKey: 'test', fetch, maxRetries: 0 }
+      );
+      const request = {
+        model: 'fixture',
+        conversation: 'conv',
+        input: [mediaOnly],
+        suppressTripwire: true,
+      };
+      const run = async () => {
+        if (!stream) return client.guardrails.responses.create(request);
+        const events = await client.guardrails.responses.create({ ...request, stream: true });
+        return events.next();
+      };
+      await expect(run()).rejects.toThrow(/user goal/);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it('keeps media in the model request but excludes it from the current user goal', async () => {
     const { client, judge, dispatch } = await setup(() => page([]));

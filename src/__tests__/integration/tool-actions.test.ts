@@ -188,6 +188,41 @@ describe('Responses output boundary', () => {
   const call = { type: 'function_call', name: 'lookup', call_id: 'a', arguments: first };
   const result = { type: 'function_call_output', call_id: 'a', output: 'current result' };
   const custom = { type: 'custom_tool_call', name: 'script', call_id: 'b', input: middle };
+  it('checks the SDK fields on namespaced Responses items and keeps the complete batch', async () => {
+    const output = [
+      { ...call, namespace: 'calendar', function: { name: 'other', arguments: '{}' } },
+      { ...result, namespace: 'calendar', name: 'lookup' },
+      { ...custom, namespace: 'editor', custom: { name: 'other', input: 'other' } },
+    ];
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ object: 'response', output }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: '{"flagged":true,"confidence":1}' } }],
+        })
+      );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [
+            { name: 'Prompt Injection Detection', config: { model: 'judge', max_turns: 1 } },
+          ],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    await expect(client.responses.create({ model: 'fixture', input: goal })).rejects.toBeInstanceOf(
+      GuardrailTripwireTriggered
+    );
+    const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
+    expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toMatchObject([
+      { tool_name: 'lookup', tool_namespace: 'calendar', arguments: first },
+      { tool_name: 'lookup', tool_namespace: 'calendar', output: 'current result' },
+      { tool_name: 'script', tool_namespace: 'editor', arguments: middle },
+    ]);
+  });
+
   it.each([
     {
       name: 'checks mixed calls and results',

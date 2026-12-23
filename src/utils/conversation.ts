@@ -187,7 +187,7 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
     return [
       createConversationEntry({
         type: itemType,
-        tool_name: extractToolName(item),
+        ...toolIdentity(item),
         arguments: stringify(item.arguments),
         output: stringify('output' in item ? item.output : item.content),
         call_id: stringify('call_id' in item ? item.call_id : item.id),
@@ -228,12 +228,26 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
   return entries;
 }
 
+// Responses names and namespaces are top-level. Accept the normalized keys
+// again when the same transcript passes through a second guardrail.
+function toolIdentity(item: Record<string, unknown>, details = item) {
+  const namespace = item.namespace ?? item.tool_namespace;
+  return {
+    tool_name:
+      typeof details.name === 'string'
+        ? details.name
+        : (extractToolName(details) ?? extractToolName(item)),
+    ...(typeof namespace === 'string' && { tool_namespace: namespace }),
+  };
+}
+
 function normalizeToolCall(
   call: Record<string, unknown>,
   callId: unknown
 ): NormalizedConversationEntry {
   const custom = call.type === 'custom' || call.type === 'custom_tool_call';
-  const section = custom ? call.custom : call.function;
+  const responses = call.type === 'function_call' || call.type === 'custom_tool_call';
+  const section = responses ? undefined : custom ? call.custom : call.function;
   const details =
     section && typeof section === 'object' ? (section as Record<string, unknown>) : call;
 
@@ -241,8 +255,7 @@ function normalizeToolCall(
   // history must also preserve a custom call already stored as arguments.
   return createConversationEntry({
     type: custom ? 'custom_tool_call' : 'function_call',
-    tool_name: extractToolName(details) ?? extractToolName(call),
-    ...(typeof call.tool_namespace === 'string' && { tool_namespace: call.tool_namespace }),
+    ...toolIdentity(call, details),
     arguments: stringify((custom ? details.input : details.arguments) ?? call.arguments),
     call_id: stringify(callId),
   });

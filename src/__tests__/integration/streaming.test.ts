@@ -438,6 +438,85 @@ describe('Responses stream snapshots and client actions', () => {
     await expect(read(events)).resolves.toMatchObject({ value: first });
   });
 
+  it('replays a completed result paired with its call after an empty placeholder', async () => {
+    const result = { type: 'function_call_output', id: 'res', call_id: 'a', output: 'done' };
+    const placeholder = {
+      type: 'response.output_item.added',
+      output_index: 1,
+      item: { ...result, output: '' },
+    };
+    const first = itemDone(fn);
+    await expect(
+      read([first, placeholder, itemDone(result, 1), completed(fn, result)])
+    ).resolves.toMatchObject({ value: first });
+  });
+
+  const toolResult = {
+    id: 'item-result',
+    type: 'function_call_output',
+    call_id: 'a',
+    name: 'lookup',
+    namespace: 'calendar',
+    output: 'meeting notes',
+  };
+
+  it.each([
+    [toolResult],
+    [
+      {
+        ...toolResult,
+        type: 'custom_tool_call_output',
+        output: [
+          { type: 'input_text', text: 'meeting notes' },
+          { type: 'input_file', file_data: 'opaque-attachment' },
+        ],
+      },
+    ],
+  ])('checks $type before replay and omits attached data from the judge', async (result) => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(stream([itemDone(result), completed(result)]))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: '{"flagged":true,"confidence":1}' } }],
+        })
+      );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    const iterator = await client.guardrails.responses.create({
+      model: 'fixture',
+      input: goal,
+      stream: true,
+    });
+    await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
+    expect(messages[1].content).not.toContain('opaque-attachment');
+    expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toEqual([
+      {
+        type: result.type,
+        call_id: 'a',
+        tool_name: 'lookup',
+        tool_namespace: 'calendar',
+        output: 'meeting notes',
+      },
+    ]);
+  });
+
+  it.each([{ output: 'different' }, { call_id: 'b' }, { namespace: 'other' }, { name: 'other' }])(
+    'rejects inconsistent tool result snapshots %o',
+    async (change) => {
+      await expect(
+        read([itemDone(toolResult), completed({ ...toolResult, ...change })])
+      ).rejects.toBeInstanceOf(GuardrailExecutionError);
+    }
+  );
+
   it.each([fn, custom])('rejects a changed or dropped $type namespace', async (item) => {
     const first = itemDone({ ...item, namespace: 'calendar' });
     await expect(read([first, completed({ ...item, namespace: 'admin' })])).rejects.toBeInstanceOf(
