@@ -550,6 +550,37 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info.stage_name).toBe('output');
     });
 
+    it.each(['replace', 'delete'])(
+      'retains a setter redaction on an alias to the old info object (%s)',
+      async (action) => {
+        class Result {
+          tripwireTriggered = false;
+          audit: GuardrailResult['info'] = { input_text: 'private' };
+          #current = this.audit;
+          get info() {
+            return this.#current;
+          }
+          set info(next) {
+            this.audit = this.#current;
+            if (action === 'replace') this.audit.input_text = '<hidden>';
+            else delete this.audit.input_text;
+            next.input_text = '<hidden>';
+            this.#current = next;
+          }
+        }
+        const result = new Result();
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        const [first] = await client.runStageGuardrails('input', 'first');
+        const redacted = JSON.stringify(result);
+        expect(redacted).not.toContain('private');
+        result.audit.input_text = 'later';
+        await client.runStageGuardrails('input', 'second');
+        expect(JSON.stringify(first)).toBe(redacted);
+        if (action === 'delete') expect(first).not.toHaveProperty('audit.input_text');
+      }
+    );
+
     it.each(['own', 'inherited', 'getter'])(
       'preserves an %s backing field with a stage setter',
       async (kind) => {

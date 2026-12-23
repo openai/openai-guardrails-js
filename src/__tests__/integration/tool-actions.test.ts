@@ -228,6 +228,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       const name = 'Custom preflight mask';
       let unreadable = true;
       let backup = 'valid';
+      let rejectAssignment = false;
       class Result {
         #details: GuardrailResult['info'] = {};
         tripwireTriggered = false;
@@ -246,6 +247,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
               backup === 'valid' ? { ID: [goal] } : backup === 'unmatched' ? { ID: ['other'] } : {},
             ...(backup === 'none' ? {} : { checked_text: backup === 'valid' ? '<ID>' : goal }),
           };
+          if (rejectAssignment) throw cause;
           if (unreadable && key !== 'info') {
             Object.defineProperty(this.#details, key, {
               get() {
@@ -255,7 +257,8 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
           }
         }
       }
-      defaultSpecRegistry.register(name, () => new Result(), 'Mask the current input');
+      let shared: Result | undefined;
+      defaultSpecRegistry.register(name, () => shared ?? new Result(), 'Mask the current input');
       try {
         for (const strict of [true, false]) {
           const fetch = vi.fn<typeof globalThis.fetch>(async () =>
@@ -290,6 +293,18 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
             expect(fetch).not.toHaveBeenCalled();
           }
           backup = 'valid';
+          if (key === 'info') {
+            for (rejectAssignment of [true, false]) {
+              shared = new Result();
+              for (let attempt = 0; attempt < 2; attempt++) {
+                await expect(request(true)).rejects.toThrow(
+                  strict ? cause : 'Cannot verify preflight replacement'
+                );
+                expect(fetch).not.toHaveBeenCalled();
+              }
+            }
+            shared = undefined;
+          }
           if (!strict && key !== 'info') {
             const report = await request(true);
             expect(report.guardrail_results.preflight[0].executionFailed).toBe(true);

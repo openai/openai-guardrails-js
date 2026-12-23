@@ -285,8 +285,18 @@ export function snapshotStageResult(
   } catch (error) {
     // A custom record can reject a metadata read before staging even
     // begins. Keep the cause out of logs and retain any readable positive.
-    return failedSnapshot(stage, dataDecision(source) === true, error);
+    return unreadableMetadata(source, stage, error);
   }
+}
+
+function unreadableMetadata(
+  source: GuardrailResult,
+  stage: GuardrailResult['info'],
+  error: unknown
+) {
+  const failure = failedSnapshot(stage, dataDecision(source) === true, error);
+  if (stage.stage_name === 'pre_flight') preflightMaskFailures.set(failure, 'unverified');
+  return failure;
 }
 
 // A memoizing getter could cache an unstaged decision or mask on retry.
@@ -423,7 +433,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       try {
         partial = source.info;
       } catch {
-        // Only the pre-assignment masks remain readable.
+        return unreadableMetadata(source, stage, metadataFailure);
       }
     }
     return unstaged(metadataFailure, partial, { hiddenReplacement, text: values.checked_text });
@@ -515,11 +525,15 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         if (assigned === decisionInfo) {
           // Restore only the diagnostics omitted by spread, giving the
           // check's own edits precedence.
-          values = readMetadata(info, false, values);
+          const spread = values;
+          values = readMetadata(info, false, spread);
           const diagnostics = withGuardrailFields(info, values, stage, true);
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
-            if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
+            // A setter can also delete or hide a previously public field.
+            // Never restore the value that was present before that edit.
+            if (hidden[key].enumerable || Object.getOwnPropertyDescriptor(spread, key))
+              Reflect.deleteProperty(hidden, key);
           }
           effective = Object.create(Object.getPrototypeOf(diagnostics), {
             ...hidden,
@@ -574,8 +588,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       let previous: GuardrailResult['info'] | undefined;
       for (const key of Reflect.ownKeys(fields)) {
         if (assigned && fields[key] === assigned) fields[key] = effective;
-        else if (fields[key] === info)
-          fields[key] = previous ??= snapshotGuardrailFields(info, values);
+        // A setter can redact the previous record as well as its replacement.
+        else if (fields[key] === info) fields[key] = previous ??= snapshotGuardrailFields(info, {});
       }
       snapshot = withGuardrailFields(result, fields);
       // Ordinary assignment makes an inherited field enumerable. Preserve
