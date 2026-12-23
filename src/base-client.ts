@@ -529,7 +529,9 @@ export abstract class GuardrailsBaseClient {
       )
     ) {
       payload = payload.flatMap((entry) => {
-        if (entry?.role !== 'user' || !Array.isArray(entry.content)) return [entry];
+        if (entry?.role !== 'user') return [entry];
+        if (typeof entry.content === 'string') return entry.content.trim() ? [entry] : [];
+        if (!Array.isArray(entry.content)) return [entry];
         const content = ContentUtils.extractTextFromMessage(entry);
         return content ? [{ ...entry, content }] : [];
       });

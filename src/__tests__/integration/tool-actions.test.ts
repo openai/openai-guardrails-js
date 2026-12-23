@@ -67,6 +67,64 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       : client.guardrails.responses.create({ ...params, input: goal });
   }
 
+  it.each(['pre_flight', 'input'] as const)(
+    'stops a pending tool result with no text goal during %s',
+    async (stage) => {
+      const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+      const config = {
+        [stage]: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      };
+      const call = { name: 'lookup', arguments: '{}' };
+      const image =
+        api === 'chat'
+          ? { type: 'image_url', image_url: { url: 'https://example.test/private' } }
+          : { type: 'input_image', file_id: 'private', detail: 'auto' };
+      const user = { role: 'user', content: [image] };
+      const messages = [
+        user,
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ type: 'function', id: 'a', function: call }],
+        },
+        { role: 'tool', tool_call_id: 'a', content: 'pending result' },
+      ];
+      const input = [
+        user,
+        { type: 'function_call', call_id: 'a', ...call },
+        { type: 'function_call_output', call_id: 'a', output: 'pending result' },
+      ];
+      const request = async (strict: boolean, blank = false) => {
+        const tail = blank ? [{ role: 'user', content: '  ' }] : [];
+        const client = await GuardrailsOpenAI.create(
+          config,
+          { apiKey: 'test', fetch, maxRetries: 0 },
+          strict
+        );
+        const params = { model: 'fixture', suppressTripwire: true };
+        return api === 'chat'
+          ? client.guardrails.chat.completions.create({
+              ...params,
+              messages: [...messages, ...tail],
+            })
+          : client.guardrails.responses.create({
+              ...params,
+              input: [...input, ...tail] as unknown as import('../../types').Message[],
+            });
+      };
+      await expect(request(true)).rejects.toThrow(/user goal/);
+      await expect(request(true, true)).rejects.toThrow(/user goal/);
+      expect(fetch).not.toHaveBeenCalled();
+      const reported = await request(false);
+      expect(
+        reported.guardrail_results[stage === 'pre_flight' ? 'preflight' : 'input']
+      ).toMatchObject([{ executionFailed: true, tripwireTriggered: false }]);
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  );
+
   it('prioritizes the empty text PII error and still blocks nested PII in reporting mode', async () => {
     const fetch = vi.fn(async () => Response.json(fixture(api, null)));
     const config = { entities: ['EMAIL_ADDRESS'], block: true, detect_encoded_pii: false };

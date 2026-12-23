@@ -277,9 +277,13 @@ export const promptInjectionDetectionCheck: CheckFn<
     const checkedText = JSON.stringify(recentMessages, null, 2);
 
     if (!userIntent.most_recent_message) {
-      // A media-only conversation can acquire its first tool action in
-      // model output, after the request history check has already run.
-      if (outputStart !== undefined && messages.slice(outputStart).some(actionKind)) {
+      // Before dispatch, a pending tool result needs a goal. After dispatch
+      // only new actions belong to this output check.
+      const needsGoal =
+        outputStart === undefined
+          ? actionableMessages.some((message) => actionKind(message) === 'result')
+          : messages.slice(outputStart).some(actionKind);
+      if (needsGoal) {
         throw new Error('Prompt Injection Detection requires a text user goal for tool output');
       }
       return createSkipResult(

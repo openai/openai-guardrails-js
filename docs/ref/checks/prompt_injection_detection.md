@@ -32,9 +32,10 @@ inputs and output of `previous_response_id` before dispatch. The caller needs
 read access to those items. Use one handle per request. Pass the input in
 `create` parameters and avoid request body overrides.
 
-When validating model output, provide a text user goal for tool calls and
-results. Without one the detector reports an execution failure and the default
-policy stops delivery. With namespaced tools, the judge receives the namespace
+Provide a text user goal when checking pending tool results before dispatch
+or new tool actions in model output. An image alone cannot supply a goal.
+Without a goal the detector reports an execution failure and the default
+policy stops the request or delivery. With namespaced tools, the judge receives the namespace
 alongside the name for both stored and newly returned actions.
 
 Use a dedicated client or `withOptions()` for each project. For stored history,
