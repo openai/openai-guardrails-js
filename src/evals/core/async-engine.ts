@@ -13,11 +13,7 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
-import {
-  readGuardrailSerializer,
-  withGuardrailAnnotation,
-  withGuardrailFields,
-} from '../../utils/guardrail-result';
+import { snapshotGuardrailFields, withGuardrailAnnotation } from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -312,9 +308,8 @@ export class AsyncRunEngine implements RunEngine {
       annotated = withGuardrailAnnotation(annotated, 'trigger_message', message);
       trigger = annotated.trigger_message;
     }
-    result.info = withGuardrailFields(annotated, {
+    result.info = snapshotGuardrailFields(annotated, {
       turn_index: annotated.turn_index,
-      toJSON: readGuardrailSerializer(annotated),
       // The message setter may have changed the role to restrict disclosure.
       trigger_role: annotated.trigger_role,
       trigger_message: trigger,

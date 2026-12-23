@@ -343,45 +343,81 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(details).toEqual({ text: 'private' });
     });
 
-    it('lets an info setter compare its original and annotated metadata', async () => {
-      const result = {
-        tripwireTriggered: false,
-        details: { flagged: true } as GuardrailResult['info'],
-        get info() {
-          return this.details;
-        },
-        set info(next) {
-          if (this.details === next || this.details.stage_name === next.stage_name) return;
-          this.details = next;
-          this.tripwireTriggered = next.stage_name === 'output' && next.flagged === true;
-        },
-      };
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
-      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
-      await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
-        GuardrailTripwireTriggered
-      );
-      expect(result.details).toEqual({ flagged: true });
-    });
+    it.each([false, true])(
+      'lets an info setter compare its original and annotated metadata (proxy=%s)',
+      async (proxy) => {
+        const result = {
+          tripwireTriggered: false,
+          details: { flagged: true } as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(next) {
+            if (this.details === next || this.details.stage_name === next.stage_name) return;
+            this.details = next;
+            this.tripwireTriggered = next.stage_name === 'output' && next.flagged === true;
+          },
+        };
+        const guard = createGuardrail('Custom', () =>
+          proxy ? new Proxy(result, {}) : result
+        ) as StageGuardrails['output'][number];
+        client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+        await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        expect(result.details).toEqual({ flagged: true });
+      }
+    );
 
-    it('keeps direct metadata aliases separate across calls without a setter', async () => {
-      const details = { text: 'safe' };
-      const result = {
-        info: details,
-        details,
-        tripwireTriggered: false,
-        toJSON() {
-          return this.tripwireTriggered ? '<hidden>' : this.details.text;
-        },
-      };
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
-      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
-      const [first] = await client.runStageGuardrails('output', 'first');
-      result.tripwireTriggered = true;
-      details.text = 'private';
-      const [second] = await client.runStageGuardrails('output', 'last', undefined, true);
-      expect(JSON.stringify([first, second])).toBe('["safe","<hidden>"]');
-    });
+    it.each([false, true])(
+      'keeps direct metadata aliases separate across calls without a setter (proxy=%s)',
+      async (proxy) => {
+        const details = { text: 'safe' };
+        const result = {
+          info: details,
+          details,
+          tripwireTriggered: false,
+          toJSON() {
+            return this.tripwireTriggered ? '<hidden>' : this.details.text;
+          },
+        };
+        const guard = createGuardrail('Custom', () =>
+          proxy ? new Proxy(result, {}) : result
+        ) as StageGuardrails['output'][number];
+        client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+        const [first] = await client.runStageGuardrails('output', 'first');
+        result.tripwireTriggered = true;
+        details.text = 'private';
+        const [second] = await client.runStageGuardrails('output', 'last', undefined, true);
+        expect(JSON.stringify([first, second])).toBe('["safe","<hidden>"]');
+      }
+    );
+
+    it.each([false, true])(
+      'captures diagnostic text with its decision (proxy=%s)',
+      async (proxy) => {
+        let payload = 'public';
+        const result = {
+          tripwireTriggered: false,
+          info: {},
+          get input_text() {
+            return payload;
+          },
+          toJSON() {
+            return this.tripwireTriggered ? '<hidden>' : this.input_text;
+          },
+        };
+        const guard = createGuardrail('Custom', () =>
+          proxy ? new Proxy(result, {}) : result
+        ) as StageGuardrails['output'][number];
+        client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+        const [first] = await client.runStageGuardrails('output', payload);
+        payload = 'private';
+        result.tripwireTriggered = true;
+        const [second] = await client.runStageGuardrails('output', payload, undefined, true);
+        expect(JSON.stringify([first, second])).toBe('["public","<hidden>"]');
+      }
+    );
 
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
@@ -461,6 +497,42 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(client.applyPreflightModifications('safe', results)).toBe('safe');
       expect(JSON.stringify(results)).not.toContain('private');
     });
+
+    it.each([false, true])(
+      'retains a mask generated by the stage setter (failed=%s)',
+      async (failed) => {
+        const first = {
+          tripwireTriggered: false,
+          details: {} as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(next) {
+            this.details = { ...next, detected_entities: {}, checked_text: '<hidden>' };
+          },
+          get executionFailed() {
+            if (failed) throw new Error('unavailable');
+            return false;
+          },
+        };
+        const checks = [createGuardrail('First', () => first)] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        const input = 'private example';
+        const results = await client.runStageGuardrails(
+          'pre_flight',
+          input,
+          undefined,
+          false,
+          false
+        );
+        if (!failed)
+          results.push({
+            tripwireTriggered: false,
+            info: { detected_entities: {}, checked_text: 'private <hidden>' },
+          });
+        expect(client.applyPreflightModifications(input, results)).toBe('<hidden>');
+      }
+    );
 
     it('retains explicit masks when a second metadata field throws', async () => {
       const cause = new Error('optional mask unavailable');

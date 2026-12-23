@@ -257,6 +257,35 @@ it('retains scores and redactions from a proxy shared across sequential samples'
   expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
+it.each([false, true])(
+  'captures diagnostic text with its trigger role (proxy=%s)',
+  async (proxy) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    let payload = '';
+    const shared = {
+      trigger_message: '<hidden>',
+      trigger_role: '',
+      get input_text() {
+        return payload;
+      },
+      toJSON() {
+        return this.trigger_role === 'user' ? this.input_text : '<hidden>';
+      },
+    };
+    const info = proxy ? new Proxy(shared, {}) : shared;
+    guardrailRun.mockImplementation((_ctx, input) => {
+      payload = String(input);
+      info.trigger_role = payload === 'public' ? 'user' : 'assistant';
+      return { tripwireTriggered: false, info };
+    });
+    const samples = ['public', 'private'].map((content) =>
+      createConversationSample([{ role: 'user', content }])
+    );
+    const results = await engine.run(context, samples, 1);
+    expect(JSON.stringify(results.map((r) => r.details.Jailbreak))).toBe('["public","<hidden>"]');
+  }
+);
+
 it('keeps initially undefined inherited scores and messages separate', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   let current: string;

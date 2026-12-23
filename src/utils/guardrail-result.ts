@@ -31,12 +31,38 @@ function acceptsStageInfo(source: GuardrailResult): boolean {
 
 // Select the serializer now, but only invoke it when the caller serializes
 // the result. Never fall back to raw data if a custom selector fails.
-export function readGuardrailSerializer(source: object): unknown {
+function readGuardrailSerializer(source: object): unknown {
   try {
     return Reflect.get(source, 'toJSON');
   } catch {
     return () => undefined;
   }
+}
+
+// Capture the rest of the record on the annotated receiver. Otherwise a
+// serializer can pair a retained decision with text from a later call.
+export function snapshotGuardrailFields<T extends object>(
+  source: T,
+  fields: Record<PropertyKey, unknown>
+): T {
+  const values: Record<PropertyKey, unknown> = Object.assign(Object.create(null), fields);
+  values.toJSON = readGuardrailSerializer(source);
+  try {
+    for (const key of Reflect.ownKeys(source)) {
+      if (key in values) continue;
+      try {
+        values[key] = Reflect.get(source, key);
+      } catch {
+        // An unreadable diagnostic must neither erase the decision nor
+        // allow a serializer to run without its redaction context.
+        values[key] = undefined;
+        values.toJSON = () => undefined;
+      }
+    }
+  } catch {
+    values.toJSON = () => undefined;
+  }
+  return withGuardrailFields(source, values);
 }
 
 // Setters and serializers may read the same metadata through a second name.
@@ -46,16 +72,21 @@ function detachInfoAliases(
   info: GuardrailResult['info'],
   values: Record<PropertyKey, unknown>
 ): GuardrailResult {
-  if (types.isProxy(source)) return source;
-  const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+  const aliases: Record<PropertyKey, unknown> = Object.create(null);
   let previous: GuardrailResult['info'] | undefined;
-  for (const key of Reflect.ownKeys(fields)) {
-    if (key !== 'info' && fields[key].value === info) {
-      previous ??= withGuardrailFields(info, values);
-      fields[key].value = previous;
+  try {
+    const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+    for (const key of Reflect.ownKeys(fields)) {
+      if (key !== 'info' && fields[key].value === info && Reflect.get(source, key) === info) {
+        previous ??= withGuardrailFields(info, values);
+        aliases[key] = previous;
+      }
     }
+  } catch {
+    // A proxy can deny enumeration without hiding the tripwire.
+    return source;
   }
-  return previous ? Object.create(Object.getPrototypeOf(source), fields) : source;
+  return previous ? withGuardrailFields(source, aliases) : source;
 }
 
 /** Read each field's decision before the same check runs again. */
@@ -103,10 +134,11 @@ export function snapshotStageResult(
       else values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
+  const annotatedInfo = withGuardrailFields(info, values, stage);
   const result = withGuardrailAnnotation(
     detachInfoAliases(source, info, values),
     'info',
-    withGuardrailFields(info, values, stage)
+    annotatedInfo
   );
 
   // Read status and decision independently. A faulty getter must not discard
@@ -132,21 +164,34 @@ export function snapshotStageResult(
     }
   }
   if (!executionFailed) originalException ??= metadataFailure;
+  // A custom setter can produce its own metadata, including a replacement
+  // redaction. Use that record for both masking and serialization.
+  let effective = annotatedInfo;
+  try {
+    const assigned = result.info;
+    if (assigned && assigned !== annotatedInfo) {
+      effective = snapshotGuardrailFields(assigned, {});
+    }
+  } catch (error) {
+    sanitize = true;
+    originalException ??=
+      error instanceof Error ? error : new Error('Guardrail metadata unavailable');
+  }
   // If another diagnostic failed, still mask successfully detected text
   // in reporting mode. Keep those inputs out of serialized failures.
   if (sanitize && stage.stage_name === 'pre_flight') {
     stage = withGuardrailFields(stage, {
-      detected_entities: values.detected_entities,
-      checked_text: values.checked_text,
+      detected_entities: effective.detected_entities,
+      checked_text: effective.checked_text,
     });
   }
   // A check's serializer can depend on an unreadable decision or metadata.
   // Return just the SDK's failure fields in that case, keeping the cause private.
   const snapshot: GuardrailResult = sanitize
     ? { tripwireTriggered, executionFailed: true, info: stage }
-    : withGuardrailFields(result, {
+    : snapshotGuardrailFields(result, {
         tripwireTriggered,
-        toJSON: readGuardrailSerializer(result),
+        info: effective,
         executionFailed,
         originalException,
       });
@@ -160,7 +205,9 @@ export function snapshotStageResult(
     const masks =
       visibleReadFailed || !acceptsStageInfo(source)
         ? []
-        : visible.filter((key) => key === 'detected_entities' || key === 'checked_text');
+        : ['detected_entities', 'checked_text'].filter((key) =>
+            Object.prototype.propertyIsEnumerable.call(effective, key)
+          );
     explicitMasks.set(snapshot.info, masks);
   }
   return snapshot;
@@ -175,7 +222,7 @@ export function withGuardrailAnnotation<T extends object>(
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
   for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
-    if (types.isProxy(owner)) {
+    if (types.isProxy(owner) && key !== 'info') {
       // Do not inject a raw message or an undeclared role into a proxy.
       if (key === 'trigger_message') return source;
       if (key === 'trigger_role') {
@@ -184,7 +231,14 @@ export function withGuardrailAnnotation<T extends object>(
       }
       break;
     }
-    const field = Object.getOwnPropertyDescriptor(owner, key);
+    let field: PropertyDescriptor | undefined;
+    try {
+      field = Object.getOwnPropertyDescriptor(owner, key);
+    } catch (error) {
+      if (!types.isProxy(owner)) throw error;
+      break;
+    }
+    if (!field && types.isProxy(owner)) break;
     if (!field) continue;
     if (field.set) {
       // A setter can update backing fields on an otherwise frozen record.
@@ -192,10 +246,16 @@ export function withGuardrailAnnotation<T extends object>(
       const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
       for (const property of Reflect.ownKeys(descriptors)) {
         const descriptor = descriptors[property];
-        if ('value' in descriptor) descriptor.writable = true;
+        if ('value' in descriptor) {
+          if (types.isProxy(source)) descriptor.value = Reflect.get(source, property);
+          descriptor.writable = true;
+        }
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       field.set.call(copy, value);
+      if (types.isProxy(source)) {
+        return withGuardrailFields(copy, { toJSON: readGuardrailSerializer(source) });
+      }
       return copy;
     }
     if (optional && !('value' in field)) return source;
@@ -211,7 +271,7 @@ export function withGuardrailAnnotation<T extends object>(
  * the prototype used for serialization. Like any shallow copy, this requires
  * methods that depend on private instance state to be bound.
  */
-export function withGuardrailFields<T extends object>(
+function withGuardrailFields<T extends object>(
   source: T,
   values: Record<PropertyKey, unknown>,
   annotations: Record<string, unknown> = {}
