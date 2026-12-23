@@ -536,7 +536,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const char =
           raw.length === 1 ? raw : String.fromCharCode(Number.parseInt(raw.slice(1), 16));
         if (char !== close) {
-          if (MAIL_QUOTES[char] === close && char !== '<') depth++;
+          if (MAIL_QUOTES[char] === close) depth++;
           continue;
         }
         if (depth > 0) {
@@ -548,6 +548,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           detectedUrls.push(unwrapMailTarget(start, value.slice(0, end), opening));
           break;
         }
+        // A symmetric quote inside a word can open a nested pair.
+        if (MAIL_QUOTES[char] === close) depth++;
       }
     }
     return unwrapMailTarget(start, value, opening);

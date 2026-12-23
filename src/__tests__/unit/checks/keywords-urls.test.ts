@@ -2118,15 +2118,23 @@ describe('urls guardrail', () => {
       ['%28', 'Report(1)%20Draft', '%29'],
       ['%28', 'Report%281%29%20Draft', '%29'],
       ['%5B', 'Report[1]%20Draft', '%5D'],
+      ['%3C', 'Report%3C1%3E%20Draft', '%3E'],
+      ['%22', 'Report%221%22%20Draft', '%22'],
+      ['%27', 'Report%271%27%20Draft', '%27'],
+      ['%7B', 'Report%7B1%7D%20Draft', '%7D'],
+      ['%60', 'Report%601%60%20Draft', '%60'],
     ]) {
       const target = `https://example.test/docs/${file}`;
       const config = UrlsConfig.parse({
         allowed_schemes: ['mailto', 'https'],
         url_allow_list: [target],
       });
-      const result = await urls({}, `<mailto:?body=See%20${open}${target}${close}>`, config);
-      expect(result.tripwireTriggered).toBe(false);
-      expect(result.info.allowed).toContain(target);
+      const mail = `mailto:?body=See%20${open}${target}${close}`;
+      for (const input of [mail, `<${mail}>`]) {
+        const result = await urls({}, input, config);
+        expect(result.tripwireTriggered).toBe(false);
+        expect(result.info.allowed).toContain(target);
+      }
     }
   });
 
