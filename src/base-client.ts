@@ -215,24 +215,30 @@ export abstract class GuardrailsBaseClient {
 
     // If an explicit text redaction would have won before, apply any extra
     // literal masks to that text. Otherwise combine all masks on the input.
-    const piiMappings = { ...fallbackMappings, ...explicitMappings };
-    if (
-      typeof data === 'string' &&
-      maskedTextOverride &&
-      Object.keys(fallbackMappings).length &&
-      !piiMatcher(explicitMappings)(normalizePii(data), data).length
-    ) {
-      const normalized = normalizePii(maskedTextOverride);
-      const spans = piiMatcher(fallbackMappings)(normalized, maskedTextOverride);
-      return spans.length ? maskPii(maskedTextOverride, normalized, spans) : maskedTextOverride;
-    }
-    maskedTextOverride ||= fallbackText;
-    if (!maskedTextOverride && Object.keys(piiMappings).length === 0) {
+    const keys = Object.keys(explicitMappings);
+    const extraKeys = Object.keys(fallbackMappings);
+    if (!maskedTextOverride && !fallbackText && !keys.length && !extraKeys.length) {
       return data;
     }
 
+    const primary = piiMatcher(explicitMappings);
+    const extra = extraKeys.length ? piiMatcher(fallbackMappings) : undefined;
+    if (
+      extra &&
+      typeof data === 'string' &&
+      maskedTextOverride &&
+      !primary(normalizePii(data), data).length
+    ) {
+      const normalized = normalizePii(maskedTextOverride);
+      return maskPii(maskedTextOverride, normalized, extra(normalized, maskedTextOverride));
+    }
+    // Match each group independently so a newly recognized mapping cannot
+    // make an existing match look like a label. Resolve overlaps at render time.
+    const findMatches: typeof primary = extra
+      ? (normalized, original) => primary(normalized, original).concat(extra(normalized, original))
+      : primary;
+    maskedTextOverride ||= fallbackText;
     const originalStringData = typeof data === 'string' ? data : undefined;
-    const findMatches = piiMatcher(piiMappings);
 
     const maskText = (text: string): string => {
       if (typeof text !== 'string') {
@@ -266,7 +272,7 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
-      const masks = Object.keys(piiMappings).some((entity) => entity.includes(' '))
+      const masks = keys.concat(extraKeys).some((entity) => entity.includes(' '))
         ? maskPiiParts(
             currentContent
               .filter(ContentUtils.isText)

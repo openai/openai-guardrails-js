@@ -323,15 +323,23 @@ export class AsyncRunEngine implements RunEngine {
     let annotated = withGuardrailFields(info, {}, annotations);
     // Only fill an explicit, empty role slot. A proxy may hide the role
     // entirely or use an inherited accessor to implement redaction.
-    if (types.isProxy(info) && message?.role && annotated.trigger_role === undefined) {
-      const field = Object.getOwnPropertyDescriptor(info, 'trigger_role');
-      if (field && 'value' in field && field.value === undefined) {
-        annotated = withGuardrailFields(annotated, { trigger_role: message.role });
+    let role = annotated.trigger_role;
+    if (message?.role && role === undefined) {
+      if (types.isProxy(info)) {
+        const field = Object.getOwnPropertyDescriptor(info, 'trigger_role');
+        if (field && 'value' in field && field.value === undefined) {
+          annotated = withGuardrailFields(annotated, { trigger_role: message.role });
+          role = message.role;
+        }
+      } else {
+        // Let a role setter initialize redaction on the copy. Getter-only
+        // fields remain untouched.
+        if (Reflect.set(annotated, 'trigger_role', message.role)) role = annotated.trigger_role;
       }
     }
     result.info = withGuardrailFields(annotated, {
       toJSON: readGuardrailSerializer(annotated),
-      trigger_role: annotated.trigger_role,
+      trigger_role: role,
       trigger_message: annotated.trigger_message,
       confidence: annotated.confidence,
     });

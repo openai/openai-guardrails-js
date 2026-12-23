@@ -355,6 +355,26 @@ it('keeps proxy redactions when serializing turn details', async () => {
   expect(JSON.stringify(result.details.Jailbreak)).toBe('"<redacted>"');
 });
 
+it('lets a custom role setter establish redaction on the annotated copy', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info: Record<string, unknown> = {
+    get trigger_role() {
+      return this.role;
+    },
+    set trigger_role(role) {
+      this.role = role;
+    },
+    toJSON() {
+      return this.trigger_role === 'user' ? '<hidden>' : this.trigger_message;
+    },
+  };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(JSON.stringify(result.details.Jailbreak)).toBe('"<hidden>"');
+  expect(info).not.toHaveProperty('role');
+});
+
 it('retains a redacting serializer across later evaluations', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   let redact = true;

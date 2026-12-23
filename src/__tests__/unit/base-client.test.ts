@@ -463,6 +463,29 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it('keeps explicit outer masks when a hidden mapping matches an inner label', async () => {
+      const input = 'Secret\u2066Name\u2069';
+      const hidden = Object.freeze(
+        Object.defineProperty({}, 'detected_entities', {
+          value: { ID: ['Name'] },
+        })
+      );
+      const checks = [
+        createGuardrail('First', () => ({
+          tripwireTriggered: false,
+          info: { detected_entities: { ID: [input] }, checked_text: '<ID>' },
+        })),
+        createGuardrail('Second', () => ({ tripwireTriggered: false, info: hidden })),
+      ] as StageGuardrails['pre_flight'];
+      client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', input);
+      expect(client.applyPreflightModifications(input, results)).toBe('<ID>');
+      const messages: Message[] = [{ role: 'user', content: input }];
+      expect(client.applyPreflightModifications(messages, results)).toEqual([
+        { role: 'user', content: '<ID>' },
+      ]);
+    });
+
     it('preserves inherited mappings passed directly to preflight', () => {
       const first = Object.create({ detected_entities: { ID: ['private'] } });
       const second = { detected_entities: { NAME: ['example'] }, checked_text: 'private <NAME>' };
