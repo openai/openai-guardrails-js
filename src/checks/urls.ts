@@ -225,14 +225,16 @@ function htmlBoundaries(text: string) {
     for (const start of pending) terminated.push(start);
     pending.length = 0;
   }
-  function checkContinuation(until: number, closingPair = false) {
+  function checkContinuation(until: number) {
     if (!pending.length) return;
     const next = text.slice(afterTag, until);
     // Prose such as <strong>A/B testing</strong> can contain slashes.
     // Keep testing the text after the closing tag, and never discard
     // leading separators or a parent path segment inside the element.
     const prose =
-      closingPair && !/^[\\/]|[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/i.test(next.split(/[\s"]/, 1)[0]);
+      elements.length > 0 &&
+      elements[elements.length - 1].start >= pending[0] &&
+      !/^[\\/]|[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/i.test(next.split(/[\s"]/, 1)[0]);
     const separator = (prose ? /[\s"\\]/ : /[\s"\\/]/).exec(next);
     // A following Markdown destination or wrapped URL owns its slashes.
     const label = /^!?\[.*?\]\(/.exec(next);
@@ -308,7 +310,7 @@ function htmlBoundaries(text: string) {
     previous?.children.push(match.index);
     const name = match[2]?.toLowerCase();
     const isVoid = !match[1] && voidTag.test(name);
-    checkContinuation(match.index, !!match[1] && previous?.name === name);
+    checkContinuation(match.index);
     afterTag = end + 1;
     if (!match[1]) pending.push(match.index);
     if (comment || isVoid) complete.add(match.index);
