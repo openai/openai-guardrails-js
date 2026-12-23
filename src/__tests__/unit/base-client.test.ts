@@ -1009,12 +1009,19 @@ describe('GuardrailsBaseClient helpers', () => {
       );
     });
 
-    it.each(['direct', 'assign'])(
+    it.each(['direct', 'assign', 'private flag'])(
       'restores private stage metadata before reusing a cached decision (%s)',
       async (kind) => {
         class Details {
           [key: string]: unknown;
           #stage: string | undefined;
+          #flagged = false;
+          get flagged() {
+            return this.#flagged;
+          }
+          set flagged(value) {
+            this.#flagged = value;
+          }
           get stage_name() {
             return this.#stage;
           }
@@ -1030,12 +1037,21 @@ describe('GuardrailsBaseClient helpers', () => {
             return this.#details;
           }
           set info(next) {
+            if (kind === 'private flag') {
+              const flagged =
+                next.stage_name === 'input' ? blocked.has(this) : next.flagged === true;
+              if (this.#details.flagged === flagged) return;
+              this.#details.flagged = flagged;
+              delete this.cached;
+              return;
+            }
             if (this.#details.stage_name === next.stage_name) return;
             if (kind === 'direct') this.#details.stage_name = next.stage_name;
             else Object.assign(this.#details, next);
             delete this.cached;
           }
           get tripwireTriggered() {
+            if (kind === 'private flag') return this.cached ?? this.#details.flagged;
             return this.cached ?? (this.info.stage_name === 'input' && blocked.has(this));
           }
         }
@@ -1060,9 +1076,9 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each([true, false])(
-      'clears absent stage fields before an in-place setter recomputes a cached decision (strict=%s)',
-      async (strict) => {
+    it.each(['merge', 'replace'])(
+      'clears absent stage fields before an in-place setter recomputes a cached decision (%s)',
+      async (kind) => {
         class Result {
           #details: GuardrailResult['info'] = { guardrail_name: 'Filter' };
           #blocked = true;
@@ -1071,8 +1087,16 @@ describe('GuardrailsBaseClient helpers', () => {
           }
           set info(next) {
             if (this.#details.guardrail_name === next.guardrail_name) return;
+            if (kind === 'replace') {
+              for (const key of Object.keys(this.#details)) {
+                if (!(key in next)) delete this.#details[key];
+              }
+            }
             Object.assign(this.#details, next);
-            this.#blocked = this.#details.stage_name !== 'pre_flight';
+            this.#blocked =
+              kind === 'replace'
+                ? !Object.hasOwn(next, 'stage_name') || next.stage_name === 'input'
+                : this.#details.stage_name !== 'pre_flight';
           }
           get tripwireTriggered() {
             return this.#blocked;
@@ -1086,12 +1110,14 @@ describe('GuardrailsBaseClient helpers', () => {
           input: [guard('Filter')],
           output: [],
         });
-        client.raiseGuardrailErrors = strict;
-        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-          GuardrailTripwireTriggered
-        );
-        expect(result.info).toEqual({ guardrail_name: 'Filter' });
-        expect(result.tripwireTriggered).toBe(true);
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
+          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+            GuardrailTripwireTriggered
+          );
+          expect(result.info).toEqual({ guardrail_name: 'Filter' });
+          expect(result.tripwireTriggered).toBe(true);
+        }
       }
     );
 

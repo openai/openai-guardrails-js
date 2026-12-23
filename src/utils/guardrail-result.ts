@@ -136,7 +136,7 @@ function withStageSetter(
   stage: GuardrailResult['info'],
   values: Record<PropertyKey, unknown>,
   next: GuardrailResult['info'],
-  capture: (result: GuardrailResult) => GuardrailResult
+  capture: () => { snapshot: GuardrailResult; assigned: GuardrailResult['info'] | undefined }
 ): GuardrailResult {
   // A configurable field deleted from a non-extensible record cannot
   // be put back. Refuse to risk destroying the check's own cache.
@@ -147,68 +147,69 @@ function withStageSetter(
   }
   const original = Object.getOwnPropertyDescriptors(source);
   const metadata: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(info);
-  // An in-place setter can merge fields before recalculating private
-  // state. Clear even initially absent stage keys during that merge.
   // Use the values already read on the real instance for private getters.
-  const previousStage = Object.fromEntries(Object.keys(stage).map((key) => [key, values[key]]));
+  // A setter that merges via Object.assign needs the previous stage values
+  // to be enumerable, including those backed by inherited accessors.
+  const previousStage = Object.fromEntries(
+    Object.keys(stage)
+      .filter((key) => key in values)
+      .map((key) => [key, values[key]])
+  );
   const previous = withGuardrailFields(info, values, previousStage, true);
-  const restoreDescriptors = () => {
-    try {
-      restoreFields(info, metadata);
-    } finally {
-      restoreFields(source, original);
-    }
+  // A partial assignment can throw before the staged object is readable.
+  // Only then compare the original's contents to detect in-place updates.
+  const changed = () => {
+    const current = readGuardrailFields(info, {});
+    const keys = Reflect.ownKeys(values);
+    return (
+      keys.length !== Reflect.ownKeys(current).length ||
+      keys.some((key) => !(key in current) || !Object.is(current[key], values[key]))
+    );
   };
-  const restore = (captured: boolean) => {
+  const restore = (captured: ReturnType<typeof capture> | undefined) => {
     try {
-      // Restore through the setter while the staged state is visible.
-      // A setter can update private state before throwing. Pass the real
-      // previous object to a replacement setter and the previous contents
-      // to an in-place setter.
-      // The getter can reject staged reads. Compare the original record
-      // directly so a failed assignment cannot detach untouched metadata.
-      const keys = Reflect.ownKeys(metadata);
-      const inPlace =
-        keys.length !== Reflect.ownKeys(info).length ||
-        keys.some((key) => {
-          const current = Object.getOwnPropertyDescriptor(info, key);
-          return (
-            !current ||
-            !Object.is(current.value, metadata[key].value) ||
-            current.get !== metadata[key].get ||
-            current.set !== metadata[key].set
-          );
-        });
-      // Accessors backed by private fields can change without changing a
-      // descriptor. Supply their previous values as enumerable stage fields
-      // so a setter using Object.assign can reverse the update too.
-      const changed =
-        inPlace ||
-        Object.keys(previousStage).some((key) => !Object.is(info[key], previousStage[key]));
-      source.info = changed ? previous : info;
+      // Use the identity observed during capture. Private state can change
+      // without changing a single descriptor on the metadata object.
+      const assigned = captured?.assigned;
+      if (assigned ? assigned === info : changed()) {
+        // Remove newly added fields before the setter recalculates its
+        // decision. A missing field can differ from an explicit undefined.
+        removeAddedFields(info, metadata);
+        source.info = previous;
+      } else {
+        source.info = info;
+      }
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
       if (captured) throw error;
     } finally {
-      restoreDescriptors();
+      try {
+        restoreFields(info, metadata);
+      } finally {
+        restoreFields(source, original);
+      }
     }
   };
-  let captured: GuardrailResult | undefined;
+  let captured: ReturnType<typeof capture> | undefined;
   try {
     source.info = next;
-    captured = capture(source);
-    return captured;
+    captured = capture();
+    return captured.snapshot;
   } finally {
-    restore(captured !== undefined);
+    restore(captured);
   }
 }
 
-function restoreFields(record: object, original: PropertyDescriptorMap) {
+function removeAddedFields(record: object, original: PropertyDescriptorMap) {
   for (const key of Reflect.ownKeys(record)) {
     if (!Object.getOwnPropertyDescriptor(original, key) && !Reflect.deleteProperty(record, key)) {
       throw new TypeError('Cannot restore guardrail field');
     }
   }
+}
+
+function restoreFields(record: object, original: PropertyDescriptorMap) {
+  removeAddedFields(record, original);
   Object.defineProperties(record, original);
 }
 
@@ -419,11 +420,12 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   // those for the retained snapshot without feeding them into decisions.
   const decisionInfo = { ...annotatedInfo };
   let captured: GuardrailResult | undefined;
+  let stagedInfo: GuardrailResult['info'] | undefined;
   try {
     if (mode === 'setter') {
-      return withStageSetter(source, info, stage, values, decisionInfo, (record) => {
-        captured = capture(record);
-        return captured;
+      return withStageSetter(source, info, stage, values, decisionInfo, () => {
+        captured = capture(source);
+        return { snapshot: captured, assigned: stagedInfo };
       });
     }
     if (mode === 'readonly') return capture(withGuardrailFields(source, { info: decisionInfo }));
@@ -495,6 +497,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     let assigned = decisionInfo;
     try {
       assigned = result.info;
+      stagedInfo = assigned;
       if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
         effective = withGuardrailFields(assigned, readMetadata(assigned, true));
         if (assigned === decisionInfo) {
