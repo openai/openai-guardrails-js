@@ -602,6 +602,37 @@ describe('GuardrailsBaseClient helpers', () => {
     );
 
     it.each([true, false])(
+      'keeps the original receiver and its in-place stage update together (strict=%s)',
+      async (strict) => {
+        const blocked = new WeakSet<object>();
+        const details: GuardrailResult['info'] = { detail: 'initial' };
+        const result = Object.freeze({
+          details,
+          get info() {
+            return this.details;
+          },
+          set info(value) {
+            Object.assign(this.details, value);
+          },
+          get tripwireTriggered(): boolean {
+            return blocked.has(this) && result.info.stage_name === 'input';
+          },
+        });
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        const [safe] = await client.runStageGuardrails('output', 'text');
+        expect(safe.tripwireTriggered).toBe(false);
+        expect(result.info).toBe(details);
+        expect(details).toEqual({ detail: 'initial' });
+      }
+    );
+
+    it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
       async (strict) => {
         class Result {

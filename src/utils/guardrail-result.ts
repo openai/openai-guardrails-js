@@ -138,12 +138,14 @@ export function snapshotGuardrailFields<T extends object>(
   return withGuardrailFields(source, readGuardrailFields(source, fields));
 }
 
+type MetadataCopy = { original: GuardrailResult['info']; copy: GuardrailResult['info'] };
+
 // An info setter can update an existing backing record in place. Keep that
 // record's own setters intact until the stage annotation has run.
 function detachInfoAliases(
   source: GuardrailResult,
   info: GuardrailResult['info']
-): GuardrailResult {
+): { receiver: GuardrailResult; metadata?: MetadataCopy } {
   const aliases: Record<PropertyKey, unknown> = Object.create(null);
   let previous: GuardrailResult['info'] | undefined;
   try {
@@ -166,15 +168,14 @@ function detachInfoAliases(
     }
   } catch {
     // A proxy can deny enumeration without hiding the tripwire.
-    return source;
+    return { receiver: source };
   }
-  return previous ? withGuardrailFields(source, aliases) : source;
-}
-
-function classReceiver(source: object): boolean {
-  if (types.isProxy(source)) return false;
-  const prototype = Object.getPrototypeOf(source);
-  return !!prototype && prototype !== Object.prototype;
+  return previous
+    ? {
+        receiver: withGuardrailFields(source, aliases),
+        metadata: { original: info, copy: previous },
+      }
+    : { receiver: source };
 }
 
 type TurnInfo = GuardrailResult['info'];
@@ -258,40 +259,51 @@ export function withTurnReceiver(
 function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | 'originalException'>(
   source: GuardrailResult,
   annotated: GuardrailResult,
-  key: K
+  key: K,
+  metadata: MetadataCopy | undefined
 ): GuardrailResult[K] {
-  if (types.isProxy(source)) return annotated[key];
+  if (types.isProxy(source) || !(key in source)) return annotated[key];
   const property = Object.getOwnPropertyDescriptor(source, key);
-  if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
+  if (property && 'value' in property) return annotated[key];
   const mode = stageInfoMode(source);
   const readWithStage = () => {
     if (mode === 'readonly') return source[key];
     // A setter may store stage metadata in a backing field. Temporarily
     // expose the copied data changes to getters that need the real receiver.
     const fields = mode === 'setter' ? Reflect.ownKeys(annotated) : ['info'];
-    const restore = new Map<PropertyKey, PropertyDescriptor | undefined>();
-    try {
-      for (const field of fields) {
-        const next = Object.getOwnPropertyDescriptor(annotated, field);
+    const restore: (() => void)[] = [];
+    function expose(target: object, copy: object, keys: PropertyKey[]) {
+      for (const field of keys) {
+        const next = Object.getOwnPropertyDescriptor(copy, field);
         if (!next || !('value' in next)) continue;
-        const slot = Object.getOwnPropertyDescriptor(source, field);
-        if (
-          slot ? !slot.writable || Object.is(slot.value, next.value) : !Object.isExtensible(source)
-        )
-          continue;
+        // For an in-place setter we already staged the metadata itself.
+        // Keep the original alias, including on frozen result objects.
+        if (metadata && next.value === metadata.copy) continue;
+        const slot = Object.getOwnPropertyDescriptor(target, field);
+        if (slot && Object.is(slot.value, next.value)) continue;
+        if (slot ? !slot.writable : !Object.isExtensible(target)) {
+          throw new TypeError('Cannot expose staged guardrail metadata');
+        }
         Object.defineProperty(
-          source,
+          target,
           field,
           slot ? { value: next.value } : { ...next, configurable: true }
         );
-        restore.set(field, slot);
+        restore.push(() => {
+          if (slot) Object.defineProperty(target, field, slot);
+          else Reflect.deleteProperty(target, field);
+        });
       }
+    }
+    try {
+      if (metadata) {
+        if (types.isProxy(metadata.original)) throw new TypeError('Cannot stage proxied metadata');
+        expose(metadata.original, metadata.copy, Reflect.ownKeys(metadata.copy));
+      }
+      expose(source, annotated, fields);
       return source[key];
     } finally {
-      for (const [field, slot] of restore) {
-        if (slot) Object.defineProperty(source, field, slot);
-        else Reflect.deleteProperty(source, field);
-      }
+      for (const reset of restore.reverse()) reset();
     }
   };
   if (mode === 'writable') return readWithStage();
@@ -339,13 +351,12 @@ export function snapshotStageResult(
   const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage, true);
   let result: GuardrailResult;
+  let metadata: MetadataCopy | undefined;
   let decisionUnavailable = false;
   try {
-    result = withGuardrailAnnotation(
-      mode === 'setter' ? detachInfoAliases(source, info) : source,
-      'info',
-      annotatedInfo
-    );
+    const detached = mode === 'setter' ? detachInfoAliases(source, info) : undefined;
+    result = withGuardrailAnnotation(detached?.receiver ?? source, 'info', annotatedInfo);
+    metadata = detached?.metadata;
   } catch (error) {
     // A setter (including private backing storage) can reject the copy.
     // A setter can change the decision itself. Without it, even a readable
@@ -362,15 +373,16 @@ export function snapshotStageResult(
   let originalException: Error | undefined;
   let sanitize = false;
   try {
-    executionFailed = readDecisionField(source, result, 'executionFailed');
-    if (executionFailed) originalException = readDecisionField(source, result, 'originalException');
+    executionFailed = readDecisionField(source, result, 'executionFailed', metadata);
+    if (executionFailed)
+      originalException = readDecisionField(source, result, 'originalException', metadata);
   } catch (error) {
     sanitize = true;
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
   let tripwireTriggered = false;
   try {
-    tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered');
+    tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered', metadata);
   } catch (error) {
     decisionUnavailable = true;
     sanitize = true;
