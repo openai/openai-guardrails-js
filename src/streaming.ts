@@ -5,6 +5,7 @@ import { StreamOutput } from './streaming-output';
 import type { GuardrailResult } from './types';
 import { type NormalizedConversationEntry, outputStarts, streamChecks } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
+import { choiceChecks } from './utils/guardrail-result';
 
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS = 16_384;
@@ -46,10 +47,12 @@ async function validateStream(
   checkActive();
   if (stream.controller?.signal.aborted) throw new APIUserAbortError();
   const choices = output.finish();
+  const pending = choices.length > 1 ? new Map<object, Promise<GuardrailResult>>() : undefined;
   const results = await Promise.all(
     choices.map(({ text, entries, textFields }) => {
       const conversation = history.concat(entries);
       outputStarts.set(conversation, history.length);
+      if (pending) choiceChecks.set(conversation, pending);
       streamChecks.set(conversation, { checkActive, textFields });
       return client.runStageGuardrails('output', text, conversation, true, false);
     })

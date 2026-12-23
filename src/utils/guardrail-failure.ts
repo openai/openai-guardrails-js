@@ -1,5 +1,6 @@
-import { GuardrailTripwireTriggered } from '../exceptions';
+import { GuardrailExecutionError, GuardrailTripwireTriggered } from '../exceptions';
 import type { GuardrailResult } from '../types';
+import { isDecisionUnavailable } from './guardrail-result';
 
 type GuardrailFailure =
   | { kind: 'execution'; error: Error }
@@ -25,6 +26,12 @@ export function getGuardrailFailure(
     const violation = results.find((result) => result.tripwireTriggered);
     if (violation) {
       return { kind: 'tripwire', error: new GuardrailTripwireTriggered(violation) };
+    }
+    if (results.some(isDecisionUnavailable)) {
+      return {
+        kind: 'execution',
+        error: new GuardrailExecutionError('Guardrail decision unavailable'),
+      };
     }
   }
   return undefined;

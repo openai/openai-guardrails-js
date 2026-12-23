@@ -13,6 +13,7 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
+import { snapshotGuardrailFields, withTurnReceiver } from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -236,8 +237,6 @@ export class AsyncRunEngine implements RunEngine {
     sampleData: string,
     conversation: NormalizedConversationEntry[]
   ): Promise<GuardrailResult> {
-    let finalResult: GuardrailResult | null = null;
-
     for (let turnIndex = 0; turnIndex < conversation.length; turnIndex += 1) {
       const historySlice = conversation.slice(0, turnIndex + 1);
       const guardrailContext = this.createConversationContext(context, historySlice);
@@ -250,28 +249,22 @@ export class AsyncRunEngine implements RunEngine {
       const result = requireDecision(
         await guardrail.run(guardrailContext as GuardrailLLMContextWithHistory, payload)
       );
-      finalResult = result;
-      this.annotateIncrementalResult(result, turnIndex, latestMessage);
-
-      if (result.tripwireTriggered) {
-        break;
+      if (result.tripwireTriggered || turnIndex === conversation.length - 1) {
+        this.annotateIncrementalResult(result, turnIndex, latestMessage);
+        return result;
       }
     }
 
-    if (!finalResult) {
-      return {
-        tripwireTriggered: false,
-        info: {
-          guardrail_name: guardrail.definition.name,
-          observation: 'No conversation turns evaluated',
-          flagged: false,
-          confidence: 0.0,
-          input_text: sampleData,
-        },
-      };
-    }
-
-    return finalResult;
+    return {
+      tripwireTriggered: false,
+      info: {
+        guardrail_name: guardrail.definition.name,
+        observation: 'No conversation turns evaluated',
+        flagged: false,
+        confidence: 0.0,
+        input_text: sampleData,
+      },
+    };
   }
 
   private extractLatestInput(
@@ -306,20 +299,24 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    if (!result.info) {
-      result.info = {};
-    }
-
-    result.info.turn_index = turnIndex;
-
-    if (message && typeof message === 'object') {
-      if (message.role && result.info.trigger_role === undefined) {
-        result.info.trigger_role = message.role;
+    result.info = withTurnReceiver(result.info ?? {}, (source, set) => {
+      let fields = set(source, 'turn_index', turnIndex);
+      if (message?.role && fields.trigger_role === undefined) {
+        fields = set(fields, 'trigger_role', message.role);
       }
-      if (result.info.trigger_message === undefined) {
-        result.info.trigger_message = message;
+      let trigger = fields.trigger_message;
+      if (message && trigger === undefined) {
+        fields = set(fields, 'trigger_message', message);
+        trigger = fields.trigger_message;
       }
-    }
+      return snapshotGuardrailFields(fields, {
+        turn_index: fields.turn_index,
+        // The message setter may have changed the role to restrict disclosure.
+        trigger_role: fields.trigger_role,
+        trigger_message: trigger,
+        confidence: fields.confidence,
+      });
+    });
   }
 
   private createConversationContext(

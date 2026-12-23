@@ -29,6 +29,13 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
+import {
+  choiceChecks,
+  isExplicitMask,
+  maskForMessage,
+  preflightMaskFailures,
+  snapshotStageResult,
+} from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -184,28 +191,76 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const piiMappings: Record<string, string> = {};
+    const explicitMappings: Record<string, string> = Object.create(null);
+    const fallbackMappings: Record<string, string> = Object.create(null);
     let maskedTextOverride: string | undefined;
+    let fallbackText: string | undefined;
+    let recoveredTextOnly = false;
+    const replacements = new Set<string>();
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
+        // Optional prototype fields can be present without a mapping. Keep
+        // rejecting malformed explicit mappings as before.
+        // A partial mask must combine with other redactions on strings.
+        // Ordinary literal priority could discard either check's text.
+        const explicit =
+          isExplicitMask(result.info, 'detected_entities') &&
+          !(typeof data === 'string' && preflightMaskFailures.has(result));
+        if (detected == null && !explicit) continue;
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
-            piiMappings[entity] = `<${entityType}>`;
+            // The previous dictionary dropped this property name. Treat it
+            // as a new match so it cannot displace an existing text mask.
+            const mappings =
+              explicit && entity !== '__proto__' ? explicitMappings : fallbackMappings;
+            mappings[entity] = `<${entityType}>`;
           }
         }
-        if (typeof result.info.checked_text === 'string' && !maskedTextOverride) {
-          maskedTextOverride = result.info.checked_text;
+        const checkedText = result.info.checked_text;
+        if (typeof checkedText === 'string' && checkedText !== data) {
+          const textOnly = !hasLiteralMasks(detected);
+          if (textOnly) replacements.add(checkedText);
+          if (explicit && isExplicitMask(result.info, 'checked_text')) {
+            maskedTextOverride ||= checkedText;
+          } else {
+            fallbackText ||= checkedText;
+            recoveredTextOnly ||= textOnly;
+          }
         }
       }
     }
 
-    if (!maskedTextOverride && Object.keys(piiMappings).length === 0) {
+    // If an explicit text redaction would have won before, apply any extra
+    // literal masks to that text. Otherwise combine all masks on the input.
+    const keys = Object.keys(explicitMappings);
+    const extraKeys = Object.keys(fallbackMappings);
+    if (!maskedTextOverride && fallbackText === undefined && !keys.length && !extraKeys.length) {
       return data;
     }
 
+    const primary = piiMatcher(explicitMappings);
+    const extra = extraKeys.length ? piiMatcher(fallbackMappings) : undefined;
+    // Match each group independently so a newly recognized mapping cannot
+    // make an existing match look like a label. Resolve overlaps at render time.
+    const findMatches: typeof primary = extra
+      ? (normalized, original) => primary(normalized, original).concat(extra(normalized, original))
+      : primary;
+    // A recovered text-only mask has no literal spans to combine. Apply
+    // disjoint literal masks to its text, retaining legacy override priority.
+    if (typeof data === 'string' && (recoveredTextOnly || extra)) {
+      if (maskedTextOverride && !primary(normalizePii(data), data).length) {
+        replacements.add(maskedTextOverride);
+      }
+      if (replacements.size > 1) {
+        throw new GuardrailExecutionError('Conflicting preflight text replacements');
+      }
+      for (const replacement of replacements) {
+        return combineTextMask(data, replacement, findMatches);
+      }
+    }
+    maskedTextOverride ||= fallbackText;
     const originalStringData = typeof data === 'string' ? data : undefined;
-    const findMatches = piiMatcher(piiMappings);
 
     const maskText = (text: string): string => {
       if (typeof text !== 'string') {
@@ -239,7 +294,7 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
-      const masks = Object.keys(piiMappings).some((entity) => entity.includes(' '))
+      const masks = keys.concat(extraKeys).some((entity) => normalizePii(entity).includes(' '))
         ? maskPiiParts(
             currentContent
               .filter(ContentUtils.isText)
@@ -411,6 +466,7 @@ export abstract class GuardrailsBaseClient {
           : undefined;
       const start = output && outputStarts.get(output);
       const stream = output && streamChecks.get(output);
+      const pending = output && choiceChecks.get(output);
       const fields =
         output && start !== undefined ? outputFields(text, output.slice(start)) : [text];
       if (stream) fields.push(...stream.textFields);
@@ -427,14 +483,12 @@ export abstract class GuardrailsBaseClient {
         stream?.checkActive();
         try {
           const result = await guardrail.run(ctx, field);
-          result.info = {
-            ...result.info,
+          return snapshotStageResult(result, {
             stage_name: stageName,
             guardrail_name: guardrail.definition.name,
             media_type: guardrail.definition.mediaType,
             detected_content_type: detectedContentType,
-          };
-          return result;
+          });
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);
           return {
@@ -463,7 +517,16 @@ export abstract class GuardrailsBaseClient {
       for (const [index, field] of fields.entries()) {
         const checks = index === 0 ? compatibleGuardrails : perField;
         if (!checks.length) break;
-        const promises = checks.map((guardrail) => run(guardrail, field));
+        const promises = checks.map((guardrail) => {
+          // Keep alternatives and independent checks concurrent. A given
+          // check must finish capturing its result before it can reuse it.
+          const previous = pending?.get(guardrail);
+          const current = previous
+            ? previous.then(() => run(guardrail, field))
+            : run(guardrail, field);
+          pending?.set(guardrail, current);
+          return current;
+        });
         // run converts check errors into results. Never discard a rejection
         // if even constructing that failure result throws.
         results.push(...(await Promise.all(promises)));
@@ -573,6 +636,7 @@ export abstract class GuardrailsBaseClient {
             (choice) => ({ ...llmResponse, choices: [choice] }) as OpenAIResponseType
           )
         : [llmResponse];
+    const pending = responses.length > 1 ? new Map<object, Promise<GuardrailResult>>() : undefined;
     const resultsByChoice = await Promise.all(
       responses.map((response) => {
         const completeConversation = this.appendLlmResponseToConversation(
@@ -580,6 +644,7 @@ export abstract class GuardrailsBaseClient {
           response
         );
         outputStarts.set(completeConversation, normalizedHistory.length);
+        if (pending) choiceChecks.set(completeConversation, pending);
         return this.runStageGuardrails(
           'output',
           this.extractResponseText(response),
@@ -610,6 +675,58 @@ const earlierUserTurn = Symbol('earlier user turn');
 // Tool arguments and tool results can be nested inside the message array.
 export function snapshotInput(input: string | Message[]): string | Message[] {
   return Array.isArray(input) ? JSON.parse(JSON.stringify(input)) : input;
+}
+
+function hasLiteralMasks(detected: object): boolean {
+  return Object.values(detected).some((values) => values.length > 0);
+}
+
+// A text-only edit can remove part of a sensitive value, preventing a
+// literal match on the result. Only combine masks when each original match
+// still lies in an unchanged prefix or suffix and is covered at that offset.
+function combineTextMask(
+  original: string,
+  replacement: string,
+  match: ReturnType<typeof piiMatcher>
+): string {
+  const before = normalizePii(original);
+  const after = normalizePii(replacement);
+  const spans = match(after, replacement);
+  const protectedSpans = match(before, original);
+  if (protectedSpans.length) {
+    if (
+      !replacement ||
+      replacement ===
+        maskPii(
+          original,
+          before,
+          protectedSpans.map((span) => ({ ...span }))
+        )
+    )
+      return replacement;
+    const limit = Math.min(before.length, after.length);
+    let prefix = 0;
+    while (prefix < limit && before[prefix] === after[prefix]) prefix++;
+    let suffix = 0;
+    while (
+      suffix < limit - prefix &&
+      before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+    )
+      suffix++;
+    const coverage = new Set(spans.map(({ start, end }) => `${start}:${end}`));
+    for (const { start, end } of protectedSpans) {
+      const offset = end <= prefix ? 0 : after.length - before.length;
+      if (
+        (end > prefix && start < before.length - suffix) ||
+        !coverage.has(`${start + offset}:${end + offset}`)
+      ) {
+        throw new GuardrailExecutionError(
+          'Cannot combine a text replacement with an overlapping PII mask'
+        );
+      }
+    }
+  }
+  return maskPii(replacement, after, spans);
 }
 
 /** Prepare the exact request and history used by both guarded create methods. */
@@ -666,6 +783,52 @@ export async function prepareRequest(
     });
   }
 
+  // Verify partial redactions using the same representation that will be sent.
+  function maskMessage(message: Message, text: string, results: GuardrailResult[]): Message {
+    let recovered = false;
+    let textOnly = false;
+    for (const { info } of results) {
+      if (!info?.detected_entities || typeof info.detected_entities !== 'object') continue;
+      const literals = hasLiteralMasks(info.detected_entities);
+      const edited = typeof info.checked_text === 'string' && info.checked_text !== text;
+      textOnly ||= edited && !literals;
+      recovered ||=
+        ((edited || literals) && !isExplicitMask(info, 'detected_entities')) ||
+        (edited && !isExplicitMask(info, 'checked_text'));
+    }
+    if (recovered && textOnly) {
+      // Only this turn owns the checked text. Preserve the whitespace
+      // trimmed by extractTextFromMessage and never replay it on other turns.
+      const replace = (content: string) =>
+        client.applyPreflightModifications(
+          content,
+          results.map((result) => maskForMessage(result, text, content))
+        ) as string;
+      if (typeof message.content === 'string') {
+        return { ...message, content: replace(message.content) };
+      } else if (Array.isArray(message.content)) {
+        // A text-only replacement has no offsets to place it across
+        // multiple parts. Keep this request from sending the original.
+        if (message.content.filter(ContentUtils.isText).length !== 1) {
+          throw new GuardrailExecutionError(
+            'Cannot apply a text-only mask across multiple text parts'
+          );
+        }
+        return {
+          ...message,
+          content: message.content.map((part) =>
+            ContentUtils.isText(part)
+              ? { ...part, text: replace((part as TextContentPart).text) }
+              : part
+          ),
+        };
+      }
+      return message;
+    }
+    const modified = client.applyPreflightModifications([message], results) as Message[];
+    return modified[0];
+  }
+
   const preflightHistory = history();
   const preflightResults: GuardrailResult[] = [];
   for (const { text, index } of turns) {
@@ -676,6 +839,22 @@ export async function prepareRequest(
     );
     preflightResults.push(...results);
     for (const result of results) {
+      const maskFailure = preflightMaskFailures.get(result);
+      if (maskFailure) {
+        let masked = text;
+        if (maskFailure === 'partial') {
+          if (typeof data === 'string') {
+            masked = client.applyPreflightModifications(data, [result]) as string;
+          } else if (index >= 0) {
+            masked = ContentUtils.extractTextFromMessage(maskMessage(data[index], text, [result]));
+          }
+        }
+        if (masked === text) {
+          throw new GuardrailExecutionError(
+            'Cannot verify preflight replacement for the current input'
+          );
+        }
+      }
       if (
         text &&
         result.info?.guardrail_name === 'Contains PII' &&
@@ -689,8 +868,7 @@ export async function prepareRequest(
     if (typeof data === 'string') {
       data = client.applyPreflightModifications(data, results) as string;
     } else if (index >= 0) {
-      const modified = client.applyPreflightModifications([data[index]], results) as Message[];
-      data[index] = modified[0];
+      data[index] = maskMessage(data[index], text, results);
     }
 
     // The client also masks repeated literals outside their original

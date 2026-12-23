@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
+import type { GuardrailResult } from '../../types';
 
 const require = createRequire(import.meta.url);
-const { GuardrailsOpenAI, GuardrailTripwireTriggered } =
+const { defaultSpecRegistry, GuardrailsOpenAI, GuardrailTripwireTriggered } =
   require('../../..') as typeof import('../../index');
 
 const goal = 'Look up the schedule';
@@ -44,6 +45,63 @@ function fixture(api: 'chat' | 'responses', text: string | null, finalInput = la
     ],
   };
 }
+
+it.each([true, false])(
+  'blocks a flagged first Chat choice before releasing any output (stream=%s)',
+  async (stream) => {
+    const name = 'Shared choice check';
+    const result: GuardrailResult = { tripwireTriggered: false, info: {} };
+    defaultSpecRegistry.register(
+      name,
+      async (_ctx, text: string) => {
+        result.tripwireTriggered = text === 'flagged';
+        return result;
+      },
+      'Check each choice'
+    );
+    try {
+      const choices = ['flagged', 'safe'].map((content, index) => ({
+        index,
+        finish_reason: 'stop',
+        [stream ? 'delta' : 'message']: { role: 'assistant', content },
+      }));
+      const output = { object: stream ? 'chat.completion.chunk' : 'chat.completion', choices };
+      const fetch = async () =>
+        stream
+          ? new Response(`data: ${JSON.stringify(output)}\n\ndata: [DONE]\n\n`, {
+              headers: { 'content-type': 'text/event-stream' },
+            })
+          : Response.json(output);
+      const client = await GuardrailsOpenAI.create(
+        { output: { guardrails: [{ name, config: {} }] } },
+        { apiKey: 'test', fetch, maxRetries: 0 }
+      );
+      const request = async (suppressTripwire: boolean) => {
+        const params = {
+          model: 'fixture',
+          messages: [{ role: 'user', content: goal }],
+          n: 2,
+          suppressTripwire,
+        };
+        if (stream) {
+          const events = await client.guardrails.chat.completions.create({
+            ...params,
+            stream: true,
+          });
+          for await (const event of events) return event.guardrail_results.output;
+          throw new Error('Expected a Chat event');
+        }
+        const response = await client.guardrails.chat.completions.create(params);
+        return response.guardrail_results.output;
+      };
+      await expect(request(false)).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      const reported = await request(true);
+      expect(reported.map((r) => r.tripwireTriggered)).toEqual([true, false]);
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  }
+);
 
 describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
   async function check(
@@ -162,6 +220,383 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     const expected = [true, false, true, false];
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
+
+  it.each(['info', 'detected_entities', 'checked_text'])(
+    'withholds input when a preflight setter produces unreadable %s',
+    async (key) => {
+      const cause = new Error('mask unavailable');
+      const name = 'Custom preflight mask';
+      let unreadable = true;
+      let backup = 'valid';
+      let rejectAssignment = false;
+      class Result {
+        #details: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        get info() {
+          if (unreadable && key === 'info' && this.#details.stage_name) throw cause;
+          return this.#details;
+        }
+        set info(next) {
+          if (!next.stage_name) {
+            this.#details = next;
+            return;
+          }
+          this.#details = {
+            ...next,
+            detected_entities:
+              backup === 'valid' ? { ID: [goal] } : backup === 'unmatched' ? { ID: ['other'] } : {},
+            ...(backup === 'none' ? {} : { checked_text: backup === 'valid' ? '<ID>' : goal }),
+          };
+          if (rejectAssignment) throw cause;
+          if (unreadable && key !== 'info') {
+            Object.defineProperty(this.#details, key, {
+              get() {
+                throw cause;
+              },
+            });
+          }
+        }
+      }
+      let shared: Result | undefined;
+      defaultSpecRegistry.register(name, () => shared ?? new Result(), 'Mask the current input');
+      try {
+        for (const strict of [true, false]) {
+          const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+            Response.json(fixture(api, 'ok'))
+          );
+          const client = await GuardrailsOpenAI.create(
+            { pre_flight: { guardrails: [{ name, config: {} }] } },
+            { apiKey: 'test', fetch, maxRetries: 0 },
+            strict
+          );
+          const request = (suppressTripwire = false) =>
+            api === 'chat'
+              ? client.guardrails.chat.completions.create({
+                  model: 'fixture',
+                  suppressTripwire,
+                  messages: [{ role: 'user', content: goal }],
+                })
+              : client.guardrails.responses.create({
+                  model: 'fixture',
+                  input: goal,
+                  suppressTripwire,
+                });
+          unreadable = true;
+          backup = 'valid';
+          if (strict) await expect(request()).rejects.toBe(cause);
+          else await expect(request()).rejects.toThrow('Guardrail decision unavailable');
+          expect(fetch).not.toHaveBeenCalled();
+          for (backup of ['none', 'unmatched']) {
+            await expect(request(true)).rejects.toThrow(
+              strict ? cause : 'Cannot verify preflight replacement'
+            );
+            expect(fetch).not.toHaveBeenCalled();
+          }
+          backup = 'valid';
+          if (key === 'info') {
+            for (rejectAssignment of [true, false]) {
+              shared = new Result();
+              for (let attempt = 0; attempt < 2; attempt++) {
+                await expect(request(true)).rejects.toThrow(
+                  strict ? cause : 'Cannot verify preflight replacement'
+                );
+                expect(fetch).not.toHaveBeenCalled();
+              }
+            }
+            shared = undefined;
+          }
+          if (!strict && key !== 'info') {
+            const report = await request(true);
+            expect(report.guardrail_results.preflight[0].executionFailed).toBe(true);
+            const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+            expect(api === 'chat' ? body.messages[0].content : body.input).toBe('<ID>');
+            fetch.mockClear();
+          }
+          unreadable = false;
+          await request();
+          expect(fetch).toHaveBeenCalledOnce();
+          const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+          expect(api === 'chat' ? body.messages[0].content : body.input).toBe('<ID>');
+        }
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
+
+  async function expectInputStopped(
+    result: GuardrailResult,
+    strict: boolean,
+    allowNext?: () => void,
+    attempts = 1
+  ) {
+    const name = 'Custom input decision';
+    defaultSpecRegistry.register(name, () => result, 'Check the current stage');
+    try {
+      const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+      const client = await GuardrailsOpenAI.create(
+        { input: { guardrails: [{ name, config: {} }] } },
+        { apiKey: 'test', fetch, maxRetries: 0 },
+        strict
+      );
+      const request = () =>
+        api === 'chat'
+          ? client.guardrails.chat.completions.create({
+              model: 'fixture',
+              messages: [{ role: 'user', content: goal }],
+            })
+          : client.guardrails.responses.create({ model: 'fixture', input: goal });
+      for (let i = 0; i < attempts; i++) {
+        await expect(request()).rejects.toThrow(GuardrailTripwireTriggered);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+      if (allowNext) {
+        allowNext();
+        await request();
+        expect(fetch).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
+  }
+
+  it.each([true, false])(
+    'stops dispatch when a stage setter deletes a cached negative (strict=%s)',
+    async (strict) => {
+      class Result {
+        details: { flagged: boolean; stage_name?: string } = { flagged: true };
+        cached?: boolean = false;
+        get info() {
+          return this.details;
+        }
+        set info(value) {
+          this.details = value;
+          delete this.cached;
+        }
+        get tripwireTriggered() {
+          return this.cached ?? (this.details.stage_name === 'input' && this.details.flagged);
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict, undefined, 2);
+      expect(result).not.toHaveProperty('cached');
+      expect(result.details).toMatchObject({ flagged: true, stage_name: 'input' });
+    }
+  );
+
+  it.each([true, false])(
+    'reads a decision getter revealed by cache invalidation on the original result (strict=%s)',
+    async (strict) => {
+      const blocked = new WeakSet<object>();
+      class Result {
+        details: GuardrailResult['info'] = {};
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = next;
+          Reflect.deleteProperty(this, 'tripwireTriggered');
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && blocked.has(this);
+        }
+      }
+      const result = new Result();
+      blocked.add(result);
+      Object.defineProperty(result, 'tripwireTriggered', { value: false, configurable: true });
+      await expectInputStopped(result, strict, undefined, 2);
+      expect(Object.hasOwn(result, 'tripwireTriggered')).toBe(false);
+    }
+  );
+
+  it.each([true, false])(
+    'reads a new alias of the original metadata during the decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        details: GuardrailResult['info'] = Object.defineProperty({}, 'flagged', { value: true });
+        declare raw?: GuardrailResult['info'];
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.raw = this.details;
+          this.details = next;
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && this.raw?.flagged === true;
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      await expectInputStopped(result, strict);
+      expect(result.raw).toBe(original);
+    }
+  );
+
+  it.each([true, false])(
+    'runs the stage setter on the registered instance for blocked and safe requests (strict=%s)',
+    async (strict) => {
+      const blocked = new WeakSet<object>();
+      class Decision {
+        details: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = next;
+          this.tripwireTriggered = blocked.has(this) && next.stage_name === 'input';
+        }
+      }
+      class Metadata {
+        details: GuardrailResult['info'] = {};
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = { ...next, flagged: blocked.has(this) && next.stage_name === 'input' };
+        }
+        get tripwireTriggered() {
+          return this.info.flagged === true;
+        }
+      }
+      for (const result of [new Decision(), new Metadata()]) {
+        blocked.add(result);
+        await expectInputStopped(result, strict, () => {
+          expect(result.tripwireTriggered).toBe(true);
+          blocked.delete(result);
+        });
+        expect(result.tripwireTriggered).toBe(false);
+        expect(result.info.stage_name).toBe('input');
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'keeps forwarding getters live when the setter deletes a cached decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        metadata: GuardrailResult['info'] = { flagged: true };
+        cached?: boolean = false;
+        get details() {
+          return this.metadata;
+        }
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.metadata = next;
+          delete this.cached;
+        }
+        get tripwireTriggered() {
+          return this.cached ?? (this.info.stage_name === 'input' && this.info.flagged === true);
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict, () => {
+        expect(result.cached).toBeUndefined();
+        result.metadata.flagged = false;
+      });
+      expect(result.cached).toBeUndefined();
+      expect(result.metadata).toMatchObject({ flagged: false, stage_name: 'input' });
+    }
+  );
+
+  it.each([true, false])(
+    'stops dispatch when a private setter is needed for the input decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        #flagged = true;
+        #info: { stage_name?: string } = {};
+        get info() {
+          return this.#info;
+        }
+        set info(value) {
+          this.#info = value;
+        }
+        get tripwireTriggered() {
+          return this.#flagged && this.#info.stage_name === 'input';
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict);
+      expect(result.info.stage_name).toBe('input');
+    }
+  );
+
+  it.each([true, false])(
+    'calls a merging setter once per input when the getter returns a copy (strict=%s)',
+    async (strict) => {
+      class Result {
+        #details: GuardrailResult['info'] = { flagged: true };
+        #blocked = false;
+        assignments = 0;
+        get info() {
+          return { ...this.#details };
+        }
+        set info(next) {
+          this.assignments++;
+          if (this.#details.stage_name === next.stage_name) return;
+          Object.assign(this.#details, next);
+          this.#blocked = next.stage_name === 'input' && this.#details.flagged === true;
+        }
+        get tripwireTriggered() {
+          return this.#blocked;
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict, undefined, 2);
+      expect(result.assignments).toBe(2);
+      expect(result.info.stage_name).toBe('input');
+    }
+  );
+
+  it.each(['plain', 'setter'])(
+    'retains each tool decision when a custom guardrail reuses a %s result',
+    async (kind) => {
+      const name = 'Reusable output check';
+      const writes: unknown[] = [];
+      class Result {
+        #info: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        get info() {
+          return this.#info;
+        }
+        set info(next) {
+          writes.push(next.stage_name);
+          this.#info = next;
+        }
+      }
+      const result: GuardrailResult =
+        kind === 'plain' ? { tripwireTriggered: false, info: {} } : new Result();
+      defaultSpecRegistry.register(
+        name,
+        (_ctx, text: string) => {
+          result.tripwireTriggered = text === first;
+          result.info.field = text;
+          return result;
+        },
+        'Check a single field'
+      );
+      try {
+        const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+        const report = await check(fetch, name, {}, true);
+        const decoded = '{"note":"last","nested":["escaped"]}';
+        const fields = ['ok', first, middle, last, decoded];
+        if (api === 'chat') fields.unshift('alternative');
+        expect(report.guardrail_results.output.map((r) => r.tripwireTriggered)).toEqual(
+          fields.map((text) => text === first)
+        );
+        expect(report.guardrail_results.output.map((r) => r.info.field)).toEqual(fields);
+        expect(writes).toEqual(kind === 'setter' ? fields.map(() => 'output') : []);
+        result.info.field = 'later';
+        expect(report.guardrail_results.output.at(-1)?.info.field).toBe(decoded);
+        await expect(check(fetch, name, {})).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
 
   it('keeps the empty assistant text check alongside nonempty tool arguments', async () => {
     const fetch = vi.fn(async () => Response.json(fixture(api, '', '{}')));
