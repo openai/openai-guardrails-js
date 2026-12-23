@@ -411,7 +411,7 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(client.applyPreflightModifications('private', results)).toBe('masked');
     });
 
-    it('keeps the serializer selected by the check for each field', async () => {
+    it.each(['info', 'result'])('keeps the %s serializer selected for each field', async (on) => {
       let privateField = true;
       const serialize = vi.fn(() => '<hidden>');
       const info = Object.freeze({
@@ -420,16 +420,37 @@ describe('GuardrailsBaseClient helpers', () => {
           return privateField ? serialize : undefined;
         },
       });
-      const guard = createGuardrail('Custom', () => ({
+      const result = Object.freeze({
         tripwireTriggered: false,
-        info,
-      })) as StageGuardrails['output'][number];
+        info: on === 'info' ? info : { detail: 'private' },
+        get toJSON() {
+          return on === 'result' && privateField ? serialize : undefined;
+        },
+      });
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
       client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
       const [first] = await client.runStageGuardrails('output', 'first');
       privateField = false;
       await client.runStageGuardrails('output', 'second');
       expect(serialize).not.toHaveBeenCalled();
-      expect(JSON.stringify(first.info)).toBe('"<hidden>"');
+      expect(JSON.stringify(on === 'info' ? first.info : first)).toBe('"<hidden>"');
+    });
+
+    it('serializes SDK failures without exposing the metadata error', async () => {
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info: {
+          get detail(): string {
+            throw new Error('private detail');
+          },
+        },
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [reported] = await client.runStageGuardrails('input', 'first', undefined, true, false);
+      const serialized = JSON.stringify(reported);
+      expect(JSON.parse(serialized)).toHaveProperty('executionFailed', true);
+      expect(serialized).not.toContain('private detail');
+      expect(serialized).not.toContain('originalException');
     });
 
     it('keeps computed token usage separate between calls', async () => {

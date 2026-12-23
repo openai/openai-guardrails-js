@@ -355,6 +355,23 @@ it('keeps proxy redactions when serializing turn details', async () => {
   expect(JSON.stringify(result.details.Jailbreak)).toBe('"<redacted>"');
 });
 
+it('retains a redacting serializer across later evaluations', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  let redact = true;
+  const info = {
+    detail: 'private',
+    get toJSON() {
+      return redact ? () => '<hidden>' : undefined;
+    },
+  };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample(['first']);
+  const [first] = await engine.run(context, [sample], 1);
+  redact = false;
+  await engine.run(context, [sample], 1);
+  expect(JSON.stringify(first.details.Jailbreak)).toBe('"<hidden>"');
+});
+
 it('keeps custom serialization on annotated turn details', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Redacted {

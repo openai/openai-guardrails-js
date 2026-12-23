@@ -1,6 +1,16 @@
 import { types } from 'node:util';
 import type { GuardrailResult } from '../types';
 
+// Select the serializer now, but only invoke it when the caller serializes
+// the result. Never fall back to raw data if a custom selector fails.
+export function readGuardrailSerializer(source: object): unknown {
+  try {
+    return Reflect.get(source, 'toJSON');
+  } catch {
+    return () => undefined;
+  }
+}
+
 /** Read each field's decision before the same check runs again. */
 export function snapshotStageResult(
   source: GuardrailResult,
@@ -18,17 +28,16 @@ export function snapshotStageResult(
     keys.add('detected_entities');
   }
   const values: Record<string, unknown> = Object.create(null);
+  values.toJSON = readGuardrailSerializer(info);
   let metadataFailure: Error | undefined;
   for (const key of keys) {
-    if (key in stage) continue;
+    if (key in stage || key === 'toJSON') continue;
     try {
       values[key] = info[key];
     } catch (error) {
       metadataFailure ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-      // A failed serializer must not fall back to exposing the raw record.
-      if (key === 'toJSON') values[key] = () => undefined;
-      else values[key] = key === 'detected_entities' ? {} : undefined;
+      values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
   const result = withGuardrailFields(source, { info: withGuardrailFields(info, values, stage) });
@@ -41,26 +50,29 @@ export function snapshotStageResult(
     executionFailed = result.executionFailed;
     if (executionFailed) originalException = result.originalException;
   } catch (error) {
-    executionFailed = true;
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
   let tripwireTriggered = false;
   try {
     tripwireTriggered = result.tripwireTriggered;
   } catch (error) {
-    executionFailed = true;
     originalException ??=
       error instanceof Error ? error : new Error('Guardrail decision unavailable');
   }
-  if (metadataFailure && !executionFailed) {
-    executionFailed = true;
-    originalException = metadataFailure;
-  }
-  return withGuardrailFields(result, {
-    tripwireTriggered,
-    executionFailed,
-    ...(executionFailed && { originalException }),
-  });
+  if (!executionFailed) originalException ??= metadataFailure;
+  // Report SDK-generated failures even when the original check supplied no
+  // status. Preserve the visibility of a check's own status and diagnostics.
+  const reportFailure = !executionFailed && originalException !== undefined;
+  return withGuardrailFields(
+    result,
+    {
+      tripwireTriggered,
+      toJSON: readGuardrailSerializer(result),
+      ...(!reportFailure && { executionFailed }),
+      ...((executionFailed || reportFailure) && { originalException }),
+    },
+    reportFailure ? { executionFailed: true } : {}
+  );
 }
 
 /**

@@ -14,7 +14,7 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
-import { withGuardrailFields } from '../../utils/guardrail-result';
+import { readGuardrailSerializer, withGuardrailFields } from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -330,6 +330,7 @@ export class AsyncRunEngine implements RunEngine {
       }
     }
     result.info = withGuardrailFields(annotated, {
+      toJSON: readGuardrailSerializer(annotated),
       trigger_role: annotated.trigger_role,
       trigger_message: annotated.trigger_message,
       confidence: annotated.confidence,
