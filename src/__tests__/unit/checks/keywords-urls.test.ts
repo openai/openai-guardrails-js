@@ -1063,8 +1063,14 @@ describe('urls guardrail', () => {
       expect((await urls({}, `<ul><li>${interrupted}</ul>`, config)).info.blocked).toContain(
         interrupted
       );
-      const afterMarkup = `${host}/docs<strong>Details</strong>/private`;
-      expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
+      for (const afterMarkup of [
+        `${host}/docs<strong>Details</strong>/private`,
+        `${host}/docs<strong>A/B</strong>/private`,
+        `${host}/docs/x<strong>y/../../private</strong>`,
+        `${host}/docs/x<strong>y/%2e%2E/../private</strong>`,
+      ]) {
+        expect((await urls({}, afterMarkup, config)).info.blocked).toContain(afterMarkup);
+      }
       const backslash = JSON.stringify({ body: `${host}/docs<br>\\private` });
       expect((await urls({}, backslash, config)).tripwireTriggered).toBe(true);
       const first = `${host}/docs/x>y/../..`;
@@ -1116,6 +1122,8 @@ describe('urls guardrail', () => {
         `<p>"${host}/docs<br>Details"</p>`,
         `${host}/docs<a href="${host}/docs">Read</a>`,
         `${host}/docs<strong>Details</strong>`,
+        `${host}/docs<strong>A/B testing</strong>`,
+        `${host}/docs<strong>A/B</strong>`,
         `${host}/docs<!-- note -->A/B`,
         `${host}/docs<br class="clear">A/B`,
         `${host}/docs<br><span class="wide">A/B</span>`,
