@@ -252,12 +252,19 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   const property = Object.getOwnPropertyDescriptor(source, key);
   if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
   const slot = Object.getOwnPropertyDescriptor(source, 'info');
-  if (slot?.writable) {
-    Object.defineProperty(source, 'info', { value: annotated.info });
+  if (slot?.writable || (!slot && stageInfoMode(source) === 'writable')) {
+    // Assignment to an inherited writable field creates an own property.
+    const value = annotated.info;
+    Object.defineProperty(
+      source,
+      'info',
+      slot ? { value } : { value, writable: true, enumerable: true, configurable: true }
+    );
     try {
       return source[key];
     } finally {
-      Object.defineProperty(source, 'info', slot);
+      if (slot) Object.defineProperty(source, 'info', slot);
+      else Reflect.deleteProperty(source, 'info');
     }
   }
   if (!classReceiver(source)) return annotated[key];
