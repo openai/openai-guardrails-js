@@ -310,13 +310,14 @@ export class AsyncRunEngine implements RunEngine {
     // Snapshot the values used for scoring and turn attribution. A custom
     // check can supply its own redacted message, including through a getter.
     const info = result.info ?? {};
-    const { trigger_role = message?.role, trigger_message = message } = info;
-    result.info = withGuardrailFields(info, {
-      turn_index: turnIndex,
-      ...('confidence' in info && { confidence: info.confidence }),
-      ...(trigger_role !== undefined && { trigger_role }),
-      ...(trigger_message !== undefined && { trigger_message }),
-    });
+    const fields: GuardrailResult['info'] = { turn_index: turnIndex };
+    if ('confidence' in info) fields.confidence = info.confidence;
+    // Even an accessor returning undefined can intentionally hide the turn.
+    if ('trigger_role' in info) fields.trigger_role = info.trigger_role;
+    else if (message?.role) fields.trigger_role = message.role;
+    if ('trigger_message' in info) fields.trigger_message = info.trigger_message;
+    else if (message) fields.trigger_message = message;
+    result.info = withGuardrailFields(info, fields);
   }
 
   private createConversationContext(

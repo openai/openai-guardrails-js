@@ -285,6 +285,39 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info).toEqual({ detail: 'blocked' });
     });
 
+    it('reads preflight metadata once and leaves the prepared text writable', async () => {
+      const read = vi.fn(() => 'original').mockReturnValueOnce('masked');
+      const info = Object.freeze({
+        detected_entities: {},
+        get checked_text() {
+          return read();
+        },
+      });
+      const guard = createGuardrail('Contains PII', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', 'original');
+      expect(client.applyPreflightModifications('original', results)).toBe('masked');
+      results[0].info.checked_text = 'prepared';
+      expect(read).toHaveBeenCalledOnce();
+    });
+
+    it('does not consult optional error diagnostics to enforce a tripwire', async () => {
+      const guard = createGuardrail('Blocked', () => ({
+        tripwireTriggered: true,
+        info: {},
+        get originalException(): Error {
+          throw new Error('Not an execution failure');
+        },
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(
+        client.runStageGuardrails('input', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    });
+
     it('reports primitive JavaScript results as execution failures', async () => {
       // @ts-expect-error JavaScript checks can return a boolean instead of a result.
       const guard = createGuardrail('Invalid', () => true) as StageGuardrails['input'][number];

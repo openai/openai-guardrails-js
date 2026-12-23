@@ -436,13 +436,15 @@ export abstract class GuardrailsBaseClient {
           return withGuardrailFields(result, {
             tripwireTriggered: result.tripwireTriggered,
             ...('executionFailed' in result && { executionFailed: result.executionFailed }),
-            ...('originalException' in result && { originalException: result.originalException }),
-            info: withGuardrailFields(result.info ?? {}, {
+            // Keep the original shallow copy here. It reads computed metadata
+            // once and lets preflight update checked_text on its own copy.
+            info: {
+              ...result.info,
               stage_name: stageName,
               guardrail_name: guardrail.definition.name,
               media_type: guardrail.definition.mediaType,
               detected_content_type: detectedContentType,
-            }),
+            },
           });
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);

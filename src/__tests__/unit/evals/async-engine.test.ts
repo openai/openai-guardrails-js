@@ -165,6 +165,22 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
+it('does not replace a custom message accessor with the original turn', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = {
+    get trigger_message(): unknown {
+      return undefined;
+    },
+    set trigger_message(_value: unknown) {
+      // A custom check may discard the message to keep it out of diagnostics.
+    },
+  };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(JSON.stringify(result.details)).not.toContain('private turn');
+});
+
 it('keeps custom serialization on annotated turn details', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Redacted {
