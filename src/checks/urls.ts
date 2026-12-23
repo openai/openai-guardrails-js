@@ -338,7 +338,8 @@ function scanAnglePath(
   host: number,
   end: number,
   boundaries: Map<number, number>,
-  inLabel: boolean
+  inLabel: boolean,
+  kind: 'url' | 'mailField'
 ) {
   if (text[end] !== '<' && text[end] !== '>') return undefined;
   if (!/[\\/]/.test(text.slice(host, end))) return undefined;
@@ -352,7 +353,7 @@ function scanAnglePath(
   // Reuse the same matching wrappers for the complete path, including
   // parentheses, single quotes and bracketed hosts.
   return scanUrlBody(text, start, host, {
-    kind: 'url',
+    kind,
     inLabel,
     angleBoundaries: boundaries,
   });
@@ -481,6 +482,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     const opening = mailOpeners.get(start);
     if (!opening) return value;
     let end = value.length;
+    // An ampersand can be part of the target. Only a matching wrapper
+    // immediately before it proves the target has ended.
+    const wrapper = MAIL_QUOTES[opening.trimStart()[0]];
+    if (wrapper && text[start + end] !== wrapper && !value.endsWith(wrapper)) {
+      const field = value.lastIndexOf(`${wrapper}&`);
+      if (field !== -1 && /^&[^&=?#\s<>"]+=/.test(value.slice(field + 1))) end = field + 1;
+    }
     let outside = text[start + end];
     // A mail autolink's closing bracket cannot close an encoded inner wrapper.
     if (outside === '>' && boundaries.get(start + end) === -1) outside = '';
@@ -516,7 +524,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // when the full link extends beyond it.
   const mailFields: { queryStart: number; start: number; end: number }[] = [];
   let queryEnd = 0;
-  const encodedMailEnd = /[\s"]|%[\da-f]{2}>/gi;
+  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}>])(?=[>&])/gi;
   let nextMailEnd: RegExpExecArray | null | undefined;
   function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
     const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
@@ -545,18 +553,20 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     }
     if (text[start - 1] === '<' && /[<>]/.test(text[queryEnd])) {
       // An angle inside a quoted target can precede the actual mail
-      // autolink terminator. Only advance to a matching encoded closer
-      // in the same token. Share the search across mail queries.
+      // autolink terminator. Share the bounded search for a matching
+      // wrapper before the next mail field or closing angle.
       let end = queryEnd;
       const close = wrapper && MAIL_QUOTES[wrapper.trimStart()[0]];
       if (close) {
         const encoded = `%${close.charCodeAt(0).toString(16)}`;
-        if (tail.slice(-3).toLowerCase() !== encoded) {
+        if (!tail.endsWith(close) && tail.slice(-3).toLowerCase() !== encoded) {
           if (nextMailEnd === undefined || (nextMailEnd && nextMailEnd.index < end)) {
-            encodedMailEnd.lastIndex = end;
-            nextMailEnd = encodedMailEnd.exec(text);
+            mailEnd.lastIndex = end;
+            nextMailEnd = mailEnd.exec(text);
           }
-          if (nextMailEnd?.[0].toLowerCase() === `${encoded}>`) end = nextMailEnd.index + 3;
+          if (nextMailEnd && [close, encoded].includes(nextMailEnd[0].toLowerCase())) {
+            end = nextMailEnd.index + nextMailEnd[0].length;
+          }
         }
       }
       if (text[end] === '>') boundaries.set(end, -1);
@@ -686,7 +696,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel)
+          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel, context.kind)
           : undefined;
       if (continued && continued.tokenEnd > tokenEnd)
         detectedUrls.push(mailTarget(start, text.slice(start, tokenEnd)));
@@ -696,7 +706,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         // A later mail field can change the host or canonical path. Check
         // the field's own destination as well as the full ambiguous link.
         if (context.resume !== undefined && context.resume < tokenEnd) {
-          detectedUrls.push(text.slice(start, context.resume));
+          detectedUrls.push(mailTarget(start, text.slice(start, context.resume)));
         }
         const adjacentEnd = body.adjacentEnds[0] ?? continued?.adjacentEnds[0];
         const full = text.slice(start, reportEnd);
@@ -846,7 +856,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           token = text.slice(candidate.index, range.tokenEnd);
         }
       }
-      let match = token.replace(PUNCTUATION_CLEANUP, '');
+      // mailTarget removes the matching bracket without consuming a
+      // preceding path character, such as the second dot in /..].
+      let match = mailOpeners.has(candidate.index) ? token : token.replace(PUNCTUATION_CLEANUP, '');
       let extendedPath: ExtendedPath | undefined;
       let combined = false;
       // Resolve the same complete path as an explicit URL. Find its end
@@ -882,7 +894,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (checkFull && extendedPath) {
         match = text.slice(candidate.index, extendedPath.end);
         if (resume !== undefined && resume < extendedPath.end) {
-          detectedUrls.push(text.slice(candidate.index, resume));
+          detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, resume)));
         }
         const adjacentEnd = extendedPath.adjacentEnds.find((index) => index > hostEnd);
         if (adjacentEnd !== undefined) {
@@ -916,7 +928,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
                 hostEnd,
                 extendedPath?.end ?? end,
                 boundaries,
-                bareLabel(candidate.index)
+                bareLabel(candidate.index),
+                kind
               )
             : undefined;
         if (continued && continued.tokenEnd > reportEnd) {

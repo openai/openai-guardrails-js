@@ -2004,20 +2004,31 @@ describe('urls guardrail', () => {
         ['%22', '%22'],
         ['%3C', '%3E'],
         ['%28', '%29'],
+        ['(', ')'],
+        ['[', ']'],
       ]) {
         const mail = (target: string) =>
           `mailto:user@example.test?body=See%20${open}${target}${close}`;
         const valid = await urls({}, `<${mail(allowed)}>`, config);
         expect(valid.tripwireTriggered).toBe(false);
         expect(valid.info.allowed).toContain(allowed);
-        expect((await urls({}, `<${mail(blocked)}>`, config)).info.blocked).toContain(blocked);
+        for (const input of [mail(blocked), `<${mail(blocked)}>`, `${mail(blocked)}&subject=Hi`]) {
+          expect((await urls({}, input, config)).info.blocked).toContain(blocked);
+        }
         for (const angle of ['<', '>']) {
           const continued = `${allowed}/x${angle}y/../..`;
-          expect((await urls({}, mail(continued), config)).info.blocked).toContain(continued);
-          expect((await urls({}, `<${mail(continued)}>`, config)).info.blocked).toContain(
-            continued
-          );
+          for (const suffix of ['', '&subject=Hi']) {
+            const field = mail(continued) + suffix;
+            for (const input of [field, `<${field}>`]) {
+              expect((await urls({}, input, config)).info.blocked).toContain(continued);
+            }
+          }
         }
+      }
+      for (const middle of ['x&y', 'x&subject=y', 'x>y&b', 'x)&subject=y', 'x>y)&b']) {
+        const path = `${allowed}/${middle}/../../private`;
+        const input = `<mailto:user@example.test?body=See%20(${path})>`;
+        expect((await urls({}, input, config)).info.blocked).toContain(path);
       }
       const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
       expect((await urls({}, suffix, config)).info.blocked).toContain(blocked);
