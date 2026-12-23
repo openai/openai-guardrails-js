@@ -163,6 +163,52 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 
+  it.each([true, false])(
+    'stops dispatch when a private setter is needed for the input decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        #flagged = true;
+        #info: { stage_name?: string } = {};
+        get info() {
+          return this.#info;
+        }
+        set info(value) {
+          this.#info = value;
+        }
+        get tripwireTriggered() {
+          return this.#flagged && this.#info.stage_name === 'input';
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const name = 'Private input decision';
+      defaultSpecRegistry.register(name, () => result, 'Check the current stage');
+      try {
+        const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+        const client = await GuardrailsOpenAI.create(
+          { input: { guardrails: [{ name, config: {} }] } },
+          { apiKey: 'test', fetch, maxRetries: 0 },
+          strict
+        );
+        const request =
+          api === 'chat'
+            ? client.guardrails.chat.completions.create({
+                model: 'fixture',
+                messages: [{ role: 'user', content: goal }],
+              })
+            : client.guardrails.responses.create({ model: 'fixture', input: goal });
+        await expect(request).rejects.toThrow(
+          strict ? TypeError : 'Guardrail decision unavailable'
+        );
+        expect(fetch).not.toHaveBeenCalled();
+        expect(result.info).toBe(original);
+        expect(original).toEqual({});
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
+
   it('retains each tool decision when a custom guardrail reuses the same result', async () => {
     const name = 'Reusable output check';
     const result = { tripwireTriggered: false, info: {} };

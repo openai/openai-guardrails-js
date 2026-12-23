@@ -579,6 +579,12 @@ describe('GuardrailsBaseClient helpers', () => {
       const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
       client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
       await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
+      await expect(
+        client.runStageGuardrails('output', 'text', undefined, false, false)
+      ).rejects.toThrow('Guardrail decision unavailable');
+      const [reported] = await client.runStageGuardrails('output', 'text', undefined, true, false);
+      expect(reported.executionFailed).toBe(true);
+      expect(reported.originalException).toBe(cause);
     });
 
     it('preserves decisions and masks if a private metadata setter rejects the copy', async () => {
@@ -601,7 +607,10 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
       result.tripwireTriggered = false;
       client.raiseGuardrailErrors = false;
-      const { data } = await prepareRequest(client, 'private', false, undefined);
+      await expect(prepareRequest(client, 'private', false, undefined)).rejects.toThrow(
+        'Guardrail decision unavailable'
+      );
+      const { data } = await prepareRequest(client, 'private', true, undefined);
       expect(data).toBe('<ID>');
       expect(result.info).toBe(original);
       expect(result.info.stage_name).toBeUndefined();
@@ -1067,10 +1076,15 @@ describe('GuardrailsBaseClient helpers', () => {
         ] as StageGuardrails['pre_flight'];
         client.setGuardrails({ pre_flight: checks, input: [], output: [] });
         client.raiseGuardrailErrors = false;
+        if (kind === 'rejected') {
+          await expect(
+            prepareRequest(client, 'first@example.test accountA', false, undefined)
+          ).rejects.toThrow('Guardrail decision unavailable');
+        }
         const { data } = await prepareRequest(
           client,
           'first@example.test accountA',
-          false,
+          kind === 'rejected',
           undefined
         );
         expect(data).toBe('<EMAIL> <ID>');

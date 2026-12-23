@@ -5,6 +5,14 @@ import type { GuardrailResult } from '../types';
 // stage assignment applied. Direct callers have always supplied masks as-is.
 const explicitMasks = new WeakMap<object, string[]>();
 
+// Keep the distinction between a negative and an unreadable decision through
+// deferred enforcement (including streams) without adding fields to results.
+const unavailableDecisions = new WeakSet<GuardrailResult>();
+
+export function isDecisionUnavailable(result: GuardrailResult): boolean {
+  return unavailableDecisions.has(result);
+}
+
 export function isExplicitMask(info: object, key: 'detected_entities' | 'checked_text'): boolean {
   return explicitMasks.get(info)?.includes(key) ?? true;
 }
@@ -268,6 +276,7 @@ export function snapshotStageResult(
   const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage, true);
   let result: GuardrailResult;
+  let decisionUnavailable = false;
   try {
     result = withGuardrailAnnotation(
       mode === 'setter' ? detachInfoAliases(source, info) : source,
@@ -276,7 +285,9 @@ export function snapshotStageResult(
     );
   } catch (error) {
     // A setter (including private backing storage) can reject the copy.
-    // Report that error without discarding a readable decision or mask.
+    // A setter can change the decision itself. Without it, even a readable
+    // false cannot rule out a tripwire for this stage.
+    decisionUnavailable = true;
     recovered = true;
     metadataFailure ??= error instanceof Error ? error : new Error('Guardrail annotation failed');
     result = withGuardrailFields(source, { info: annotatedInfo });
@@ -298,6 +309,7 @@ export function snapshotStageResult(
   try {
     tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered');
   } catch (error) {
+    decisionUnavailable = true;
     sanitize = true;
     if (!executionFailed) {
       originalException ??=
@@ -379,6 +391,7 @@ export function snapshotStageResult(
         );
     explicitMasks.set(snapshot.info, masks);
   }
+  if (decisionUnavailable && !tripwireTriggered) unavailableDecisions.add(snapshot);
   return snapshot;
 }
 
