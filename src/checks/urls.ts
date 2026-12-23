@@ -227,7 +227,9 @@ function htmlBoundaries(text: string) {
     if (!pending.length) return;
     const next = text.slice(afterTag, until);
     const separator = /[\s"\\/]/.exec(next);
-    const link = next.replace(/^[<('[{`]+/, '');
+    let offset = 0;
+    while (next[offset] === '<' || BARE_SEPARATOR_RE.test(next[offset])) offset++;
+    const link = next.slice(offset);
     if (!separator && until < text.length) return;
     if (
       !separator ||
@@ -350,8 +352,9 @@ function scanAnglePath(
     (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
   )
     return undefined;
-  // Reuse the same matching wrappers for the complete path, including
-  // parentheses, single quotes and bracketed hosts.
+  // Reuse the same matching wrappers for the complete path. When a
+  // nested mail URL has its own wrapper, keep ampersands in the full
+  // path even if the shorter mail-field interpretation ends earlier.
   return scanUrlBody(text, start, host, {
     kind,
     inLabel,
@@ -560,8 +563,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     return wrapper;
   }
   let queryEnd = 0;
-  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}>])(?=[>&]|%(?:20|0[9a-d]))/gi;
-  let nextMailEnd: RegExpExecArray | null | undefined;
+  // A raw '>' also closes an autolink. The opening '<' inside a
+  // mail field is always encoded, so look for its encoded closing pair.
+  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/gi;
+  // Each wrapper type scans forward independently so an unmatched
+  // delimiter in the path cannot end a differently quoted destination.
+  const mailEnds = new Map<string, RegExpExecArray | null>();
   function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
     const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
     queryEnd = body.tokenEnd;
@@ -578,11 +585,19 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (close) {
         const encoded = `%${close.charCodeAt(0).toString(16)}`;
         if (!segment.endsWith(close) && segment.slice(-3).toLowerCase() !== encoded) {
+          let nextMailEnd = mailEnds.get(close);
           if (nextMailEnd === undefined || (nextMailEnd && nextMailEnd.index < end)) {
             mailEnd.lastIndex = end;
-            nextMailEnd = mailEnd.exec(text);
+            do {
+              nextMailEnd = mailEnd.exec(text);
+            } while (
+              nextMailEnd &&
+              !/[\s"]/.test(nextMailEnd[0]) &&
+              ![close, encoded].includes(nextMailEnd[0].toLowerCase())
+            );
+            mailEnds.set(close, nextMailEnd);
           }
-          if (nextMailEnd && [close, encoded].includes(nextMailEnd[0].toLowerCase())) {
+          if (nextMailEnd && !/[\s"]/.test(nextMailEnd[0])) {
             end = nextMailEnd.index + nextMailEnd[0].length;
           }
         }
@@ -727,7 +742,16 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? scanAnglePath(text, start, end, tokenEnd, boundaries, inLabel, context.kind, mailLinks)
+          ? scanAnglePath(
+              text,
+              start,
+              end,
+              tokenEnd,
+              boundaries,
+              inLabel,
+              mailOpeners.has(start) ? 'url' : context.kind,
+              mailLinks
+            )
           : undefined;
       if (continued && continued.tokenEnd > tokenEnd)
         detectedUrls.push(mailTarget(start, text.slice(start, tokenEnd)));
@@ -960,7 +984,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
                 extendedPath?.end ?? end,
                 boundaries,
                 bareLabel(candidate.index),
-                kind,
+                mailOpeners.has(candidate.index) ? 'url' : kind,
                 mailLinks
               )
             : undefined;

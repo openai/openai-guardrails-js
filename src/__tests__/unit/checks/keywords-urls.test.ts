@@ -1087,6 +1087,8 @@ describe('urls guardrail', () => {
         `Read ${host}/docs<br />Next`,
         `${host}/docs<br><${host}/docs>`,
         `${host}/docs<br>(https://example.test/docs)`,
+        `${host}/docs<br>|https://example.test/docs|`,
+        `${host}/docs<!--note-->^https://example.test/docs^`,
         `${host}/docs<!--note-->(https://example.test/docs)`,
         `${host}/docs<!--note--><${host}/docs>`,
         JSON.stringify({ body: `${host}/docs<br>\nDetails` }),
@@ -2017,7 +2019,9 @@ describe('urls guardrail', () => {
         for (const input of [mail(blocked), `<${mail(blocked)}>`, `${mail(blocked)}&subject=Hi`]) {
           expect((await urls({}, input, config)).info.blocked).toContain(blocked);
         }
-        for (const angle of ['<', '>']) {
+        const nested = `${allowed}/x>y&b/../../private`;
+        expect((await urls({}, `<${mail(nested)}>`, config)).info.blocked).toContain(nested);
+        for (const angle of ['<', '>', '>>']) {
           const continued = `${allowed}/x${angle}y/../..`;
           for (const suffix of [
             '',
