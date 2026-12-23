@@ -28,6 +28,17 @@ function requireDecision(result: GuardrailResult): GuardrailResult {
   return { tripwireTriggered, info: result.info };
 }
 
+// Fill missing or undefined data on our copy, even when the source is frozen.
+// An accessor or proxy may intentionally hide the role or the raw message.
+function needsTurnDefault(info: object, key: string): boolean {
+  for (let owner: object | null = info; owner; owner = Object.getPrototypeOf(owner)) {
+    if (types.isProxy(owner)) return false;
+    const field = Object.getOwnPropertyDescriptor(owner, key);
+    if (field) return 'value' in field && field.value === undefined;
+  }
+  return true;
+}
+
 /**
  * Extract plain text from message content, handling multi-part structures.
  *
@@ -310,16 +321,13 @@ export class AsyncRunEngine implements RunEngine {
   ): void {
     const info = result.info ?? {};
     const annotations: GuardrailResult['info'] = { turn_index: turnIndex };
-    // Let existing getters read the annotated turn. A proxy can hide fields
-    // without declaring them, so never inject the raw message into a proxy.
-    if (message && !types.isProxy(info)) {
-      const needsDefault = (key: string) => {
-        const field = Object.getOwnPropertyDescriptor(info, key);
-        return field ? field.writable && field.value === undefined : !(key in info);
-      };
-      if (message.role && needsDefault('trigger_role')) annotations.trigger_role = message.role;
-      if (needsDefault('trigger_message')) annotations.trigger_message = message;
+    if (message) {
+      if (message.role && needsTurnDefault(info, 'trigger_role')) {
+        annotations.trigger_role = message.role;
+      }
+      if (needsTurnDefault(info, 'trigger_message')) annotations.trigger_message = message;
     }
+    // Read scores and redactions in the context of this turn.
     const annotated = withGuardrailFields(info, {}, annotations);
     result.info = withGuardrailFields(annotated, {
       trigger_role: annotated.trigger_role,

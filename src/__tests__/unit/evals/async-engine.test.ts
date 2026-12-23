@@ -200,20 +200,27 @@ it('uses computed redactions even when the field is absent from the property lis
   expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 
-it('evaluates turn-dependent redactions with the annotated role and index', async () => {
-  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
-  const info: Record<string, unknown> = {
-    trigger_role: undefined,
-    get trigger_message(): string {
-      return this.turn_index === 0 && this.trigger_role === 'user' ? '<hidden>' : 'private turn';
-    },
-  };
-  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
-  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
-  const [result] = await engine.run(context, [sample], 1);
-  expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<hidden>');
-  expect(JSON.stringify(result.details)).not.toContain('private turn');
-});
+it.each(['ordinary', 'frozen', 'inherited'])(
+  'evaluates redactions with the annotated role and index on %s metadata',
+  async (kind) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    const info: Record<string, unknown> = {
+      trigger_role: undefined,
+      get trigger_message(): string {
+        return this.turn_index === 0 && this.trigger_role === 'user' ? '<hidden>' : 'private turn';
+      },
+    };
+    if (kind === 'frozen') Object.freeze(info);
+    guardrailRun.mockResolvedValue({
+      tripwireTriggered: false,
+      info: kind === 'inherited' ? Object.create(info) : info,
+    });
+    const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+    const [result] = await engine.run(context, [sample], 1);
+    expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<hidden>');
+    expect(JSON.stringify(result.details)).not.toContain('private turn');
+  }
+);
 
 it('fills ordinary undefined turn fields without mutating the original', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
