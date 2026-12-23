@@ -1683,6 +1683,55 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each(['checked_text', 'guardrail_name'])(
+      'combines a partial mask with a working check when %s cannot be read',
+      async (key) => {
+        const literal = { detected_entities: { NAME: ['beta'] }, checked_text: 'alpha <NAME>' };
+        const replacement = { detected_entities: {}, checked_text: '<ID> beta' };
+        const partialText = key === 'guardrail_name';
+        const makeResult = () => ({
+          tripwireTriggered: false,
+          details: {} as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(next) {
+            this.details = Object.defineProperty(
+              {
+                ...next,
+                ...(partialText ? replacement : literal),
+              },
+              key,
+              {
+                get() {
+                  throw new Error('unavailable');
+                },
+              }
+            );
+          },
+        });
+        const partial = createGuardrail('Partial', makeResult);
+        const working = createGuardrail('Working', () => ({
+          tripwireTriggered: false,
+          info: partialText ? literal : replacement,
+        }));
+        client.raiseGuardrailErrors = false;
+        for (const checks of [
+          [partial, working],
+          [working, partial],
+        ]) {
+          client.setGuardrails({
+            pre_flight: checks as StageGuardrails['pre_flight'],
+            input: [],
+            output: [],
+          });
+          expect((await prepareRequest(client, 'alpha beta', true, undefined)).data).toBe(
+            '<ID> <NAME>'
+          );
+        }
+      }
+    );
+
     it('checks partial masks on the actual outgoing message', async () => {
       const makeResult = () => ({
         tripwireTriggered: false,

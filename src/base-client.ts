@@ -202,7 +202,11 @@ export abstract class GuardrailsBaseClient {
         const detected = result.info.detected_entities as Record<string, string[]>;
         // Optional prototype fields can be present without a mapping. Keep
         // rejecting malformed explicit mappings as before.
-        const explicit = isExplicitMask(result.info, 'detected_entities');
+        // A partial mask must combine with other redactions on strings.
+        // Ordinary literal priority could discard either check's text.
+        const explicit =
+          isExplicitMask(result.info, 'detected_entities') &&
+          !(typeof data === 'string' && preflightMaskFailures.has(result));
         if (detected == null && !explicit) continue;
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
