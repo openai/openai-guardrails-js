@@ -202,7 +202,12 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
   // messages in stored history, can carry Responses attachments as well.
   const textContent = extractText(
     role !== 'user' && Array.isArray(content)
-      ? content.filter((part) => part?.type !== 'input_image' && part?.type !== 'input_file')
+      ? content.filter(
+          (part) =>
+            part?.type !== 'input_image' &&
+            part?.type !== 'input_file' &&
+            part?.type !== 'computer_screenshot'
+        )
       : content
   );
 

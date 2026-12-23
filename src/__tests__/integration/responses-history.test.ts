@@ -281,12 +281,26 @@ describe('Responses history', () => {
 
   it('uses only the text in a mixed-media goal', async () => {
     const { client, judge } = await setup(() =>
-      page([{ ...goal, content: [...goal.content, { type: 'input_image', file_id: 'private' }] }])
+      page([
+        { ...goal, content: [...goal.content, { type: 'input_image', file_id: 'private' }] },
+        {
+          role: 'developer',
+          content: [
+            { type: 'input_text', text: 'saved instructions' },
+            {
+              type: 'computer_screenshot',
+              image_url: 'https://example.test/private',
+              file_id: 'private',
+            },
+          ],
+        },
+      ])
     );
     await expect(
       client.responses.create({ ...continuation, conversation: 'conv' })
     ).rejects.toThrow(GuardrailTripwireTriggered);
     expect(JSON.stringify(judge.mock.calls)).toContain('Look up a train');
+    expect(JSON.stringify(judge.mock.calls)).toContain('saved instructions');
     expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
   });
 
