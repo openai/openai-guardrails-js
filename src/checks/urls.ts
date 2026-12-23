@@ -238,7 +238,9 @@ function htmlBoundaries(text: string) {
       !separator ||
       !/[\\/]/.test(separator[0]) ||
       (structured && separator[0] === '\\' && /^[nrtf"]/.test(next.slice(separator.index + 1))) ||
-      (label && link.lastIndexOf(')') > Math.max(link.lastIndexOf('/'), link.lastIndexOf('\\'))) ||
+      (label &&
+        (link.lastIndexOf(')') > Math.max(link.lastIndexOf('/'), link.lastIndexOf('\\')) ||
+          /^\s+(?:["'(]|\\")/.test(next.slice(offset + link.length)))) ||
       MAIL_PREFIX_RE.test(link) ||
       BARE_HOST_RE.test(link)
     ) {
