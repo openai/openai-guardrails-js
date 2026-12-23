@@ -484,17 +484,14 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     const opening = mailOpeners.get(start);
     if (!opening) return value;
     let end = value.length;
-    // An ampersand can be part of the target. Only a matching wrapper
-    // immediately before it proves the target has ended.
+    // A closing bracket before a field can also belong to the URL.
+    // Check that field's destination without shortening the combined path.
     const wrapper = MAIL_QUOTES[opening.trimStart()[0]];
-    if (
-      wrapper &&
-      text[start + end] !== wrapper &&
-      !value.endsWith(wrapper) &&
-      value.slice(-3).toLowerCase() !== `%${wrapper.charCodeAt(0).toString(16)}`
-    ) {
-      const field = value.lastIndexOf(`${wrapper}&`);
-      if (field !== -1 && /^&[^&=?#\s<>"]+=/.test(value.slice(field + 1))) end = field + 1;
+    if (wrapper) {
+      const field = value.indexOf(`${wrapper}&`);
+      if (field !== -1 && /^&[^&=?#\s<>"]+=/.test(value.slice(field + 1))) {
+        detectedUrls.push(value.slice(0, field));
+      }
     }
     let outside = text[start + end];
     // A mail autolink's closing bracket cannot close an encoded inner wrapper.
@@ -561,8 +558,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     queryEnd = body.tokenEnd;
     const fields = /&[^&=?#\s<>"]+=/g;
     const tail = text.slice(queryStart, queryEnd);
-    const wrapper = recordMailLinks(queryStart, tail);
-    if (/[<>]/.test(text[queryEnd])) {
+    let segment = tail;
+    let wrapper = recordMailLinks(queryStart, segment);
+    while (/[<>]/.test(text[queryEnd])) {
       // An angle inside a quoted target can precede the actual mail
       // autolink terminator. Share the bounded search for a matching
       // wrapper before the next mail field or closing angle.
@@ -570,7 +568,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       const close = wrapper && MAIL_QUOTES[wrapper.trimStart()[0]];
       if (close) {
         const encoded = `%${close.charCodeAt(0).toString(16)}`;
-        if (!tail.endsWith(close) && tail.slice(-3).toLowerCase() !== encoded) {
+        if (!segment.endsWith(close) && segment.slice(-3).toLowerCase() !== encoded) {
           if (nextMailEnd === undefined || (nextMailEnd && nextMailEnd.index < end)) {
             mailEnd.lastIndex = end;
             nextMailEnd = mailEnd.exec(text);
@@ -585,10 +583,13 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (end > queryEnd && text[end] === '%') {
         let stop = end;
         while (stop < text.length && !/[\s<>"]/.test(text[stop])) stop++;
-        recordMailLinks(end, text.slice(end, stop));
-        queryEnd = end = stop;
+        segment = text.slice(end, stop);
+        wrapper = recordMailLinks(end, segment);
+        queryEnd = stop;
+        continue;
       }
       if (text[start - 1] === '<' && text[end] === '>') boundaries.set(end, -1);
+      break;
     }
     let from = queryStart;
     for (const adjacent of body.adjacentEnds) {

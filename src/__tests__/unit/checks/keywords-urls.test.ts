@@ -2039,8 +2039,14 @@ describe('urls guardrail', () => {
       expect((await urls({}, `mailto:?body=See%20(${mixed}%29`, config)).info.blocked).toContain(
         mixed
       );
-      const two = `<mailto:user@example.test?body=See%20%22${allowed}/x>y%22%20https://other.test>`;
-      expect((await urls({}, two, config)).info.blocked).toContain('https://other.test');
+      const trailing = `<mailto:?body=See%20(${mixed}%29%20Thanks>`;
+      expect((await urls({}, trailing, config)).tripwireTriggered).toBe(true);
+      const first = `<mailto:user@example.test?body=See%20%22${allowed}/x>y%22%20`;
+      expect((await urls({}, `${first}https://other.test>`, config)).info.blocked).toContain(
+        'https://other.test'
+      );
+      const last = `${allowed}/x>y/../..`;
+      expect((await urls({}, `${first}%22${last}%22>`, config)).info.blocked).toContain(last);
       const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
       expect((await urls({}, suffix, config)).info.blocked).toContain(blocked);
     }
