@@ -1051,6 +1051,44 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(JSON.stringify(reported)).toBe('{"text":"<hidden>"}');
     });
 
+    it('keeps a verified mask when the setter retires the old serializer', async () => {
+      class Details {
+        [key: string]: unknown;
+        #retired = false;
+        input_text = 'private';
+        retire() {
+          this.#retired = true;
+        }
+        get toJSON() {
+          if (this.#retired) throw new Error('retired');
+          return () => '<hidden>';
+        }
+      }
+      const makeResult = () => ({
+        tripwireTriggered: false,
+        details: new Details() as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          if (this.details instanceof Details) this.details.retire();
+          next.detected_entities = { ID: ['private'] };
+          this.details = next;
+        },
+      });
+      const guard = createGuardrail('Custom', makeResult) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        for (const suppress of [true, false]) {
+          const request = await prepareRequest(client, 'private', suppress, undefined);
+          expect(request.data).toBe('<ID>');
+          expect(request.preflightResults[0].executionFailed).toBeFalsy();
+          expect(JSON.stringify(request.preflightResults)).not.toContain('private');
+        }
+      }
+    });
+
     it('keeps diagnostic serialization when a setter accepts the stage record', async () => {
       class Details {
         [key: string]: unknown;

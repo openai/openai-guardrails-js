@@ -526,7 +526,14 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           // The setter accepted the new record. Preserve a redacting
           // serializer without reviving the old record's private data.
           if (!('toJSON' in values) && !('toJSON' in assigned)) {
-            const serializer = info.toJSON;
+            let serializer: unknown;
+            try {
+              serializer = info.toJSON;
+            } catch {
+              // The setter may have retired the old record. Omit its
+              // diagnostics without rejecting the current decision or mask.
+              serializer = () => undefined;
+            }
             if (typeof serializer === 'function') {
               Object.defineProperty(effective, 'toJSON', { value: serializer });
             }
