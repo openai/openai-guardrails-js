@@ -434,14 +434,9 @@ export abstract class GuardrailsBaseClient {
           if (!result || typeof result !== 'object') {
             throw new TypeError('Invalid guardrail result');
           }
-          tripwireTriggered = result.tripwireTriggered;
-          const executionFailed = result.executionFailed;
-          return withGuardrailFields(result, {
-            tripwireTriggered,
-            executionFailed,
-            ...(executionFailed && { originalException: result.originalException }),
-            // Keep the original shallow copy here. It reads computed metadata
-            // once and lets preflight update checked_text on its own copy.
+          // Computed decisions can inspect the current stage. Keep checked_text
+          // writable on our own copy for preflight masking.
+          const annotated = withGuardrailFields(result, {
             info: {
               ...result.info,
               stage_name: stageName,
@@ -449,6 +444,13 @@ export abstract class GuardrailsBaseClient {
               media_type: guardrail.definition.mediaType,
               detected_content_type: detectedContentType,
             },
+          });
+          tripwireTriggered = annotated.tripwireTriggered;
+          const executionFailed = annotated.executionFailed;
+          return withGuardrailFields(annotated, {
+            tripwireTriggered,
+            executionFailed,
+            ...(executionFailed && { originalException: annotated.originalException }),
           });
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);

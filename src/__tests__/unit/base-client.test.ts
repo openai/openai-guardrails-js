@@ -269,6 +269,29 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(shared.info).toEqual({ detail: 'safe' });
     });
 
+    it('provides stage metadata before reading a custom decision or failure', async () => {
+      const failure = new Error('output failed');
+      const result = {
+        info: {} as GuardrailResult['info'],
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input';
+        },
+        get executionFailed() {
+          return this.info.stage_name === 'output';
+        },
+        get originalException() {
+          return this.info.stage_name === 'output' ? failure : new Error('wrong stage');
+        },
+      };
+      const guard = createGuardrail('Computed', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+      await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(failure);
+      expect(result.info).toEqual({});
+    });
+
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
         get tripwireTriggered() {

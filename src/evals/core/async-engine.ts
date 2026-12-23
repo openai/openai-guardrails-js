@@ -313,10 +313,19 @@ export class AsyncRunEngine implements RunEngine {
     // Let existing getters read the annotated turn. A proxy can hide fields
     // without declaring them, so never inject the raw message into a proxy.
     if (message && !types.isProxy(info)) {
-      if (message.role && !('trigger_role' in info)) annotations.trigger_role = message.role;
-      if (!('trigger_message' in info)) annotations.trigger_message = message;
+      const needsDefault = (key: string) => {
+        const field = Object.getOwnPropertyDescriptor(info, key);
+        return field ? field.writable && field.value === undefined : !(key in info);
+      };
+      if (message.role && needsDefault('trigger_role')) annotations.trigger_role = message.role;
+      if (needsDefault('trigger_message')) annotations.trigger_message = message;
     }
-    result.info = withGuardrailFields(info, {}, annotations);
+    const annotated = withGuardrailFields(info, {}, annotations);
+    result.info = withGuardrailFields(annotated, {
+      trigger_role: annotated.trigger_role,
+      trigger_message: annotated.trigger_message,
+      confidence: annotated.confidence,
+    });
   }
 
   private createConversationContext(

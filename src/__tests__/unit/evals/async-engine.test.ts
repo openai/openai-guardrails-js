@@ -203,6 +203,7 @@ it('uses computed redactions even when the field is absent from the property lis
 it('evaluates turn-dependent redactions with the annotated role and index', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   const info: Record<string, unknown> = {
+    trigger_role: undefined,
     get trigger_message(): string {
       return this.turn_index === 0 && this.trigger_role === 'user' ? '<hidden>' : 'private turn';
     },
@@ -212,6 +213,40 @@ it('evaluates turn-dependent redactions with the annotated role and index', asyn
   const [result] = await engine.run(context, [sample], 1);
   expect(result.details.Jailbreak).toHaveProperty('trigger_message', '<hidden>');
   expect(JSON.stringify(result.details)).not.toContain('private turn');
+});
+
+it('fills ordinary undefined turn fields without mutating the original', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = { trigger_role: undefined, trigger_message: undefined };
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const message = { role: 'user', content: 'turn' };
+  const [result] = await engine.run(context, [createConversationSample([message])], 1);
+  expect(result.details.Jailbreak).toMatchObject({
+    trigger_role: 'user',
+    trigger_message: message,
+  });
+  expect(info).toStrictEqual({ trigger_role: undefined, trigger_message: undefined });
+});
+
+it('retains scores and redactions from a proxy shared across sequential samples', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = new Proxy({ confidence: 0, trigger_message: '', trigger_role: '' }, {});
+  guardrailRun.mockImplementation((_ctx, input) => {
+    info.confidence = input === 'first' ? 0.9 : 0.1;
+    info.trigger_message = `masked ${input}`;
+    info.trigger_role = input === 'first' ? 'user' : 'assistant';
+    return { tripwireTriggered: false, info };
+  });
+  const samples = ['first', 'second'].map((content) =>
+    createConversationSample([{ role: 'user', content }])
+  );
+  const [first, second] = await engine.run(context, samples, 1);
+  expect(first.details.Jailbreak).toMatchObject({
+    confidence: 0.9,
+    trigger_message: 'masked first',
+    trigger_role: 'user',
+  });
+  expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
 it('does not supply a raw turn when a proxy hides the message', async () => {
