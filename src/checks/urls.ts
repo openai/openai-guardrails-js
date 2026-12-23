@@ -199,11 +199,21 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 // parent segments visible even when part of the path looks like a tag.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
-  let previous: number | undefined;
+  const elements: { name: string; end: number }[] = [];
+  const structured = /^\s*[[{]/.test(text);
+  const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
   let tokenEnd = 0;
   let lastParent = -1;
-  for (const match of text.matchAll(/<(\/?)[a-z][\w-]*(?=\s|\/?>)[^<>]*>/gi)) {
-    if (previous !== undefined) {
+  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)[^<>]*>|"(?=\s*[,}\]])/gi;
+  for (const match of text.matchAll(tags)) {
+    // Markup in a separate JSON value cannot surround the candidate.
+    if (match[0] === '"') {
+      if (structured) elements.length = 0;
+      continue;
+    }
+    const name = match[2].toLowerCase();
+    const previous = elements[elements.length - 1];
+    if (previous) {
       // Visit each uninterrupted token once, even for adjacent tags.
       if (match.index >= tokenEnd) {
         tokenEnd = match.index;
@@ -213,11 +223,15 @@ function htmlBoundaries(text: string) {
           lastParent = match.index + parent.index;
         }
       }
-      if (match.index > lastParent) boundaries.set(match.index, previous);
+      if (match.index > lastParent) boundaries.set(match.index, previous.end);
+    }
+    if (match[1]) {
+      if (previous?.name === name) elements.pop();
+      continue;
     }
     const end = match.index + match[0].length - 1;
-    previous = match[1] ? undefined : end;
-    if (!match[1]) boundaries.set(end, match.index);
+    boundaries.set(end, match.index);
+    if (!voidTag.test(name) && !match[0].endsWith('/>')) elements.push({ name, end });
   }
   return boundaries;
 }

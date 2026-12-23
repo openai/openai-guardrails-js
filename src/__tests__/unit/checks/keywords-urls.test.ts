@@ -1000,12 +1000,18 @@ describe('urls guardrail', () => {
           expect((await urls({}, message, config)).info.blocked).toContain(mixed);
         }
       }
+      for (const title of ['<a>', '<br>', '<div>Earlier</div>']) {
+        const target = `${host}/docs<y>z/private`;
+        const message = JSON.stringify({ title, body: `See ${target}` });
+        expect((await urls({}, message, config)).info.blocked).toContain(target);
+      }
       const link = `${host}/docs/file<part`;
       expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
       for (const text of [
         `<${host}/docs>`,
         `<p>${host}/docs</p>`,
         `<p>See "guide" at ${host}/docs</p>`,
+        `<p><strong>Read</strong> ${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
         `<p>${host}/docs<br>Details</p>`,
         `<a href=${host}/docs>Open here</a>`,
