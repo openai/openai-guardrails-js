@@ -202,30 +202,45 @@ function htmlBoundaries(text: string) {
   const elements: { name: string; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
-  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"(?=\s*[:,}\]])/gi;
+  const fieldEnd = /"(?=\s*[:,}\]])/y;
+  function endsField(index: number) {
+    if (!structured || text[index] !== '"') return false;
+    fieldEnd.lastIndex = index;
+    if (!fieldEnd.test(text)) return false;
+    let start = index;
+    while (text[start - 1] === '\\') start--;
+    return (index - start) % 2 === 0;
+  }
+  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
     if (match[0] === '"') {
-      if (structured) elements.length = 0;
+      if (endsField(match.index)) elements.length = 0;
       continue;
     }
     // Quotes can contain either angle bracket. Advance through the tag
     // once, including on a malformed attribute or a new opening bracket.
     delimiter.lastIndex = tags.lastIndex;
     let end: number | undefined;
+    let quote: string | undefined;
     for (let part = delimiter.exec(text); part; part = delimiter.exec(text)) {
-      if (part[0] === '<') break;
-      if (part[0] === '>') {
-        end = part.index;
+      // An unfinished tag or attribute cannot span JSON keys or values.
+      if (endsField(part.index) || (!quote && part[0] === '<')) {
+        tags.lastIndex = part.index;
         break;
       }
-      const close = text.indexOf(part[0], delimiter.lastIndex);
-      if (close === -1) break;
-      tags.lastIndex = delimiter.lastIndex = close + 1;
+      tags.lastIndex = delimiter.lastIndex;
+      if (quote) {
+        if (quote === part[0]) quote = undefined;
+      } else if (part[0] === '>') {
+        end = part.index;
+        break;
+      } else {
+        quote = part[0];
+      }
     }
     if (end === undefined) continue;
-    tags.lastIndex = end + 1;
     const name = match[2].toLowerCase();
     const previous = elements[elements.length - 1];
     previous?.children.push(match.index);
