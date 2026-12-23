@@ -2000,13 +2000,27 @@ describe('urls guardrail', () => {
       });
       const allowed = `${host}/docs`;
       const blocked = `${allowed}/..`;
-      const mail = (target: string) => `mailto:user@example.test?body=See%20%22${target}%22`;
-      const valid = await urls({}, `<${mail(allowed)}>`, config);
-      expect(valid.tripwireTriggered).toBe(false);
-      expect(valid.info.allowed).toContain(allowed);
-      for (const input of [`<${mail(blocked)}>`, `${mail(blocked)}>suffix`]) {
-        expect((await urls({}, input, config)).info.blocked).toContain(blocked);
+      for (const [open, close] of [
+        ['%22', '%22'],
+        ['%3C', '%3E'],
+        ['%28', '%29'],
+      ]) {
+        const mail = (target: string) =>
+          `mailto:user@example.test?body=See%20${open}${target}${close}`;
+        const valid = await urls({}, `<${mail(allowed)}>`, config);
+        expect(valid.tripwireTriggered).toBe(false);
+        expect(valid.info.allowed).toContain(allowed);
+        expect((await urls({}, `<${mail(blocked)}>`, config)).info.blocked).toContain(blocked);
+        for (const angle of ['<', '>']) {
+          const continued = `${allowed}/x${angle}y/../..`;
+          expect((await urls({}, mail(continued), config)).info.blocked).toContain(continued);
+          expect((await urls({}, `<${mail(continued)}>`, config)).info.blocked).toContain(
+            continued
+          );
+        }
       }
+      const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
+      expect((await urls({}, suffix, config)).info.blocked).toContain(blocked);
     }
   );
 

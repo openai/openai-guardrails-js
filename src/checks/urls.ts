@@ -482,6 +482,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     if (!opening) return value;
     let end = value.length;
     let outside = text[start + end];
+    // A mail autolink's closing bracket cannot close an encoded inner wrapper.
+    if (outside === '>' && boundaries.get(start + end) === -1) outside = '';
     for (let index = 0; index < opening.length; index++) {
       const close = MAIL_QUOTES[opening[index]];
       if (!close) continue;
@@ -514,11 +516,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // when the full link extends beyond it.
   const mailFields: { queryStart: number; start: number; end: number }[] = [];
   let queryEnd = 0;
+  const encodedMailEnd = /[\s"]|%[\da-f]{2}>/gi;
+  let nextMailEnd: RegExpExecArray | null | undefined;
   function recordMailFields(start: number, queryStart: number, inLabel: boolean) {
     const body = scanUrlBody(text, start, queryStart, { kind: 'mailQuery', inLabel });
     queryEnd = body.tokenEnd;
-    // Nested destinations share the enclosing mail autolink's closing angle.
-    if (text[start - 1] === '<' && text[queryEnd] === '>') boundaries.set(queryEnd, -1);
+    let wrapper: string | undefined;
     const fields = /&[^&=?#\s<>"]+=/g;
     const tail = text.slice(queryStart, queryEnd);
     // Encoded ASCII whitespace can separate links in a mail field. Look
@@ -536,10 +539,27 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       } else {
         continue;
       }
-      if (space[0].length > 3) {
-        // Decode only the recognized separator, never the URL itself.
-        mailOpeners.set(after, decodeURIComponent(space[0]));
+      // Decode only the recognized separator, never the URL itself.
+      wrapper = space[0].length > 3 ? decodeURIComponent(space[0]) : undefined;
+      if (wrapper) mailOpeners.set(after, wrapper);
+    }
+    if (text[start - 1] === '<' && /[<>]/.test(text[queryEnd])) {
+      // An angle inside a quoted target can precede the actual mail
+      // autolink terminator. Only advance to a matching encoded closer
+      // in the same token. Share the search across mail queries.
+      let end = queryEnd;
+      const close = wrapper && MAIL_QUOTES[wrapper.trimStart()[0]];
+      if (close) {
+        const encoded = `%${close.charCodeAt(0).toString(16)}`;
+        if (tail.slice(-3).toLowerCase() !== encoded) {
+          if (nextMailEnd === undefined || (nextMailEnd && nextMailEnd.index < end)) {
+            encodedMailEnd.lastIndex = end;
+            nextMailEnd = encodedMailEnd.exec(text);
+          }
+          if (nextMailEnd?.[0].toLowerCase() === `${encoded}>`) end = nextMailEnd.index + 3;
+        }
       }
+      if (text[end] === '>') boundaries.set(end, -1);
     }
     let from = queryStart;
     for (const adjacent of body.adjacentEnds) {
@@ -904,8 +924,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
           if (first > reportEnd)
             detectedUrls.push(mailTarget(candidate.index, text.slice(candidate.index, first)));
           const full = text.slice(candidate.index, continued.tokenEnd);
-          detectedUrls.push(full);
-          bareOverlaps.push({ end: continued.tokenEnd, target: full });
+          const destination = first === undefined ? mailTarget(candidate.index, full) : full;
+          detectedUrls.push(destination);
+          bareOverlaps.push({ end: continued.tokenEnd, target: destination });
         } else if (checkFull && reportEnd > pattern.lastIndex) {
           bareOverlaps.push({ end: reportEnd, target });
         }
