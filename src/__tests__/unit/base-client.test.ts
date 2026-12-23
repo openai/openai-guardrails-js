@@ -486,6 +486,101 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([true, false])(
+      'enforces private decisions with the current stage (strict=%s)',
+      async (strict) => {
+        class Result {
+          #blocked = true;
+          info: GuardrailResult['info'] = {};
+          get tripwireTriggered() {
+            return this.#blocked && this.info.stage_name === 'output';
+          }
+        }
+        const result = new Result();
+        const original = result.info;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+        await expect(
+          client.runStageGuardrails('output', 'text', undefined, false, strict)
+        ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+        const [blocked] = await client.runStageGuardrails(
+          'output',
+          'text',
+          undefined,
+          true,
+          strict
+        );
+        const [allowed] = await client.runStageGuardrails(
+          'input',
+          'text',
+          undefined,
+          false,
+          strict
+        );
+        expect(blocked.tripwireTriggered).toBe(true);
+        expect(allowed.tripwireTriggered).toBe(false);
+        expect(allowed.executionFailed).toBeFalsy();
+        expect(result.info).toBe(original);
+        expect(original).toEqual({});
+      }
+    );
+
+    it('preserves a private execution failure and restores the original metadata', async () => {
+      const cause = new Error('failed');
+      class Result {
+        #failure = cause;
+        info: GuardrailResult['info'] = {};
+        get executionFailed() {
+          return Boolean(this.#failure) && this.info.stage_name === 'output';
+        }
+        get originalException() {
+          return this.#failure;
+        }
+        get tripwireTriggered(): boolean {
+          throw new Error('unavailable');
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
+      expect(result.info).toBe(original);
+      expect(original).toEqual({});
+    });
+
+    it.each([true, false])('preserves a private tripwire (frozen=%s)', async (frozen) => {
+      class Result {
+        #blocked = true;
+        info = {};
+        get tripwireTriggered() {
+          return this.#blocked;
+        }
+      }
+      const result = new Result();
+      if (frozen) Object.freeze(result);
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(
+        client.runStageGuardrails('input', 'text', undefined, false, false)
+      ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    });
+
+    it('does not turn an annotated getter error into a negative decision', async () => {
+      const cause = new TypeError('decision unavailable');
+      class Result {
+        info: GuardrailResult['info'] = {};
+        get tripwireTriggered() {
+          if (this.info.stage_name === 'output') throw cause;
+          return false;
+        }
+      }
+      const result = Object.freeze(new Result());
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
+    });
+
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
         get tripwireTriggered() {

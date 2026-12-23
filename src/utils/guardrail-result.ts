@@ -163,6 +163,39 @@ function detachInfoAliases(
   return previous ? withGuardrailFields(source, aliases) : source;
 }
 
+// A copy has the class prototype but lacks its private fields. Read class
+// decisions on the real instance when it has a writable metadata slot.
+// This is synchronous and restores the original descriptor even on failure.
+function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | 'originalException'>(
+  source: GuardrailResult,
+  annotated: GuardrailResult,
+  key: K
+): GuardrailResult[K] {
+  if (types.isProxy(source)) return annotated[key];
+  const prototype = Object.getPrototypeOf(source);
+  if (!prototype || prototype === Object.prototype) return annotated[key];
+  const slot = Object.getOwnPropertyDescriptor(source, 'info');
+  if (slot?.writable) {
+    Object.defineProperty(source, 'info', { value: annotated.info });
+    try {
+      return source[key];
+    } finally {
+      Object.defineProperty(source, 'info', slot);
+    }
+  }
+  // On read-only records, recover a positive decision or failure if a
+  // private getter rejects the copy. An unannotated negative cannot rule
+  // out a real error from an accessor that depends on the stage.
+  try {
+    return annotated[key];
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    const value = source[key];
+    if (!value) throw error;
+    return value;
+  }
+}
+
 /** Read each field's decision before the same check runs again. */
 export function snapshotStageResult(
   source: GuardrailResult,
@@ -201,15 +234,15 @@ export function snapshotStageResult(
   let originalException: Error | undefined;
   let sanitize = false;
   try {
-    executionFailed = result.executionFailed;
-    if (executionFailed) originalException = result.originalException;
+    executionFailed = readDecisionField(source, result, 'executionFailed');
+    if (executionFailed) originalException = readDecisionField(source, result, 'originalException');
   } catch (error) {
     sanitize = true;
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
   let tripwireTriggered = false;
   try {
-    tripwireTriggered = result.tripwireTriggered;
+    tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered');
   } catch (error) {
     sanitize = true;
     if (!executionFailed) {
