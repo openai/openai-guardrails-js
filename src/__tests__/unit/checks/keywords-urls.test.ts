@@ -1093,6 +1093,8 @@ describe('urls guardrail', () => {
         `${host}/docs<br>(https://example.test/docs)`,
         `${host}/docs<br>|https://example.test/docs|`,
         `${host}/docs<br>[Guide](https://example.test/docs)`,
+        `${host}/docs<br>[Guide](/guide)`,
+        `${host}/docs<!--note-->![Guide](../images/icon)`,
         `${host}/docs<!--note-->![Guide](https://example.test/docs)`,
         `${host}/docs<!--note-->^https://example.test/docs^`,
         `${host}/docs<!--note-->(https://example.test/docs)`,
@@ -2058,6 +2060,11 @@ describe('urls guardrail', () => {
       const first = `<mailto:user@example.test?body=See%20%22${allowed}/x>y%22%20`;
       expect((await urls({}, `${first}https://other.test>`, config)).info.blocked).toContain(
         'https://other.test'
+      );
+      const subject = `<mailto:user@example.test?subject=See%20%22${allowed}/x>y%22&body=`;
+      expect((await urls({}, `${subject}${allowed}>`, config)).tripwireTriggered).toBe(false);
+      expect((await urls({}, `${subject}See%20%22${blocked}%22>`, config)).info.blocked).toContain(
+        blocked
       );
       const second = `${allowed}/file&b/../../private`;
       expect((await urls({}, `${first}(${second})>`, config)).info.blocked).toContain(second);
