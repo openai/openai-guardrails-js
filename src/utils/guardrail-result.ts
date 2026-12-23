@@ -39,6 +39,25 @@ export function readGuardrailSerializer(source: object): unknown {
   }
 }
 
+// Setters and serializers may read the same metadata through a second name.
+// A setter must still see a difference between its old value and the new one.
+function detachInfoAliases(
+  source: GuardrailResult,
+  info: GuardrailResult['info'],
+  values: Record<string, unknown>
+): GuardrailResult {
+  if (types.isProxy(source)) return source;
+  const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+  let previous: GuardrailResult['info'] | undefined;
+  for (const key of Reflect.ownKeys(fields)) {
+    if (key !== 'info' && fields[key].value === info) {
+      previous ??= withGuardrailFields(info, values);
+      fields[key].value = previous;
+    }
+  }
+  return previous ? Object.create(Object.getPrototypeOf(source), fields) : source;
+}
+
 /** Read each field's decision before the same check runs again. */
 export function snapshotStageResult(
   source: GuardrailResult,
@@ -71,55 +90,46 @@ export function snapshotStageResult(
   let visibleReadFailed = false;
   for (const key of keys) {
     try {
-      const value = info[key];
-      if (!(key in stage)) values[key] = value;
+      values[key] = info[key];
     } catch (error) {
       if (visible.includes(key)) visibleReadFailed = true;
       metadataFailure ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
       if (key === 'toJSON') values[key] = () => undefined;
-      else if (!(key in stage)) values[key] = key === 'detected_entities' ? {} : undefined;
+      else values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
   const result = withGuardrailAnnotation(
-    source,
+    detachInfoAliases(source, info, values),
     'info',
-    withGuardrailFields(info, values, stage),
-    info
+    withGuardrailFields(info, values, stage)
   );
 
   // Read status and decision independently. A faulty getter must not discard
   // a known failure or tripwire, or expose private diagnostics in the logs.
   let executionFailed: boolean | undefined;
   let originalException: Error | undefined;
-  let suppliedException = false;
+  let sanitize = !!metadataFailure;
   try {
     executionFailed = result.executionFailed;
-    if (executionFailed) {
-      originalException = result.originalException;
-      suppliedException = originalException != null;
-    }
+    if (executionFailed) originalException = result.originalException;
   } catch (error) {
+    sanitize = true;
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
   let tripwireTriggered = false;
-  let decisionReadFailed = false;
   try {
     tripwireTriggered = result.tripwireTriggered;
   } catch (error) {
-    decisionReadFailed = true;
+    sanitize = true;
     if (!executionFailed) {
       originalException ??=
         error instanceof Error ? error : new Error('Guardrail decision unavailable');
     }
   }
   if (!executionFailed) originalException ??= metadataFailure;
-  // Report SDK-generated failures even when the original check supplied no
-  // status. Preserve the visibility of a check's own status and diagnostics.
-  const reportFailure = !executionFailed && originalException !== undefined;
   // If another diagnostic failed, still mask successfully detected text
   // in reporting mode. Keep those inputs out of serialized failures.
-  const sanitize = !!metadataFailure || decisionReadFailed;
   if (sanitize && stage.stage_name === 'pre_flight') {
     stage = withGuardrailFields(stage, {
       detected_entities: values.detected_entities,
@@ -130,17 +140,13 @@ export function snapshotStageResult(
   // Return just the SDK's failure fields in that case, keeping the cause private.
   const snapshot: GuardrailResult = sanitize
     ? { tripwireTriggered, executionFailed: true, info: stage }
-    : withGuardrailFields(
-        result,
-        {
-          tripwireTriggered,
-          toJSON: readGuardrailSerializer(result),
-          ...(!reportFailure && { executionFailed }),
-          originalException,
-        },
-        reportFailure ? { executionFailed: true } : {}
-      );
-  if (originalException && (sanitize || !suppliedException)) {
+    : withGuardrailFields(result, {
+        tripwireTriggered,
+        toJSON: readGuardrailSerializer(result),
+        executionFailed,
+        originalException,
+      });
+  if (originalException && sanitize) {
     Object.defineProperty(snapshot, 'originalException', {
       value: originalException,
       enumerable: false,
@@ -161,8 +167,7 @@ export function snapshotStageResult(
 export function withGuardrailAnnotation<T extends object>(
   source: T,
   key: 'info' | 'turn_index' | 'trigger_role' | 'trigger_message',
-  value: unknown,
-  originalInfo?: object
+  value: unknown
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
   for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
@@ -183,11 +188,7 @@ export function withGuardrailAnnotation<T extends object>(
       const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
       for (const property of Reflect.ownKeys(descriptors)) {
         const descriptor = descriptors[property];
-        if ('value' in descriptor) {
-          descriptor.writable = true;
-          // A setter may merge into the object returned by its getter.
-          if (originalInfo && descriptor.value === originalInfo) descriptor.value = value;
-        }
+        if ('value' in descriptor) descriptor.writable = true;
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       field.set.call(copy, value);
@@ -227,7 +228,7 @@ export function withGuardrailFields<T extends object>(
 
   // Preserve the visibility of check-owned fields. Only newly added SDK
   // annotations should be enumerable by default.
-  const fields = { ...annotations, ...values };
+  const fields = { ...values, ...annotations };
   for (const [key, value] of Object.entries(fields)) {
     const supplied = key in values;
     // Shadow even an undefined inherited getter. A proxy's get trap below
