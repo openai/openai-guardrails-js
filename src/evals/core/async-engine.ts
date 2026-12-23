@@ -307,7 +307,15 @@ export class AsyncRunEngine implements RunEngine {
     message: NormalizedConversationEntry | undefined
   ): void {
     // The decision is local to this turn, but a check can share or freeze its metadata.
-    result.info = { ...result.info, turn_index: turnIndex };
+    const source = result.info;
+    result.info = { ...source, turn_index: turnIndex };
+    // Preserve custom redactions and scoring getters without making hidden fields
+    // enumerable or reading an own enumerable getter a second time.
+    for (const key of ['trigger_role', 'trigger_message', 'confidence']) {
+      if (source && !(key in result.info) && key in source) {
+        Object.defineProperty(result.info, key, { value: source[key], writable: true });
+      }
+    }
 
     if (message && typeof message === 'object') {
       if (message.role && result.info.trigger_role === undefined) {

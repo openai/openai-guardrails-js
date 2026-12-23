@@ -142,6 +142,29 @@ it('isolates per-turn annotations when a check reuses frozen metadata', async ()
   });
 });
 
+it('respects getter-backed metadata without exposing the underlying turn', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Details {
+    get trigger_role() {
+      return 'custom';
+    }
+    get trigger_message() {
+      return '<redacted>';
+    }
+    get confidence() {
+      return 0.85;
+    }
+  }
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info: new Details() });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  const details = result.details.Jailbreak;
+  expect(details).toHaveProperty('trigger_role', 'custom');
+  expect(details).toHaveProperty('trigger_message', '<redacted>');
+  expect(details).toHaveProperty('confidence', 0.85);
+  expect(JSON.stringify(details)).not.toContain('private turn');
+});
+
 it('drains an active batch before rejecting a failed sample', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
   const sample = createConversationSample(['first']);
