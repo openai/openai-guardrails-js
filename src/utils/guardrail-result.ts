@@ -28,16 +28,17 @@ export function snapshotStageResult(
     keys.add('detected_entities');
   }
   const values: Record<string, unknown> = Object.create(null);
-  values.toJSON = readGuardrailSerializer(info);
+  if (!keys.has('toJSON')) values.toJSON = readGuardrailSerializer(info);
   let metadataFailure: Error | undefined;
   for (const key of keys) {
-    if (key in stage || key === 'toJSON') continue;
     try {
-      values[key] = info[key];
+      const value = info[key];
+      if (!(key in stage)) values[key] = value;
     } catch (error) {
       metadataFailure ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-      values[key] = key === 'detected_entities' ? {} : undefined;
+      if (key === 'toJSON') values[key] = () => undefined;
+      else if (!(key in stage)) values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
   const result = withGuardrailFields(source, { info: withGuardrailFields(info, values, stage) });
@@ -46,9 +47,13 @@ export function snapshotStageResult(
   // a known failure or tripwire, or expose private diagnostics in the logs.
   let executionFailed: boolean | undefined;
   let originalException: Error | undefined;
+  let suppliedException = false;
   try {
     executionFailed = result.executionFailed;
-    if (executionFailed) originalException = result.originalException;
+    if (executionFailed) {
+      originalException = result.originalException;
+      suppliedException = originalException != null;
+    }
   } catch (error) {
     originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
   }
@@ -63,16 +68,21 @@ export function snapshotStageResult(
   // Report SDK-generated failures even when the original check supplied no
   // status. Preserve the visibility of a check's own status and diagnostics.
   const reportFailure = !executionFailed && originalException !== undefined;
-  return withGuardrailFields(
+  const snapshot = withGuardrailFields(
     result,
     {
       tripwireTriggered,
       toJSON: readGuardrailSerializer(result),
+      ...(metadataFailure && { info: stage }),
       ...(!reportFailure && { executionFailed }),
       ...((executionFailed || reportFailure) && { originalException }),
     },
     reportFailure ? { executionFailed: true } : {}
   );
+  if (originalException && !suppliedException) {
+    Object.defineProperty(snapshot, 'originalException', { enumerable: false });
+  }
+  return snapshot;
 }
 
 /**

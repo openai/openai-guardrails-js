@@ -453,6 +453,46 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(serialized).not.toContain('originalException');
     });
 
+    it('keeps caught errors private even with a predeclared exception field', async () => {
+      const cause = Object.assign(new Error('failure'), { detail: 'private' });
+      class CheckResult {
+        tripwireTriggered = false;
+        info = {};
+        originalException?: Error;
+        get executionFailed(): boolean {
+          throw cause;
+        }
+      }
+      const result = new CheckResult();
+      Object.defineProperty(result, 'originalException', { value: undefined, enumerable: true });
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [reported] = await client.runStageGuardrails('input', 'first', undefined, true, false);
+      expect(reported.originalException).toBe(cause);
+      expect(JSON.stringify(reported)).not.toContain('private');
+      expect(Object.keys(reported)).not.toContain('originalException');
+    });
+
+    it.each(['stage_name', 'toJSON'])('reports a failed %s metadata getter', async (key) => {
+      const cause = new Error('private');
+      const info = Object.defineProperty({ detail: 'private' }, key, {
+        enumerable: true,
+        get() {
+          throw cause;
+        },
+      });
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(client.runStageGuardrails('input', 'first')).rejects.toBe(cause);
+      const [reported] = await client.runStageGuardrails('input', 'first', undefined, true, false);
+      expect(reported.executionFailed).toBe(true);
+      expect(reported.info.stage_name).toBe('input');
+      if (key === 'toJSON') expect(JSON.stringify(reported)).not.toContain('private');
+    });
+
     it('keeps computed token usage separate between calls', async () => {
       let total = 3;
       const info = Object.freeze({
