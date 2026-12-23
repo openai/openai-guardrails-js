@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { GuardrailsOpenAI, GuardrailTripwireTriggered } =
+const { defaultSpecRegistry, GuardrailsOpenAI, GuardrailTripwireTriggered } =
   require('../../..') as typeof import('../../index');
 
 const goal = 'Look up the schedule';
@@ -161,6 +161,25 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     const results = response.guardrail_results.output.map((result) => result.tripwireTriggered);
     const expected = [true, false, true, false];
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
+  });
+
+  it('retains each tool decision when a custom guardrail reuses the same result', async () => {
+    const name = 'Reusable output check';
+    const result = { tripwireTriggered: false, info: {} };
+    defaultSpecRegistry.register(
+      name,
+      (_ctx, text: string) => {
+        result.tripwireTriggered = text === first;
+        return result;
+      },
+      'Check a single field'
+    );
+    try {
+      const fetch = vi.fn(async () => Response.json(fixture(api, 'ok')));
+      await expect(check(fetch, name, {})).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    } finally {
+      defaultSpecRegistry.remove(name);
+    }
   });
 
   it('keeps the empty assistant text check alongside nonempty tool arguments', async () => {

@@ -306,11 +306,8 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    if (!result.info) {
-      result.info = {};
-    }
-
-    result.info.turn_index = turnIndex;
+    // The decision is local to this turn, but a check can share or freeze its metadata.
+    result.info = { ...result.info, turn_index: turnIndex };
 
     if (message && typeof message === 'object') {
       if (message.role && result.info.trigger_role === undefined) {

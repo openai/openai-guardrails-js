@@ -118,6 +118,30 @@ it.each([false, true])('scores only the validated decision (incremental=%s)', as
   expect(decision).toHaveBeenCalledOnce();
 });
 
+it('isolates per-turn annotations when a check reuses frozen metadata', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = Object.freeze({ confidence: 0.8 });
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const first = { role: 'user', content: 'first' };
+  const last = { role: 'assistant', content: 'second' };
+  const [a, b] = await engine.run(
+    context,
+    [createConversationSample([first, last]), createConversationSample([first])],
+    2
+  );
+  expect(a.details.Jailbreak).toMatchObject({
+    confidence: 0.8,
+    turn_index: 1,
+    trigger_role: 'assistant',
+    trigger_message: last,
+  });
+  expect(b.details.Jailbreak).toMatchObject({
+    turn_index: 0,
+    trigger_role: 'user',
+    trigger_message: first,
+  });
+});
+
 it('drains an active batch before rejecting a failed sample', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
   const sample = createConversationSample(['first']);

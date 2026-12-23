@@ -247,6 +247,44 @@ describe('GuardrailsBaseClient helpers', () => {
       });
     });
 
+    it('keeps separate stage decisions when a custom check reuses its result', async () => {
+      const shared = { tripwireTriggered: false, info: { detail: 'original' } };
+      const guard = createGuardrail('Shared', (_ctx, text) => {
+        shared.tripwireTriggered = text === 'blocked';
+        shared.info.detail = text;
+        return shared;
+      }) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+
+      const [input] = await client.runStageGuardrails('input', 'blocked', undefined, true);
+      const [output] = await client.runStageGuardrails('output', 'safe');
+      expect(input).toMatchObject({
+        tripwireTriggered: true,
+        info: { stage_name: 'input', detail: 'blocked' },
+      });
+      expect(output).toMatchObject({
+        tripwireTriggered: false,
+        info: { stage_name: 'output', detail: 'safe' },
+      });
+      expect(shared.info).toEqual({ detail: 'safe' });
+    });
+
+    it('honors getter-backed tripwires on frozen custom results', async () => {
+      class Decision {
+        get tripwireTriggered() {
+          return true;
+        }
+        info = Object.freeze({ detail: 'blocked' });
+      }
+      const result = Object.freeze(new Decision());
+      const guard = createGuardrail('Frozen', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      expect(result.info).toEqual({ detail: 'blocked' });
+    });
+
     it('throws GuardrailTripwireTriggered when guardrail reports tripwire', async () => {
       client.setGuardrails({
         pre_flight: [

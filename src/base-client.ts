@@ -426,15 +426,22 @@ export abstract class GuardrailsBaseClient {
       const run = async (guardrail: ConfiguredGuardrail, field: string) => {
         stream?.checkActive();
         try {
-          const result = await guardrail.run(ctx, field);
-          result.info = {
-            ...result.info,
-            stage_name: stageName,
-            guardrail_name: guardrail.definition.name,
-            media_type: guardrail.definition.mediaType,
-            detected_content_type: detectedContentType,
+          // A custom check may reuse or freeze its result. Snapshot each decision
+          // before the next field runs, including properties defined by getters.
+          const { tripwireTriggered, executionFailed, originalException, info } =
+            await guardrail.run(ctx, field);
+          return {
+            tripwireTriggered,
+            ...(executionFailed !== undefined && { executionFailed }),
+            ...(originalException !== undefined && { originalException }),
+            info: {
+              ...info,
+              stage_name: stageName,
+              guardrail_name: guardrail.definition.name,
+              media_type: guardrail.definition.mediaType,
+              detected_content_type: detectedContentType,
+            },
           };
-          return result;
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);
           return {
