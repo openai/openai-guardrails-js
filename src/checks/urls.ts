@@ -195,15 +195,13 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 }
 
 // Track markup boundaries once for all three scans. Exclude autolinks
-// and closed elements when looking for surrounding markup. Keep paths with
-// parent segments visible even when part of the path looks like a tag.
+// and closed elements when looking for surrounding markup. Only paired
+// elements can delimit a link in text between tags.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
   const elements: { name: string; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
-  let tokenEnd = 0;
-  let lastParent = -1;
   const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"(?=\s*[,}\]])/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
@@ -230,18 +228,7 @@ function htmlBoundaries(text: string) {
     tags.lastIndex = end + 1;
     const name = match[2].toLowerCase();
     const previous = elements[elements.length - 1];
-    if (previous) {
-      // Visit each uninterrupted token once, even for adjacent tags.
-      if (match.index >= tokenEnd) {
-        tokenEnd = match.index;
-        while (tokenEnd < text.length && !/[\s"]/.test(text[tokenEnd])) tokenEnd++;
-        const tail = text.slice(match.index, tokenEnd);
-        for (const parent of tail.matchAll(/[\\/](?:\.|%2e){2}(?=[\\/?#]|$)/gi)) {
-          lastParent = match.index + parent.index;
-        }
-      }
-      if (match.index > lastParent) previous.children.push(match.index);
-    }
+    previous?.children.push(match.index);
     if (match[1]) {
       // Only a matched element establishes a text boundary. A tag-like
       // segment in an earlier URL must not truncate later candidates.
@@ -252,7 +239,8 @@ function htmlBoundaries(text: string) {
       continue;
     }
     boundaries.set(end, match.index);
-    if (!voidTag.test(name) && text[end - 1] !== '/') elements.push({ name, end, children: [] });
+    // A slash before '>' may be part of an unquoted URL attribute.
+    if (!voidTag.test(name)) elements.push({ name, end, children: [] });
   }
   return boundaries;
 }
@@ -284,9 +272,13 @@ function anglePathEnd(
     (text[end] === '<' || text[precedingNonSpace(text, start)] === '=')
   )
     return end;
-  let next = end + 1;
-  while (next < text.length && !/[\s"]/.test(text[next])) next++;
-  return next;
+  // Reuse the same matching wrappers for the complete path, including
+  // parentheses, single quotes and bracketed hosts.
+  return scanUrlBody(text, start, host, {
+    kind: 'url',
+    inLabel: text[precedingNonSpace(text, start)] === '[',
+    includeAngles: true,
+  }).tokenEnd;
 }
 
 // A Markdown destination can cross text delimiters such as '>' or '"'.
@@ -874,6 +866,7 @@ function scanUrlBody(
     kind: 'url' | 'mailQuery' | 'mailField';
     resume?: number;
     inLabel?: boolean;
+    includeAngles?: boolean;
     checkFull?: boolean;
     containedNames?: Set<number>;
     images?: ReturnType<typeof imageCandidateEnds>;
@@ -967,7 +960,7 @@ function scanUrlBody(
     }
     afterDelimiter.lastIndex = match.index + 1;
     if (
-      match.groups?.delimiter ||
+      (match.groups?.delimiter && !(options.includeAngles && /[<>]/.test(match[0]))) ||
       (kind === 'mailField' && match[0] === '&') ||
       (closesDelimiter && afterDelimiter.test(text)) ||
       (closesWrapper &&

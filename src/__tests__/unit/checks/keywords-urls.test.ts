@@ -1010,6 +1010,14 @@ describe('urls guardrail', () => {
       for (const message of [pair, JSON.stringify({ body: pair })]) {
         expect((await urls({}, message, config)).info.blocked).toContain(target);
       }
+      for (const [open, close] of [
+        ['(', ')'],
+        ["'", "'"],
+        ['[', ']'],
+      ]) {
+        const wrapped = `${host}/docs/x>y/../..`;
+        expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
+      }
       const link = `${host}/docs/file<part`;
       expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
       for (const text of [
@@ -1018,6 +1026,8 @@ describe('urls guardrail', () => {
         `<p>See "guide" at ${host}/docs</p>`,
         `<p><strong>Read</strong> ${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
+        `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
+        `<a href=${host}/docs/>${host}/docs</a>`,
         `<p>${host}/docs<br>Details</p>`,
         `<a href=${host}/docs>Open here</a>`,
         `<a title="2 > 1" href=${host}/docs>Read</a>`,
