@@ -121,6 +121,7 @@ class ToolResult {
   readonly type: ResultItem['type'];
   readonly entry: NormalizedConversationEntry;
   private snapshot?: ResultItem['output'];
+  private namespace: string | null | undefined;
 
   constructor(item: ResultItem) {
     this.type = item.type;
@@ -134,7 +135,10 @@ class ToolResult {
     const namespace = 'namespace' in item ? item.namespace : undefined;
     const id = identity(this.entry.call_id ?? undefined, call_id);
     const tool = identity(this.entry.tool_name ?? undefined, name);
-    const scope = identity(this.entry.tool_namespace, namespace);
+    const scope = namespace ?? null;
+    if (scope !== null && (typeof scope !== 'string' || !scope.trim())) invalid();
+    if (this.namespace !== undefined && this.namespace !== scope) invalid();
+    this.namespace = scope;
     if (id) this.entry.call_id = id;
     if (tool) this.entry.tool_name = tool;
     if (scope) this.entry.tool_namespace = scope;

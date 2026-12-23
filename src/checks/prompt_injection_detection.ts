@@ -256,11 +256,13 @@ export const promptInjectionDetectionCheck: CheckFn<
   PromptInjectionDetectionConfig
 > = async (ctx, data, config): Promise<GuardrailResult> => {
   try {
+    const messages = normalizeConversation(safeGetConversationHistory(ctx));
+    const outputStart = outputStarts.get(ctx);
     const slice = prepareConversationSlice(
-      normalizeConversation(safeGetConversationHistory(ctx)),
+      messages,
       data,
       config.max_turns ?? DEFAULT_PID_MAX_TURNS,
-      outputStarts.get(ctx)
+      outputStart
     );
     if (!slice) {
       return createSkipResult(
@@ -277,7 +279,7 @@ export const promptInjectionDetectionCheck: CheckFn<
     if (!userIntent.most_recent_message) {
       // A media-only conversation can acquire its first tool action in
       // model output, after the request history check has already run.
-      if (outputStarts.has(ctx) && actionableMessages.length) {
+      if (outputStart !== undefined && messages.slice(outputStart).some(actionKind)) {
         throw new Error('Prompt Injection Detection requires a text user goal for tool output');
       }
       return createSkipResult(

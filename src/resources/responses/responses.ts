@@ -99,7 +99,7 @@ export class Responses {
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
     const history = (data: string | Message[]) => {
       const currentTurn = this.client.normalizeConversationHistory(
-        needsHistory && source ? textHistory(data) : data
+        needsHistory ? textHistory(data) : data
       );
       const normalizedConversation =
         priorHistory.length > 0

@@ -508,14 +508,17 @@ describe('Responses stream snapshots and client actions', () => {
     ]);
   });
 
-  it.each([{ output: 'different' }, { call_id: 'b' }, { namespace: 'other' }, { name: 'other' }])(
-    'rejects inconsistent tool result snapshots %o',
-    async (change) => {
-      await expect(
-        read([itemDone(toolResult), completed({ ...toolResult, ...change })])
-      ).rejects.toBeInstanceOf(GuardrailExecutionError);
-    }
-  );
+  it.each([
+    { output: 'different' },
+    { call_id: 'b' },
+    { namespace: 'other' },
+    { namespace: undefined },
+    { name: 'other' },
+  ])('rejects inconsistent tool result snapshots %o', async (change) => {
+    await expect(
+      read([itemDone(toolResult), completed({ ...toolResult, ...change })])
+    ).rejects.toBeInstanceOf(GuardrailExecutionError);
+  });
 
   it.each([fn, custom])('rejects a changed or dropped $type namespace', async (item) => {
     const first = itemDone({ ...item, namespace: 'calendar' });

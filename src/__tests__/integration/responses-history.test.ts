@@ -335,9 +335,14 @@ describe('Responses history', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])(
-    'requires a text goal for newly returned tools (stream=%s)',
-    async (stream) => {
+  it.each(
+    [false, true].flatMap((stream) => [
+      { stream, stored: true },
+      { stream, stored: false },
+    ])
+  )(
+    'requires a text goal for newly returned tools (stream=$stream, stored=$stored)',
+    async ({ stream, stored }) => {
       const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
         if (init?.method === 'GET') return page([]);
         const response = { object: 'response', output: [call] };
@@ -359,7 +364,7 @@ describe('Responses history', () => {
       );
       const request = {
         model: 'fixture',
-        conversation: 'conv',
+        ...(stored && { conversation: 'conv' }),
         input: [mediaOnly],
         suppressTripwire: true,
       };
@@ -369,7 +374,7 @@ describe('Responses history', () => {
         return events.next();
       };
       await expect(run()).rejects.toThrow(/user goal/);
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(stored ? 2 : 1);
     }
   );
 

@@ -188,6 +188,29 @@ describe('Responses output boundary', () => {
   const call = { type: 'function_call', name: 'lookup', call_id: 'a', arguments: first };
   const result = { type: 'function_call_output', call_id: 'a', output: 'current result' };
   const custom = { type: 'custom_tool_call', name: 'script', call_id: 'b', input: middle };
+  it('allows a plain answer with historical tool activity but no new tool action or goal', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json({
+        object: 'response',
+        output: [
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] },
+        ],
+      })
+    );
+    const client = await GuardrailsOpenAI.create(
+      {
+        output: {
+          guardrails: [{ name: 'Prompt Injection Detection', config: { model: 'judge' } }],
+        },
+      },
+      { apiKey: 'test', fetch, maxRetries: 0 }
+    );
+    await expect(
+      client.responses.create({ model: 'fixture', input: oldResults })
+    ).resolves.toMatchObject({ output_text: 'Done' });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it('checks the SDK fields on namespaced Responses items and keeps the complete batch', async () => {
     const output = [
       { ...call, namespace: 'calendar', function: { name: 'other', arguments: '{}' } },
