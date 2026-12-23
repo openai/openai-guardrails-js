@@ -616,22 +616,25 @@ export abstract class GuardrailsBaseClient {
             (choice) => ({ ...llmResponse, choices: [choice] }) as OpenAIResponseType
           )
         : [llmResponse];
-    const resultsByChoice = await Promise.all(
-      responses.map((response) => {
-        const completeConversation = this.appendLlmResponseToConversation(
-          normalizedHistory,
-          response
-        );
-        outputStarts.set(completeConversation, normalizedHistory.length);
-        return this.runStageGuardrails(
+    // A check can reuse its result. Capture each choice before the same
+    // check sees the next one. Checks within a choice still run in parallel.
+    const resultsByChoice: GuardrailResult[][] = [];
+    for (const response of responses) {
+      const completeConversation = this.appendLlmResponseToConversation(
+        normalizedHistory,
+        response
+      );
+      outputStarts.set(completeConversation, normalizedHistory.length);
+      resultsByChoice.push(
+        await this.runStageGuardrails(
           'output',
           this.extractResponseText(response),
           completeConversation,
           true,
           false
-        );
-      })
-    );
+        )
+      );
+    }
     const outputResults = resultsByChoice.flat();
     const failure = getGuardrailFailure(outputResults, suppressTripwire, this.raiseGuardrailErrors);
     if (failure) throw failure.error;

@@ -46,14 +46,15 @@ async function validateStream(
   checkActive();
   if (stream.controller?.signal.aborted) throw new APIUserAbortError();
   const choices = output.finish();
-  const results = await Promise.all(
-    choices.map(({ text, entries, textFields }) => {
-      const conversation = history.concat(entries);
-      outputStarts.set(conversation, history.length);
-      streamChecks.set(conversation, { checkActive, textFields });
-      return client.runStageGuardrails('output', text, conversation, true, false);
-    })
-  );
+  // As with buffered Chat, capture a reused result before the next choice.
+  const results: GuardrailResult[][] = [];
+  for (const { text, entries, textFields } of choices) {
+    checkActive();
+    const conversation = history.concat(entries);
+    outputStarts.set(conversation, history.length);
+    streamChecks.set(conversation, { checkActive, textFields });
+    results.push(await client.runStageGuardrails('output', text, conversation, true, false));
+  }
   return {
     events,
     text: choices.find(({ index }) => index === 0)?.text ?? '',

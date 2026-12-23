@@ -127,98 +127,6 @@ export function snapshotGuardrailFields<T extends object>(
   return withGuardrailFields(source, readGuardrailFields(source, fields));
 }
 
-// Assign the stage just as a caller would. A setter can rely on private
-// fields, identity, forwarding getters, or cache invalidation. Capturing
-// the decision here avoids trying to replay the setter on another object.
-function withStageSetter(
-  source: GuardrailResult,
-  info: GuardrailResult['info'],
-  stage: GuardrailResult['info'],
-  values: Record<PropertyKey, unknown>,
-  next: GuardrailResult['info'],
-  capture: () => { snapshot: GuardrailResult; assigned: GuardrailResult['info'] | undefined }
-): GuardrailResult {
-  // A configurable field deleted from a non-extensible record cannot
-  // be put back. Refuse to risk destroying the check's own cache.
-  for (const record of [source, info]) {
-    if (!Object.isExtensible(record) && !Object.isSealed(record)) {
-      throw new TypeError('Cannot safely remove a cached guardrail field');
-    }
-  }
-  const original = Object.getOwnPropertyDescriptors(source);
-  const metadata: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(info);
-  // Use the values already read on the real instance for private getters.
-  // A setter that merges via Object.assign needs the previous stage values
-  // to be enumerable, including those backed by inherited accessors.
-  const previousStage = Object.fromEntries(
-    Object.keys(stage)
-      .filter((key) => key in values)
-      .map((key) => [key, values[key]])
-  );
-  const previous = withGuardrailFields(info, values, previousStage, true);
-  // A partial assignment can throw before the staged object is readable.
-  // Only then compare the original's contents to detect in-place updates.
-  const changed = () => {
-    const current = readGuardrailFields(info, {});
-    const keys = Reflect.ownKeys(values);
-    return (
-      keys.length !== Reflect.ownKeys(current).length ||
-      keys.some((key) => !(key in current) || !Object.is(current[key], values[key]))
-    );
-  };
-  const reverseInPlace = (contents: GuardrailResult['info']) => {
-    source.info = contents;
-    // A setter can ignore the stage or reject it before changing anything,
-    // yet accept the rollback as a replacement. Keep the original reference.
-    if (source.info === contents) source.info = info;
-  };
-  const restore = (captured: ReturnType<typeof capture> | undefined) => {
-    try {
-      // Private state can change without changing a single descriptor.
-      const assigned = captured?.assigned;
-      if (assigned ? assigned !== info : !changed()) {
-        source.info = info;
-        return;
-      }
-      // Restore while the setter can still see which stage it is leaving.
-      // Replacement semantics require absent keys to stay absent.
-      if (captured) reverseInPlace(previous);
-      // A merge setter can leave added fields behind. Clear them explicitly
-      // before it recomputes private state. After a partial write, do this
-      // on the first reversal and never replay the rejected assignment.
-      const retained = Object.keys(stage).filter(
-        (key) => !(key in values) && Object.getOwnPropertyDescriptor(info, key)?.value !== undefined
-      );
-      if (!captured || retained.length) {
-        const clear = Object.fromEntries(retained.map((key) => [key, undefined]));
-        const reset = retained.length ? withGuardrailFields(previous, {}, clear, true) : previous;
-        try {
-          if (captured) source.info = next;
-        } finally {
-          reverseInPlace(reset);
-        }
-      }
-    } catch (error) {
-      // Preserve the original assignment error if reversal failed as well.
-      if (captured) throw error;
-    } finally {
-      try {
-        restoreFields(info, metadata);
-      } finally {
-        restoreFields(source, original);
-      }
-    }
-  };
-  let captured: ReturnType<typeof capture> | undefined;
-  try {
-    source.info = next;
-    captured = capture();
-    return captured.snapshot;
-  } finally {
-    restore(captured);
-  }
-}
-
 function restoreFields(record: object, original: PropertyDescriptorMap) {
   for (const key of Reflect.ownKeys(record)) {
     if (!Object.getOwnPropertyDescriptor(original, key) && !Reflect.deleteProperty(record, key)) {
@@ -435,13 +343,12 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   // those for the retained snapshot without feeding them into decisions.
   const decisionInfo = { ...annotatedInfo };
   let captured: GuardrailResult | undefined;
-  let stagedInfo: GuardrailResult['info'] | undefined;
   try {
     if (mode === 'setter') {
-      return withStageSetter(source, info, stage, values, decisionInfo, () => {
-        captured = capture(source);
-        return { snapshot: captured, assigned: stagedInfo };
-      });
+      // Keep the original assignment contract. A setter can invalidate a
+      // cache or update private state. A second call cannot undo it safely.
+      source.info = decisionInfo;
+      return capture(source);
     }
     if (mode === 'readonly') return capture(withGuardrailFields(source, { info: decisionInfo }));
     // Keep the original stage visible to all reads, including diagnostic
@@ -512,7 +419,6 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     let assigned = decisionInfo;
     try {
       assigned = result.info;
-      stagedInfo = assigned;
       if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
         effective = withGuardrailFields(assigned, readMetadata(assigned, true));
         if (assigned === decisionInfo) {

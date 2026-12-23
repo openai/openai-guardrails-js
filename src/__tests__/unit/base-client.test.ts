@@ -295,7 +295,7 @@ describe('GuardrailsBaseClient helpers', () => {
     });
 
     it.each([false, true])(
-      'preserves the decision and original fields with a stage setter (frozen=%s)',
+      'honors the original stage setter with a frozen or writable result (frozen=%s)',
       async (frozen) => {
         const result = {
           details: { flagged: true } as GuardrailResult['info'],
@@ -315,7 +315,8 @@ describe('GuardrailsBaseClient helpers', () => {
         await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
           frozen ? TypeError : GuardrailTripwireTriggered
         );
-        expect(result.details).toEqual({ flagged: true });
+        if (frozen) expect(result.details).toEqual({ flagged: true });
+        else expect(result.details).toMatchObject({ flagged: true, stage_name: 'output' });
       }
     );
 
@@ -342,7 +343,8 @@ describe('GuardrailsBaseClient helpers', () => {
       details.text = 'private';
       const [second] = await client.runStageGuardrails('output', 'last', undefined, true);
       expect(JSON.stringify([first, second])).toBe('["safe","<hidden>"]');
-      expect(details).toEqual({ text: 'private' });
+      expect(details).toMatchObject({ text: 'private', stage_name: 'output' });
+      expect(first.info).not.toBe(details);
     });
 
     it('supplies enumerable SDK fields to a spreading stage setter', async () => {
@@ -369,7 +371,7 @@ describe('GuardrailsBaseClient helpers', () => {
       await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
         GuardrailTripwireTriggered
       );
-      expect(result.info.stage_name).toBe('initial');
+      expect(result.info.stage_name).toBe('output');
     });
 
     it.each(['own', 'inherited', 'getter'])(
@@ -400,7 +402,7 @@ describe('GuardrailsBaseClient helpers', () => {
         await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
           GuardrailTripwireTriggered
         );
-        expect(details.flagged).toBe(false);
+        expect(details.flagged).toBe(true);
       }
     );
 
@@ -427,7 +429,7 @@ describe('GuardrailsBaseClient helpers', () => {
         await expect(client.runStageGuardrails('output', 'text')).rejects.toBeInstanceOf(
           GuardrailTripwireTriggered
         );
-        expect(result.details).toEqual({ flagged: true });
+        expect(target.details).toMatchObject({ flagged: true, stage_name: 'output' });
       }
     );
 
@@ -595,7 +597,8 @@ describe('GuardrailsBaseClient helpers', () => {
             GuardrailTripwireTriggered
           );
         }
-        expect(result.info).toEqual({});
+        if (kind === 'setter') expect(result.info.stage_name).toBe('input');
+        else expect(result.info).toEqual({});
       }
     );
 
@@ -664,13 +667,13 @@ describe('GuardrailsBaseClient helpers', () => {
         await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
           GuardrailTripwireTriggered
         );
-        expect(result.info).toBe(original);
+        expect(result.info.stage_name).toBe('input');
         expect(original).toEqual({});
       }
     );
 
     it.each([true, false])(
-      'keeps an irreplaceable cache intact and rejects an unverifiable decision (strict=%s)',
+      'honors cache invalidation on a nonextensible result (strict=%s)',
       async (strict) => {
         const cached = Symbol('cached');
         const blocked = new WeakSet<object>();
@@ -694,11 +697,12 @@ describe('GuardrailsBaseClient helpers', () => {
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
         client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
         client.raiseGuardrailErrors = strict;
-        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
-          strict ? 'Cannot safely remove' : 'Guardrail decision unavailable'
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
         );
-        expect(result[cached]).toBe(false);
-        expect(result.info).toBe(original);
+        expect(result[cached]).toBeUndefined();
+        expect(result.info.stage_name).toBe('input');
+        expect(original).toEqual({});
       }
     );
 
@@ -726,7 +730,7 @@ describe('GuardrailsBaseClient helpers', () => {
         );
         const [safe] = await client.runStageGuardrails('output', 'text');
         expect(safe.tripwireTriggered).toBe(false);
-        expect(result.info).toEqual({});
+        expect(result.info.stage_name).toBe('output');
         expect(result.details).toBe(result.info);
         expect(Object.getOwnPropertyDescriptor(result, 'info')?.set).toBeDefined();
       }
@@ -759,7 +763,7 @@ describe('GuardrailsBaseClient helpers', () => {
         const [safe] = await client.runStageGuardrails('output', 'text');
         expect(safe.tripwireTriggered).toBe(false);
         expect(result.info).toBe(details);
-        expect(details).toEqual({ detail: 'initial' });
+        expect(details).toMatchObject({ detail: 'initial', stage_name: 'output' });
       }
     );
 
@@ -952,8 +956,8 @@ describe('GuardrailsBaseClient helpers', () => {
         const { data } = await prepareRequest(client, 'private', suppress, undefined);
         expect(data).toBe('<ID>');
       }
-      expect(result.info).toBe(original);
-      expect(result.info.stage_name).toBeUndefined();
+      expect(result.info.stage_name).toBe('pre_flight');
+      expect(original.stage_name).toBeUndefined();
     });
 
     it('captures proxy decisions and redacting diagnostics while the original is staged', async () => {
@@ -981,134 +985,29 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info).toEqual({});
     });
 
-    it('restores in-place metadata and private state after a partial stage assignment', async () => {
-      const cause = new Error('output unavailable');
-      class Result {
-        details: GuardrailResult['info'] = { stage_name: 'input' };
-        #blocked = true;
-        get info() {
-          return this.details;
-        }
-        set info(next) {
-          if (next.stage_name === this.details.stage_name) return;
-          Object.assign(this.details, next);
-          this.#blocked = next.stage_name === 'input';
-          if (!this.#blocked) throw cause;
-        }
-        get tripwireTriggered() {
-          return this.#blocked;
-        }
-      }
-      const result = new Result();
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
-      await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
-      expect(result.info).toEqual({ stage_name: 'input' });
-      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-        GuardrailTripwireTriggered
-      );
-    });
-
-    it.each(['direct', 'assign', 'private flag'])(
-      'restores private stage metadata before reusing a cached decision (%s)',
+    it.each(['merge', 'replace', 'partial'])(
+      'keeps the decision on the original instance across stages with a %s setter',
       async (kind) => {
-        class Details {
-          [key: string]: unknown;
-          #stage: string | undefined;
-          #flagged = false;
-          get flagged() {
-            return this.#flagged;
-          }
-          set flagged(value) {
-            this.#flagged = value;
-          }
-          get stage_name() {
-            return this.#stage;
-          }
-          set stage_name(value) {
-            this.#stage = value;
-          }
-        }
-        const blocked = new WeakSet<object>();
+        const cause = new Error('unsupported output');
+        const writes: unknown[] = [];
         class Result {
-          #details = new Details();
-          cached?: boolean = false;
-          get info(): GuardrailResult['info'] {
-            return this.#details;
-          }
-          set info(next) {
-            if (kind === 'private flag') {
-              const flagged =
-                next.stage_name === 'input' ? blocked.has(this) : next.flagged === true;
-              if (this.#details.flagged === flagged) return;
-              this.#details.flagged = flagged;
-              delete this.cached;
-              return;
-            }
-            if (this.#details.stage_name === next.stage_name) return;
-            if (kind === 'direct') this.#details.stage_name = next.stage_name;
-            else Object.assign(this.#details, next);
-            delete this.cached;
-          }
-          get tripwireTriggered() {
-            if (kind === 'private flag') return this.cached ?? this.#details.flagged;
-            return this.cached ?? (this.info.stage_name === 'input' && blocked.has(this));
-          }
-        }
-        const result = new Result();
-        const original = result.info;
-        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-        for (const strict of [true, false]) {
-          client.raiseGuardrailErrors = strict;
-          await prepareRequest(client, 'safe', false, undefined);
-          blocked.add(result);
-          for (const text of ['first', 'second']) {
-            await expect(prepareRequest(client, text, false, undefined)).rejects.toBeInstanceOf(
-              GuardrailTripwireTriggered
-            );
-            expect(result.info).toBe(original);
-            expect(original.stage_name).toBeUndefined();
-            expect(result.cached).toBe(false);
-          }
-          blocked.delete(result);
-        }
-      }
-    );
-
-    it.each(['merge', 'replace', 'stage cache', 'partial merge'])(
-      'clears absent stage fields before an in-place setter recomputes a cached decision (%s)',
-      async (kind) => {
-        class Result {
-          #details: GuardrailResult['info'] = { guardrail_name: 'Filter' };
+          #details: GuardrailResult['info'] = { stage_name: 'input', guardrail_name: 'Filter' };
           #blocked = true;
           get info() {
             return this.#details;
           }
           set info(next) {
-            if (kind === 'stage cache') {
-              if (this.#details.stage_name === next.stage_name) return;
-              if (this.#details.stage_name) this.#blocked = true;
-              for (const key of Object.keys(this.#details)) {
-                if (!(key in next)) delete this.#details[key];
-              }
-              Object.assign(this.#details, next);
-              if (next.stage_name === 'pre_flight') this.#blocked = false;
-              return;
-            }
-            if (this.#details.guardrail_name === next.guardrail_name) return;
-            if (kind === 'replace') {
+            writes.push(next.stage_name);
+            if (this.#details.stage_name === next.stage_name) return;
+            if (kind !== 'merge') {
               for (const key of Object.keys(this.#details)) {
                 if (!(key in next)) delete this.#details[key];
               }
             }
             Object.assign(this.#details, next);
-            this.#blocked =
-              kind === 'replace'
-                ? !Object.hasOwn(next, 'stage_name') || next.stage_name === 'input'
-                : !this.#details.stage_name || this.#details.stage_name === 'input';
-            if (kind === 'partial merge' && next.stage_name === 'output')
-              throw new Error('unsupported output');
+            const options = { media_type: 'text/plain', ...next };
+            this.#blocked = options.stage_name === 'input' && options.media_type === 'text/plain';
+            if (kind === 'partial' && next.stage_name === 'output') throw cause;
           }
           get tripwireTriggered() {
             return this.#blocked;
@@ -1117,255 +1016,57 @@ describe('GuardrailsBaseClient helpers', () => {
         const result = new Result();
         const guard = (name: string) =>
           createGuardrail(name, () => result) as StageGuardrails['input'][number];
-        const partial = kind === 'partial merge';
         client.setGuardrails({
-          pre_flight: partial ? [] : [guard('Monitor')],
+          pre_flight: kind === 'partial' ? [] : [guard('Monitor')],
           input: [guard('Filter')],
-          output: partial ? [guard('Monitor')] : [],
+          output: [guard('Monitor')],
         });
         for (const strict of [true, false]) {
           client.raiseGuardrailErrors = strict;
-          if (partial) {
+          writes.length = 0;
+          if (kind === 'partial') {
             await expect(
               client.runStageGuardrails('output', 'text', undefined, false, strict)
-            ).rejects.toThrow(strict ? 'unsupported output' : GuardrailTripwireTriggered);
+            ).rejects.toThrow(strict ? cause : 'Guardrail decision unavailable');
           }
           await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
             GuardrailTripwireTriggered
           );
-          expect(result.info).toEqual({ guardrail_name: 'Filter' });
+          expect(writes).toEqual([kind === 'partial' ? 'output' : 'pre_flight', 'input']);
           expect(result.tripwireTriggered).toBe(true);
         }
       }
     );
 
-    it('reverses an in-place stage change before restoring a cached negative', async () => {
-      const blocked = new WeakSet<object>();
-      class Result {
-        #blocked = false;
-        details: GuardrailResult['info'] = {};
-        cached?: boolean = false;
-        get info() {
-          return this.details;
-        }
-        set info(next) {
-          if (this.details.stage_name === next.stage_name) return;
-          this.details.stage_name = next.stage_name;
-          const flagged = next.stage_name === 'input' && blocked.has(this);
-          if (flagged !== this.#blocked) {
-            this.#blocked = flagged;
-            delete this.cached;
-          }
-        }
-        get tripwireTriggered() {
-          return this.cached ?? this.#blocked;
-        }
-      }
-      const result = new Result();
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-      for (const strict of [true, false]) {
-        client.raiseGuardrailErrors = strict;
-        blocked.add(result);
-        for (const text of ['first', 'second']) {
-          await expect(prepareRequest(client, text, false, undefined)).rejects.toBeInstanceOf(
-            GuardrailTripwireTriggered
-          );
-          expect(result.details).toEqual({});
-          expect(result.cached).toBe(false);
-        }
-        blocked.delete(result);
-        await prepareRequest(client, 'safe', false, undefined);
-      }
-    });
-
-    it('retains private metadata getters when undoing an in-place stage assignment', async () => {
-      class Details {
-        [key: string]: unknown;
-        #confidence = 0.1;
-        get confidence() {
-          return this.#confidence;
-        }
-      }
-      class Result {
-        #details = new Details();
-        #blocked = false;
-        get info(): GuardrailResult['info'] {
-          return this.#details;
-        }
-        set info(next) {
-          Object.assign(this.#details, next);
-          this.#blocked = Number(next.confidence ?? this.#details.confidence) > 0.5;
-        }
-        get tripwireTriggered() {
-          return this.#blocked;
-        }
-      }
-      const result = new Result();
-      const original = result.info;
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-      for (const strict of [true, false]) {
-        client.raiseGuardrailErrors = strict;
-        await prepareRequest(client, 'safe', false, undefined);
-        expect(result.info).toBe(original);
-        expect(result.info.confidence).toBe(0.1);
-        expect(Object.keys(original)).toEqual([]);
-      }
-    });
-
-    it('restores private decisions before resetting the public stage field', async () => {
-      const original = { stage_name: 'input', flagged: true };
-      class Result {
-        details: GuardrailResult['info'] = original;
-        #triggered = true;
-        get info() {
-          return this.details;
-        }
-        set info(next) {
-          if (this.details.stage_name === next.stage_name) return;
-          this.details = next;
-          this.#triggered = next.stage_name === 'input' && next.flagged === true;
-        }
-        get tripwireTriggered() {
-          return this.#triggered;
-        }
-      }
-      const result = new Result();
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
-      const [safe] = await client.runStageGuardrails('output', 'text');
-      expect(safe.tripwireTriggered).toBe(false);
-      expect(result.info).toBe(original);
-      expect(result.tripwireTriggered).toBe(true);
-      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-        GuardrailTripwireTriggered
-      );
-    });
-
-    it.each(['freeze', 'seal', 'lock stage'] as const)(
-      'restores private metadata after a setter locks its input (%s)',
+    it.each(['freeze', 'seal', 'lock stage'])(
+      'retains earlier decisions when a setter locks the assigned metadata (%s)',
       async (kind) => {
-        const lock = (next: GuardrailResult['info']): GuardrailResult['info'] => {
-          if (kind === 'lock stage') {
-            if (next.stage_name) Object.defineProperty(next, 'checked_text', { value: '<hidden>' });
-            return next;
-          }
-          return kind === 'seal' ? Object.seal(next) : Object.freeze(next);
-        };
-        const original = lock({ flagged: false });
         class Result {
-          #details: GuardrailResult['info'] = original;
+          #info: GuardrailResult['info'] = {};
           get info() {
-            return this.#details;
+            return this.#info;
           }
           set info(next) {
-            if (!next.stage_name && next !== original) throw new Error('wrong metadata');
-            this.#details = lock(next);
+            if (!next.stage_name) throw new Error('unexpected extra assignment');
+            if (kind === 'freeze') Object.freeze(next);
+            else if (kind === 'seal') Object.seal(next);
+            else Object.defineProperty(next, 'stage_name', { writable: false });
+            this.#info = next;
           }
           get tripwireTriggered() {
-            return this.info.flagged === true;
+            return this.info.stage_name === 'input';
           }
         }
         const result = new Result();
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-        const [safe] = await client.runStageGuardrails('input', 'text');
-        expect(safe.tripwireTriggered).toBe(false);
-        expect(result.info).toBe(original);
-        if (kind !== 'freeze') {
-          original.flagged = true;
-          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-            GuardrailTripwireTriggered
-          );
-        }
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+        const [blocked] = await client.runStageGuardrails('input', 'blocked', undefined, true);
+        const [safe] = await client.runStageGuardrails('output', 'safe');
+        expect(blocked).toMatchObject({ tripwireTriggered: true, info: { stage_name: 'input' } });
+        expect(safe).toMatchObject({ tripwireTriggered: false, info: { stage_name: 'output' } });
+        expect(result.info.stage_name).toBe('output');
       }
     );
-
-    it.each([
-      'reject',
-      'ignore',
-      'computed',
-      'unreadable',
-      'sealed alias',
-      'frozen stage',
-      'same stage',
-    ])('keeps private metadata attached across repeated stages (%s)', async (kind) => {
-      const original =
-        kind === 'frozen stage' || kind === 'same stage'
-          ? { flagged: false }
-          : Object.seal({ flagged: false });
-      const cause = new Error('unavailable output');
-      const details =
-        kind === 'computed'
-          ? {
-              flagged: false,
-              get token_usage() {
-                return { total_tokens: 1 };
-              },
-            }
-          : original;
-      class Result {
-        #info: GuardrailResult['info'] = details;
-        declare details?: GuardrailResult['info'];
-        get info() {
-          if (kind === 'unreadable' && this.#info.stage_name === 'output') throw cause;
-          return this.#info;
-        }
-        set info(next) {
-          if (kind === 'ignore' && next.stage_name === 'output') return;
-          if ((kind === 'reject' || kind === 'computed') && next.stage_name === 'output')
-            throw cause;
-          if (kind === 'sealed alias') this.details = Object.seal(next);
-          if (kind === 'frozen stage' && !next.stage_name && next !== original)
-            throw new Error('wrong metadata');
-          if (kind === 'same stage' && next.stage_name === this.#info.stage_name) return;
-          if (kind === 'frozen stage' || kind === 'same stage')
-            this.details = next.stage_name ? Object.freeze(next) : next;
-          this.#info = next;
-        }
-        get tripwireTriggered() {
-          return this.info.stage_name === 'input' && this.info.flagged === true;
-        }
-      }
-      const result = new Result();
-      const alias = kind === 'sealed alias' || kind === 'frozen stage' || kind === 'same stage';
-      if (alias) result.details = original;
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
-      if (alias || kind === 'ignore') await client.runStageGuardrails('output', 'text');
-      else await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
-      expect(result.info).toBe(details);
-      details.flagged = true;
-      for (const strict of [true, false]) {
-        client.raiseGuardrailErrors = strict;
-        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-          GuardrailTripwireTriggered
-        );
-      }
-    });
-
-    it('supplies the original metadata reference to a reversible stage setter', async () => {
-      const original = { flagged: false };
-      const result = {
-        details: original as GuardrailResult['info'],
-        get info() {
-          return this.details;
-        },
-        set info(next) {
-          if (next !== original && !next.stage_name) throw new Error('invalid annotation');
-          this.details = next;
-        },
-        get tripwireTriggered() {
-          return this.info.stage_name === 'input' && this.info.flagged === true;
-        },
-      };
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-      const [safe] = await client.runStageGuardrails('input', 'text');
-      expect(safe.tripwireTriggered).toBe(false);
-      expect(result.info).toBe(original);
-    });
 
     it('stops dispatch when a frozen setter rejects its own instance', async () => {
       const blocked = new WeakSet<object>();
@@ -1393,42 +1094,16 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     });
 
-    it('resets a private decision even with public backing metadata', async () => {
-      class Result {
-        details: GuardrailResult['info'] = { flagged: true };
-        #triggered = false;
-        get info() {
-          return this.details;
-        }
-        set info(next) {
-          this.details = next;
-          this.#triggered = next.stage_name === 'input' && next.flagged === true;
-        }
-        get tripwireTriggered() {
-          return this.#triggered;
-        }
-      }
-      const result = new Result();
-      const original = result.info;
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-        GuardrailTripwireTriggered
-      );
-      expect(result.info).toBe(original);
-      expect(result.tripwireTriggered).toBe(false);
-    });
-
-    it('retains a verified tripwire and redaction if a setter throws on restoration', async () => {
-      const cause = new Error('restoration failed');
+    it('retains a verified tripwire and redaction without replaying a custom setter', async () => {
+      const writes: unknown[] = [];
       class Result {
         #details: GuardrailResult['info'] = {};
         get info() {
           return this.#details;
         }
         set info(next) {
-          this.#details = next;
-          if (!next.stage_name) throw cause;
+          writes.push(next.stage_name);
+          if (!next.stage_name) throw new Error('invalid stage');
           this.#details = { ...next, detected_entities: { ID: ['private'] } };
         }
         get tripwireTriggered() {
@@ -1436,54 +1111,48 @@ describe('GuardrailsBaseClient helpers', () => {
         }
       }
       const result = new Result();
-      const original = result.info;
       const guard = createGuardrail(
         'Custom',
         () => result
       ) as StageGuardrails['pre_flight'][number];
       client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
-      client.raiseGuardrailErrors = false;
       const { data, preflightResults } = await prepareRequest(client, 'private', true, undefined);
       expect(data).toBe('<ID>');
-      expect(preflightResults[0]).toMatchObject({ tripwireTriggered: true, executionFailed: true });
-      expect(preflightResults[0].originalException).toBe(cause);
-      expect(result.info).toBe(original);
+      expect(preflightResults[0].tripwireTriggered).toBe(true);
+      expect(preflightResults[0].executionFailed).toBeFalsy();
       await expect(prepareRequest(client, 'private', false, undefined)).rejects.toBeInstanceOf(
         GuardrailTripwireTriggered
       );
+      expect(writes).toEqual(['pre_flight', 'pre_flight']);
     });
 
-    it.each(['assign', 'restore'])(
-      'stops dispatch if a private stage setter fails to %s the metadata',
-      async (when) => {
-        const cause = new Error('private setter failed');
-        class Result {
-          #info: GuardrailResult['info'] = {};
-          cached?: boolean = false;
-          tripwireTriggered = false;
-          get info() {
-            return this.#info;
-          }
-          set info(next) {
-            this.#info = next;
-            delete this.cached;
-            if (Boolean(next.stage_name) === (when === 'assign')) throw cause;
-          }
+    it('stops dispatch if a private stage setter fails after a partial assignment', async () => {
+      const cause = new Error('private setter failed');
+      class Result {
+        #info: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        writes = 0;
+        get info() {
+          return this.#info;
         }
-        const result = new Result();
-        const original = result.info;
-        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
-        for (const strict of [true, false]) {
-          client.raiseGuardrailErrors = strict;
-          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
-            strict ? cause : 'Guardrail decision unavailable'
-          );
-          expect(result.info).toBe(original);
-          expect(result.cached).toBe(false);
+        set info(next) {
+          this.writes++;
+          this.#info = next;
+          throw cause;
         }
       }
-    );
+      const result = new Result();
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+          strict ? cause : 'Guardrail decision unavailable'
+        );
+        expect(result.info.stage_name).toBe('input');
+      }
+      expect(result.writes).toBe(2);
+    });
 
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {
@@ -1620,26 +1289,11 @@ describe('GuardrailsBaseClient helpers', () => {
         await expect(client.runStageGuardrails('pre_flight', input)).rejects.toBe(cause);
         return;
       }
-      // A permanent edit to the original metadata prevents rollback.
-      // Suppression must still retain the mask that was captured.
-      if (kind === 'irreversible') {
-        await expect(
-          client.runStageGuardrails('pre_flight', input, undefined, false, false)
-        ).rejects.toThrow('Guardrail decision unavailable');
-        first.details = {};
+      const results = await client.runStageGuardrails('pre_flight', input, undefined, false, false);
+      if (kind === 'in-place' || kind === 'irreversible') {
+        expect(first.info.checked_text).toBe('<hidden>');
+        expect(results[0].executionFailed).toBeFalsy();
       }
-      const results = await client.runStageGuardrails(
-        'pre_flight',
-        input,
-        undefined,
-        kind === 'irreversible',
-        false
-      );
-      if (kind === 'irreversible') {
-        expect(results[0].executionFailed).toBe(true);
-        expect(results[0].originalException?.message).toBe('Cannot restore guardrail field');
-      }
-      if (kind === 'in-place') expect(first.info).toEqual({});
       if (kind !== 'failed')
         results.push({
           tripwireTriggered: false,
