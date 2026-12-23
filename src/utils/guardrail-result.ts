@@ -318,8 +318,12 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   // Only successful stage assignments get legacy mask priority.
   let recovered = mode === 'readonly';
   const preflight = stage.stage_name === 'pre_flight';
-  const readMetadata = (record: GuardrailResult['info'], staged = false) =>
-    readGuardrailFields(record, {}, (error, key) => {
+  const readMetadata = (
+    record: GuardrailResult['info'],
+    staged = false,
+    known: Record<PropertyKey, unknown> = {}
+  ) =>
+    readGuardrailFields(record, known, (error, key) => {
       // The stage spread read enumerable fields. Hidden diagnostics are
       // optional, except for masks that determine what leaves the client.
       const visible = key === undefined || Object.prototype.propertyIsEnumerable.call(record, key);
@@ -345,15 +349,28 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           error instanceof Error ? error : new Error('Guardrail metadata unavailable');
       }
     });
-  const values = readMetadata(info);
-  const annotatedInfo = withGuardrailFields(info, values, stage, true);
-  // Preserve the original spread assignment for decisions and setters.
-  // Hidden and inherited diagnostics can have pre-stage values. Keep
-  // those for the retained snapshot without feeding them into decisions.
+  // Match the original spread exactly. Reading inherited or hidden getters
+  // before assignment can cache an unstaged decision or redaction.
+  let values: Record<PropertyKey, unknown>;
+  let spreadFailed = false;
+  try {
+    values = { ...info };
+  } catch (error) {
+    recovered = true;
+    spreadFailed = true;
+    metadataFailure = error instanceof Error ? error : new Error('Guardrail metadata unavailable');
+    values = mode === 'setter' ? {} : readMetadata(info);
+  }
+  const hiddenReplacement =
+    preflight && mode === 'setter' && !('checked_text' in values) && 'checked_text' in info;
+  const annotatedInfo = { ...values, ...stage };
   const decisionInfo = { ...annotatedInfo };
   let captured: GuardrailResult | undefined;
   try {
     if (mode === 'setter') {
+      // A failed spread never reached the setter. Passing partial data
+      // can permanently erase a flag needed when the check retries.
+      if (spreadFailed) return capture(source, true);
       // Keep the original assignment contract. A setter can invalidate a
       // cache or update private state. A second call cannot undo it safely.
       source.info = decisionInfo;
@@ -437,11 +454,13 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         if (assigned === decisionInfo) {
           // Restore only the diagnostics omitted by spread, giving the
           // check's own edits precedence.
-          const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(annotatedInfo);
+          values = readMetadata(info, false, values);
+          const diagnostics = withGuardrailFields(info, values, stage, true);
+          const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
             if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
           }
-          effective = Object.create(Object.getPrototypeOf(annotatedInfo), {
+          effective = Object.create(Object.getPrototypeOf(diagnostics), {
             ...hidden,
             ...Object.getOwnPropertyDescriptors(effective),
           });
@@ -494,7 +513,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       let previous: GuardrailResult['info'] | undefined;
       for (const key of Reflect.ownKeys(fields)) {
         if (assigned && fields[key] === assigned) fields[key] = effective;
-        else if (fields[key] === info) fields[key] = previous ??= withGuardrailFields(info, values);
+        else if (fields[key] === info)
+          fields[key] = previous ??= snapshotGuardrailFields(info, values);
       }
       snapshot = withGuardrailFields(result, fields);
       // Ordinary assignment makes an inherited field enumerable. Preserve
@@ -513,8 +533,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       if (
         mode === 'setter' &&
         (stageFailed || maskUnavailable) &&
-        typeof values.checked_text === 'string' &&
-        values.checked_text === effective.checked_text
+        typeof effective.checked_text === 'string' &&
+        (spreadFailed || hiddenReplacement || values.checked_text === effective.checked_text)
       ) {
         uncertainReplacements.add(snapshot);
         delete snapshot.info.checked_text;
