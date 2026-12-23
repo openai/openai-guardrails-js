@@ -215,6 +215,11 @@ function htmlBoundaries(text: string) {
   // tags. Slashes in <br/> and </strong> are not path continuations.
   const pending: number[] = [];
   let afterTag = 0;
+  function finishStandalone() {
+    // These boundaries require no enclosing tag, even at offset zero.
+    for (const start of pending) boundaries.set(start, -1);
+    pending.length = 0;
+  }
   function checkContinuation(until: number) {
     if (!pending.length) return;
     const next = text.slice(afterTag, until);
@@ -226,10 +231,10 @@ function htmlBoundaries(text: string) {
       MAIL_PREFIX_RE.test(next) ||
       BARE_HOST_RE.test(next)
     ) {
-      // These boundaries require no enclosing tag, even at offset zero.
-      for (const start of pending) boundaries.set(start, -1);
+      finishStandalone();
+    } else {
+      pending.length = 0;
     }
-    pending.length = 0;
   }
   const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
   const delimiter = /[<>"']/g;
@@ -274,6 +279,8 @@ function htmlBoundaries(text: string) {
     checkContinuation(match.index);
     afterTag = end + 1;
     if (comment || isVoid) pending.push(match.index);
+    // A token cannot continue through whitespace or a quote in markup.
+    if (pending.length && /[\s"]/.test(text.slice(match.index, end))) finishStandalone();
     if (comment) continue;
     if (match[1]) {
       // Only a matched element establishes a text boundary. A tag-like
@@ -1037,7 +1044,7 @@ function scanUrlBody(
       if (
         markup === undefined ||
         markup >= start ||
-        text[start - 1] === '"' ||
+        (markup >= 0 && text[start - 1] === '"') ||
         (match[0] === '>' && opener !== '=')
       )
         continue;

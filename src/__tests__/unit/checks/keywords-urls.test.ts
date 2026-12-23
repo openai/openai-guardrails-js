@@ -1044,7 +1044,9 @@ describe('urls guardrail', () => {
       }
       for (const segment of ['x<br>', 'x<!--note-->y', 'x<br><wbr>', 'x<br>y<wbr>']) {
         const continued = `${host}/docs/${segment}/../../private`;
-        expect((await urls({}, continued, config)).info.blocked).toContain(continued);
+        for (const message of [continued, JSON.stringify({ url: continued })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(continued);
+        }
       }
       expect((await urls({}, `${host}/docs<br>other.test`, config)).info.blocked).toContain(
         'other.test'
@@ -1076,6 +1078,11 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
         `${host}/docs<br>Details`,
+        `${host}/docs<!-- note -->A/B`,
+        `${host}/docs<br class="clear">A/B`,
+        `${host}/docs<br><span class="wide">A/B</span>`,
+        JSON.stringify({ body: `${host}/docs<br>Details follow` }),
+        JSON.stringify({ body: `${host}/docs<!--note-->Details follow` }),
         `${host}/docs<br>Details<br/>More`,
         `${host}/docs<!--note-->Details<br/>More`,
         `${host}/docs<br><strong>Details</strong>`,
