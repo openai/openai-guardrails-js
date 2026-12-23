@@ -285,6 +285,50 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info).toEqual({ detail: 'blocked' });
     });
 
+    it('reports primitive JavaScript results as execution failures', async () => {
+      // @ts-expect-error JavaScript checks can return a boolean instead of a result.
+      const guard = createGuardrail('Invalid', () => true) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(client.runStageGuardrails('input', 'text')).rejects.toThrow(
+        'Invalid guardrail result'
+      );
+      const [failure] = await client.runStageGuardrails('input', 'text', undefined, false, false);
+      expect(failure.executionFailed).toBe(true);
+    });
+
+    it('preserves hidden diagnostics and custom serialization in reporting mode', async () => {
+      const error = new Error('failed');
+      const hidden = Object.defineProperties(
+        { tripwireTriggered: false, executionFailed: true, info: {} },
+        {
+          info: { value: { input_text: 'private' }, enumerable: false },
+          originalException: { value: error },
+        }
+      );
+      class Redacted {
+        tripwireTriggered = false;
+        info = { input_text: 'private' };
+        toJSON() {
+          return '<redacted>';
+        }
+      }
+      client.setGuardrails({
+        pre_flight: [],
+        input: [
+          createGuardrail('Hidden', () => hidden) as StageGuardrails['input'][number],
+          createGuardrail('Redacted', () => new Redacted()) as StageGuardrails['input'][number],
+        ],
+        output: [],
+      });
+      const results = await client.runStageGuardrails('input', 'text', undefined, false, false);
+      expect(results[0].originalException).toBe(error);
+      expect(results[0].info).toMatchObject({ stage_name: 'input', input_text: 'private' });
+      expect(JSON.parse(JSON.stringify(results))).toEqual([
+        { tripwireTriggered: false, executionFailed: true },
+        '<redacted>',
+      ]);
+    });
+
     it('throws GuardrailTripwireTriggered when guardrail reports tripwire', async () => {
       client.setGuardrails({
         pre_flight: [

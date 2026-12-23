@@ -1,0 +1,17 @@
+/**
+ * Annotate a check-owned result or its metadata on a shallow copy. Keep
+ * serializers and hidden diagnostics intact, even on frozen class instances.
+ * The caller supplies only SDK field names, never keys from the input text.
+ */
+export function withGuardrailFields<T extends object>(source: T, fields: Partial<T>): T {
+  const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
+  for (const [key, value] of Object.entries(fields)) {
+    descriptors[key] = {
+      value,
+      enumerable: descriptors[key]?.enumerable ?? !(key in source),
+      writable: true,
+      configurable: true,
+    };
+  }
+  return Object.create(Object.getPrototypeOf(source), descriptors);
+}

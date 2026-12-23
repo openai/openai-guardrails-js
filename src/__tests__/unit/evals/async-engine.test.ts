@@ -165,6 +165,20 @@ it('respects getter-backed metadata without exposing the underlying turn', async
   expect(JSON.stringify(details)).not.toContain('private turn');
 });
 
+it('keeps custom serialization on annotated turn details', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  class Redacted {
+    turn_index = -1;
+    toJSON() {
+      return { turn: this.turn_index };
+    }
+  }
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info: new Redacted() });
+  const sample = createConversationSample([{ role: 'user', content: 'private turn' }]);
+  const [result] = await engine.run(context, [sample], 1);
+  expect(JSON.parse(JSON.stringify(result.details.Jailbreak))).toEqual({ turn: 0 });
+});
+
 it('drains an active batch before rejecting a failed sample', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', false)]);
   const sample = createConversationSample(['first']);

@@ -13,6 +13,7 @@ import type {
   GuardrailResult,
 } from '../../types';
 import type { NormalizedConversationEntry } from '../../utils/conversation';
+import { withGuardrailFields } from '../../utils/guardrail-result';
 import { prepareEvaluation } from './limits';
 import { formatSampleId } from './logging';
 import type { Context, RunEngine, Sample, SampleResult } from './types';
@@ -306,25 +307,16 @@ export class AsyncRunEngine implements RunEngine {
     turnIndex: number,
     message: NormalizedConversationEntry | undefined
   ): void {
-    // The decision is local to this turn, but a check can share or freeze its metadata.
-    const source = result.info;
-    result.info = { ...source, turn_index: turnIndex };
-    // Preserve custom redactions and scoring getters without making hidden fields
-    // enumerable or reading an own enumerable getter a second time.
-    for (const key of ['trigger_role', 'trigger_message', 'confidence']) {
-      if (source && !(key in result.info) && key in source) {
-        Object.defineProperty(result.info, key, { value: source[key], writable: true });
-      }
-    }
-
-    if (message && typeof message === 'object') {
-      if (message.role && result.info.trigger_role === undefined) {
-        result.info.trigger_role = message.role;
-      }
-      if (result.info.trigger_message === undefined) {
-        result.info.trigger_message = message;
-      }
-    }
+    // Snapshot the values used for scoring and turn attribution. A custom
+    // check can supply its own redacted message, including through a getter.
+    const info = result.info ?? {};
+    const { trigger_role = message?.role, trigger_message = message } = info;
+    result.info = withGuardrailFields(info, {
+      turn_index: turnIndex,
+      ...('confidence' in info && { confidence: info.confidence }),
+      ...(trigger_role !== undefined && { trigger_role }),
+      ...(trigger_message !== undefined && { trigger_message }),
+    });
   }
 
   private createConversationContext(

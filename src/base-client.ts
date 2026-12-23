@@ -29,6 +29,7 @@ import {
   streamChecks,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
+import { withGuardrailFields } from './utils/guardrail-result';
 import { maskPii, maskPiiParts, normalizePii, piiMatcher } from './utils/pii';
 
 // Type alias for OpenAI response types
@@ -428,20 +429,21 @@ export abstract class GuardrailsBaseClient {
         try {
           // A custom check may reuse or freeze its result. Snapshot each decision
           // before the next field runs, including properties defined by getters.
-          const { tripwireTriggered, executionFailed, originalException, info } =
-            await guardrail.run(ctx, field);
-          return {
-            tripwireTriggered,
-            ...(executionFailed !== undefined && { executionFailed }),
-            ...(originalException !== undefined && { originalException }),
-            info: {
-              ...info,
+          const result = await guardrail.run(ctx, field);
+          if (!result || typeof result !== 'object') {
+            throw new TypeError('Invalid guardrail result');
+          }
+          return withGuardrailFields(result, {
+            tripwireTriggered: result.tripwireTriggered,
+            ...('executionFailed' in result && { executionFailed: result.executionFailed }),
+            ...('originalException' in result && { originalException: result.originalException }),
+            info: withGuardrailFields(result.info ?? {}, {
               stage_name: stageName,
               guardrail_name: guardrail.definition.name,
               media_type: guardrail.definition.mediaType,
               detected_content_type: detectedContentType,
-            },
-          };
+            }),
+          });
         } catch (error) {
           console.error(`Error running guardrail ${guardrail.definition.name}:`, error);
           return {
