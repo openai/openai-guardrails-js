@@ -928,6 +928,66 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(result.info.stage_name).toBeUndefined();
     });
 
+    it('resets a private decision even with public backing metadata', async () => {
+      class Result {
+        details: GuardrailResult['info'] = { flagged: true };
+        #triggered = false;
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = next;
+          this.#triggered = next.stage_name === 'input' && next.flagged === true;
+        }
+        get tripwireTriggered() {
+          return this.#triggered;
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+      expect(result.info).toBe(original);
+      expect(result.tripwireTriggered).toBe(false);
+    });
+
+    it('retains a verified tripwire and redaction if a setter throws on restoration', async () => {
+      const cause = new Error('restoration failed');
+      class Result {
+        #details: GuardrailResult['info'] = {};
+        get info() {
+          return this.#details;
+        }
+        set info(next) {
+          this.#details = next;
+          if (!next.stage_name) throw cause;
+          this.#details = { ...next, detected_entities: { ID: ['private'] } };
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'pre_flight';
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail(
+        'Custom',
+        () => result
+      ) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      client.raiseGuardrailErrors = false;
+      const { data, preflightResults } = await prepareRequest(client, 'private', true, undefined);
+      expect(data).toBe('<ID>');
+      expect(preflightResults[0]).toMatchObject({ tripwireTriggered: true, executionFailed: true });
+      expect(preflightResults[0].originalException).toBe(cause);
+      expect(result.info).toBe(original);
+      await expect(prepareRequest(client, 'private', false, undefined)).rejects.toBeInstanceOf(
+        GuardrailTripwireTriggered
+      );
+    });
+
     it.each(['assign', 'restore'])(
       'stops dispatch if a private stage setter fails to %s the metadata',
       async (when) => {

@@ -361,6 +361,40 @@ it.each([true, false])(
   }
 );
 
+it.each(['create', 'delete'])(
+  'respects a turn setter that can %s the message slot',
+  async (action) => {
+    const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+    class Details {
+      #index = -1;
+      get turn_index() {
+        return this.#index;
+      }
+      set turn_index(index) {
+        this.#index = index;
+        if (index < 0) return;
+        if (action === 'create') {
+          Object.defineProperty(this, 'trigger_message', { configurable: true, writable: true });
+        } else {
+          Reflect.deleteProperty(this, 'trigger_message');
+        }
+      }
+    }
+    const info = new Details();
+    if (action === 'delete') {
+      Object.defineProperty(info, 'trigger_message', { configurable: true, value: '<initial>' });
+    }
+    const original = Object.getOwnPropertyDescriptors(info);
+    guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+    const message = { role: 'user', content: 'private turn' };
+    const [result] = await engine.run(context, [createConversationSample([message])], 1);
+    expect(result.details.Jailbreak).toHaveProperty('trigger_message', message);
+    if (action === 'create') expect(JSON.stringify(result.details)).not.toContain('private turn');
+    expect(Object.getOwnPropertyDescriptors(info)).toEqual(original);
+    expect(info.turn_index).toBe(-1);
+  }
+);
+
 it('rejects frozen private metadata when a redaction cannot see the turn role', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {
