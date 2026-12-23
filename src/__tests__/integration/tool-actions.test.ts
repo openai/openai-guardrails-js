@@ -164,6 +164,84 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
     expect(results).toEqual(api === 'chat' ? [false, ...expected] : expected);
   });
 
+  it.each(['info', 'detected_entities', 'checked_text'])(
+    'withholds input when a preflight setter produces unreadable %s',
+    async (key) => {
+      const cause = new Error('mask unavailable');
+      const name = 'Custom preflight mask';
+      let unreadable = true;
+      class Result {
+        #details: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        get info() {
+          if (unreadable && key === 'info' && this.#details.stage_name) throw cause;
+          return this.#details;
+        }
+        set info(next) {
+          if (!next.stage_name) {
+            this.#details = next;
+            return;
+          }
+          this.#details = { ...next, detected_entities: { ID: [goal] }, checked_text: '<ID>' };
+          if (unreadable && key !== 'info') {
+            Object.defineProperty(this.#details, key, {
+              get() {
+                throw cause;
+              },
+            });
+          }
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      defaultSpecRegistry.register(name, () => result, 'Mask the current input');
+      try {
+        for (const strict of [true, false]) {
+          const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+            Response.json(fixture(api, 'ok'))
+          );
+          const client = await GuardrailsOpenAI.create(
+            { pre_flight: { guardrails: [{ name, config: {} }] } },
+            { apiKey: 'test', fetch, maxRetries: 0 },
+            strict
+          );
+          const request = (suppressTripwire = false) =>
+            api === 'chat'
+              ? client.guardrails.chat.completions.create({
+                  model: 'fixture',
+                  suppressTripwire,
+                  messages: [{ role: 'user', content: goal }],
+                })
+              : client.guardrails.responses.create({
+                  model: 'fixture',
+                  input: goal,
+                  suppressTripwire,
+                });
+          unreadable = true;
+          if (strict) await expect(request()).rejects.toBe(cause);
+          else await expect(request()).rejects.toThrow('Guardrail decision unavailable');
+          expect(fetch).not.toHaveBeenCalled();
+          expect(result.info).toBe(original);
+          if (!strict && key !== 'info') {
+            const report = await request(true);
+            expect(report.guardrail_results.preflight[0].executionFailed).toBe(true);
+            const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+            expect(api === 'chat' ? body.messages[0].content : body.input).toBe('<ID>');
+            fetch.mockClear();
+          }
+          unreadable = false;
+          await request();
+          expect(fetch).toHaveBeenCalledOnce();
+          const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+          expect(api === 'chat' ? body.messages[0].content : body.input).toBe('<ID>');
+          expect(result.info).toBe(original);
+        }
+      } finally {
+        defaultSpecRegistry.remove(name);
+      }
+    }
+  );
+
   async function expectInputStopped(
     result: GuardrailResult,
     strict: boolean,

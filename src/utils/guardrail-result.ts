@@ -368,16 +368,33 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   const info = source.info ?? {};
   const mode = stageInfoMode(source);
   let metadataFailure: Error | undefined;
+  let maskUnavailable = false;
   // Only successful stage assignments get legacy mask priority.
   let recovered = mode === 'readonly';
   const preflight = stage.stage_name === 'pre_flight';
-  const readMetadata = (record: GuardrailResult['info']) =>
+  const readMetadata = (record: GuardrailResult['info'], staged = false) =>
     readGuardrailFields(record, {}, (error, key) => {
       // The stage spread read enumerable fields. Hidden diagnostics are
       // optional, except for masks that determine what leaves the client.
       const visible = key === undefined || Object.prototype.propertyIsEnumerable.call(record, key);
       if (visible && record === info) recovered = true;
-      if (visible || (preflight && (key === 'checked_text' || key === 'detected_entities'))) {
+      const mask = preflight && (key === 'checked_text' || key === 'detected_entities');
+      // A setter can supply new redactions after the stage spread. A
+      // negative tripwire alone cannot authorize sending the original text.
+      if (
+        staged &&
+        preflight &&
+        (mask ||
+          key === undefined ||
+          key === 'guardrail_name' ||
+          key === 'encoded_analysis_incomplete')
+      ) {
+        maskUnavailable = true;
+        // A synthesized empty mapping must not hide a readable text
+        // replacement on message inputs under explicit suppression.
+        if (key === 'detected_entities') recovered = true;
+      }
+      if (visible || mask || maskUnavailable) {
         metadataFailure ??=
           error instanceof Error ? error : new Error('Guardrail metadata unavailable');
       }
@@ -466,7 +483,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     try {
       assigned = result.info;
       if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
-        effective = withGuardrailFields(assigned, readMetadata(assigned));
+        effective = withGuardrailFields(assigned, readMetadata(assigned, true));
         if (assigned === decisionInfo) {
           // The setter kept the stage record. Restore only the diagnostics
           // omitted by spread, giving the setter's own edits precedence.
@@ -481,6 +498,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         }
       }
     } catch (error) {
+      decisionUnavailable = true;
       sanitize = true;
       originalException ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
@@ -551,7 +569,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           );
       explicitMasks.set(snapshot.info, masks);
     }
-    if (decisionUnavailable && !tripwireTriggered) unavailableDecisions.add(snapshot);
+    if ((decisionUnavailable || maskUnavailable) && !tripwireTriggered)
+      unavailableDecisions.add(snapshot);
     return snapshot;
   }
 }
