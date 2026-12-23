@@ -1,5 +1,22 @@
 # Migrating to Agents 0.17, OpenAI 7, and Zod 4
 
+## Upgrading from 0.3.0 {#from-0-3-0}
+
+These changes apply to the next release after 0.3.0. Check the version in your lockfile before migrating.
+
+| If you use | What to check before upgrading |
+| --- | --- |
+| [Error handling](/quickstart/#fail-secure-mode) | Execution errors now throw by default. Handle them separately from tripwires. Use [explicit reporting mode](/quickstart/#fail-safe-mode-default) only if your app can continue without a decision. |
+| [Chat Completions and Responses](/quickstart/#multi-turn-conversations) | Budget for preflight and input checks before dispatch. Sending earlier user turns again can repeat checks. Pass the body as the first argument to `create`. |
+| [Stored Responses history](/ref/checks/prompt_injection_detection/#stored-responses-history) | Give history-aware checks read access. Configure routing on the client. Start new conversations with sanitized text if preflight cannot safely reuse saved history. |
+| [Streaming](/streaming_output/) | With output checks, the first event waits for the entire response and validation. Handle errors during iteration. Streams without output checks still deliver events as they arrive. |
+| [Agents](/agents_sdk_integration/) | Redact inputs before preflight. Check structured outputs and supported tool types. Supply a text goal for Prompt Injection Detection. |
+| [Secret Keys](/ref/checks/secret_keys/) and [URL Filter](/ref/checks/urls/) | Count redacted spans instead of reading raw secrets. Check custom pattern limits, URL settings and explicitly permitted schemes. |
+| JSON schema validation | Both `validateJson` and `OutputSchema.validateJson` enforce nested constraints and reject unsupported keywords. Use a dedicated validator for schemas requiring `$ref`, `pattern` or `anyOf`. |
+| [Evaluations](/evals/) | Use explicit credentials for alternate providers and boolean labels. Split oversized runs. Read detailed results in memory and update scripts for the new report names and reduced fields. |
+
+## Upgrading from 0.2.1
+
 This guide covers upgrading `@openai/guardrails` from 0.2.1 to 0.3.0.
 The release introduces breaking dependency and runtime changes:
 

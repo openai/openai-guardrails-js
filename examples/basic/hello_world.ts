@@ -73,7 +73,7 @@ async function processInput(
   const response = await guardrailsClient.guardrails.responses.create({
     input: userInput,
     model: 'gpt-6.3-astra',
-    previous_response_id: responseId,
+    ...(responseId !== undefined && { previous_response_id: responseId }),
   });
 
   console.log(`\nAssistant output: ${response.output_text}`);
@@ -107,7 +107,7 @@ function createReadlineInterface(): readline.Interface {
 async function main(): Promise<void> {
   console.log('🤖 Hello World Chatbot with Guardrails\n');
   console.log('This chatbot uses the new GuardrailsOpenAI client interface:');
-  console.log('• Automatically applies guardrails to all OpenAI API calls');
+  console.log('• Automatically applies guardrails to Responses create requests');
   console.log('• Drop-in replacement for OpenAI client');
   console.log('• Input guardrails validate user messages');
   console.log('\nType your messages below. Press Ctrl+C to exit.\n');

@@ -37,7 +37,7 @@ async function processInput(
     const response = await guardrailsClient.guardrails.responses.create({
       input: userInput,
       model: 'gpt-6.3-astra',
-      previous_response_id: responseId,
+      ...(responseId !== undefined && { previous_response_id: responseId }),
       suppressTripwire: true,
     });
 
@@ -47,7 +47,6 @@ async function processInput(
         const guardrailName = result.info?.guardrail_name || 'Unknown Guardrail';
         if (result.tripwireTriggered) {
           console.log(`🟡 Guardrail '${guardrailName}' triggered!`);
-          console.log('Guardrail Result:', result);
         } else {
           console.log(`🟢 Guardrail '${guardrailName}' passed.`);
         }
@@ -69,7 +68,7 @@ async function processInput(
  */
 async function main(): Promise<void> {
   console.log('🚀 Suppress Tripwire Example');
-  console.log('Guardrails will run but exceptions will be suppressed.\n');
+  console.log('Tripwires are reported in results. Execution errors still throw.\n');
 
   // Initialize GuardrailsOpenAI with the pipeline configuration
   const guardrailsClient = await GuardrailsOpenAI.create(PIPELINE_CONFIG);

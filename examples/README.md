@@ -1,39 +1,39 @@
-# Guardrails TypeScript Examples
+# Guardrails TypeScript examples
 
-This directory contains TypeScript examples demonstrating various features of the Guardrails SDK.
+Run an example from the repository root with Node.js 22.13+ on the 22.x line or Node.js 24+. Set `OPENAI_API_KEY` in your environment for the OpenAI examples. They make live API requests.
 
-## Examples
-
-#### 1. `hello_world.ts`
-Basic interactive chatbot demonstrating drop-in replacement for OpenAI client with guardrails.
-
-#### 2. `azure_example.ts`
-Azure OpenAI integration with guardrails using the Azure-specific client.
-
-**Azure Setup:**
-1. Create an `.env` file in the examples directory.
-2. Fill in your Azure OpenAI credentials:
-   - `AZURE_ENDPOINT`
-   - `AZURE_API_KEY`
-   - `AZURE_API_VERSION`
-   - `AZURE_DEPLOYMENT`
-
-
-#### 3. `local_model.ts`
-Local model integration using Ollama with guardrails validation.
-
-**Ollama Setup:**
-1. Install and run Ollama:
 ```bash
-ollama serve
-ollama pull gemma3
+npm ci
+npx tsx examples/basic/hello_world.ts
 ```
 
-#### 4. `streaming.ts`
-Demonstrates streaming responses with real-time guardrail validation.
+Use synthetic inputs while experimenting. Some examples display model output, tool arguments or guardrail details.
 
-#### 5. `suppress_tripwire.ts`
-Shows how to run guardrails without throwing exceptions when violations occur.
+| Example | What to try |
+| --- | --- |
+| [Hello world](basic/hello_world.ts) | Send a second message to continue a Responses conversation. |
+| [PII masking](basic/pii_mask_example.ts) | Inspect how preflight prepares text before a Chat Completions request. |
+| [Streaming](basic/streaming.ts) | Observe that output checks finish before the first event reaches the application. |
+| [Suppressed tripwires](basic/suppress_tripwire.ts) | Read violations from the result. Execution errors still throw by default. |
+| [Agents SDK](basic/agents_sdk.ts) | Run a guarded agent and keep conversation history locally. |
+| [Prompt Injection Detection](basic/multiturn_with_prompt_injection_detection.ts) | Check function calls and results over multiple turns with mock tools. The model and judge calls are live. |
+| [Azure OpenAI](basic/azure_example.ts) | Use an Azure deployment for Chat Completions and model-based checks. |
+| [Local model](basic/local_model.ts) | Run URL Filter and Jailbreak checks with a local Ollama server. |
+
+## Azure OpenAI
+
+Export `AZURE_ENDPOINT`, `AZURE_API_KEY`, `AZURE_API_VERSION` and `AZURE_DEPLOYMENT` in your shell before starting the Azure example.
+
+## Ollama
+
+Start `ollama serve` in one terminal. In another, run the following commands from the repository root.
+
+```bash
+ollama pull gemma3
+npx tsx examples/basic/local_model.ts
+```
+
+The example omits Moderation because Ollama does not provide the OpenAI moderation endpoint. If you require Moderation, choose a provider that supports it. A missing endpoint causes an execution error by default.
 
 ## Disclaimers
 

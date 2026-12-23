@@ -114,7 +114,7 @@ function createReadlineInterface(): readline.Interface {
 async function main(): Promise<void> {
   console.log('🤖 Azure Hello World Chatbot with Guardrails\n');
   console.log('This chatbot uses the new GuardrailsAzureOpenAI client interface:');
-  console.log('• Automatically applies guardrails to all Azure OpenAI API calls');
+  console.log('• Automatically applies guardrails to Chat Completions create requests');
   console.log('• Drop-in replacement for Azure OpenAI client');
   console.log('• Input guardrails validate user messages');
   console.log('\nType your messages below. Press Ctrl+C to exit.\n');
@@ -129,7 +129,7 @@ async function main(): Promise<void> {
     missingVars.forEach((varName) => {
       console.log(`   • ${varName}`);
     });
-    console.log('\nPlease set these in your .env file and try again.');
+    console.log('\nPlease export these variables and try again.');
     return;
   }
 
