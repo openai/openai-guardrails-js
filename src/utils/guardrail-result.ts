@@ -133,7 +133,8 @@ export function snapshotGuardrailFields<T extends object>(
 function withStageSetter(
   source: GuardrailResult,
   info: GuardrailResult['info'],
-  previousStage: GuardrailResult['info'],
+  stage: GuardrailResult['info'],
+  values: Record<PropertyKey, unknown>,
   next: GuardrailResult['info'],
   capture: (result: GuardrailResult) => GuardrailResult
 ): GuardrailResult {
@@ -146,6 +147,11 @@ function withStageSetter(
   }
   const original = Object.getOwnPropertyDescriptors(source);
   const metadata: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(info);
+  // An in-place setter can merge fields before recalculating private
+  // state. Clear even initially absent stage keys during that merge.
+  // Use the values already read on the real instance for private getters.
+  const previousStage = Object.fromEntries(Object.keys(stage).map((key) => [key, values[key]]));
+  const previous = withGuardrailFields(info, values, previousStage, true);
   const restoreDescriptors = () => {
     try {
       restoreFields(info, metadata);
@@ -179,12 +185,7 @@ function withStageSetter(
       const changed =
         inPlace ||
         Object.keys(previousStage).some((key) => !Object.is(info[key], previousStage[key]));
-      source.info = changed
-        ? Object.create(Object.getPrototypeOf(info), {
-            ...metadata,
-            ...Object.getOwnPropertyDescriptors(previousStage),
-          })
-        : info;
+      source.info = changed ? previous : info;
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
       if (captured) throw error;
@@ -420,12 +421,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   let captured: GuardrailResult | undefined;
   try {
     if (mode === 'setter') {
-      const previousStage = Object.fromEntries(
-        Object.keys(stage)
-          .filter((key) => key in values)
-          .map((key) => [key, values[key]])
-      );
-      return withStageSetter(source, info, previousStage, decisionInfo, (record) => {
+      return withStageSetter(source, info, stage, values, decisionInfo, (record) => {
         captured = capture(record);
         return captured;
       });

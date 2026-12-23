@@ -1060,6 +1060,76 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([true, false])(
+      'clears absent stage fields before an in-place setter recomputes a cached decision (strict=%s)',
+      async (strict) => {
+        class Result {
+          #details: GuardrailResult['info'] = { guardrail_name: 'Filter' };
+          #blocked = true;
+          get info() {
+            return this.#details;
+          }
+          set info(next) {
+            if (this.#details.guardrail_name === next.guardrail_name) return;
+            Object.assign(this.#details, next);
+            this.#blocked = this.#details.stage_name !== 'pre_flight';
+          }
+          get tripwireTriggered() {
+            return this.#blocked;
+          }
+        }
+        const result = new Result();
+        const guard = (name: string) =>
+          createGuardrail(name, () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({
+          pre_flight: [guard('Monitor')],
+          input: [guard('Filter')],
+          output: [],
+        });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        expect(result.info).toEqual({ guardrail_name: 'Filter' });
+        expect(result.tripwireTriggered).toBe(true);
+      }
+    );
+
+    it('retains private metadata getters when undoing an in-place stage assignment', async () => {
+      class Details {
+        [key: string]: unknown;
+        #confidence = 0.1;
+        get confidence() {
+          return this.#confidence;
+        }
+      }
+      class Result {
+        #details = new Details();
+        #blocked = false;
+        get info(): GuardrailResult['info'] {
+          return this.#details;
+        }
+        set info(next) {
+          Object.assign(this.#details, next);
+          this.#blocked = Number(next.confidence ?? this.#details.confidence) > 0.5;
+        }
+        get tripwireTriggered() {
+          return this.#blocked;
+        }
+      }
+      const result = new Result();
+      const original = result.info;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        await prepareRequest(client, 'safe', false, undefined);
+        expect(result.info).toBe(original);
+        expect(result.info.confidence).toBe(0.1);
+        expect(Object.keys(original)).toEqual([]);
+      }
+    });
+
     it('restores private decisions before resetting the public stage field', async () => {
       const original = { stage_name: 'input', flagged: true };
       class Result {
