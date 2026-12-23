@@ -20,13 +20,15 @@ export function snapshotStageResult(
   const values: Record<string, unknown> = Object.create(null);
   let metadataFailure: Error | undefined;
   for (const key of keys) {
-    if (key in stage || key === 'toJSON') continue;
+    if (key in stage) continue;
     try {
       values[key] = info[key];
     } catch (error) {
       metadataFailure ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-      values[key] = key === 'detected_entities' ? {} : undefined;
+      // A failed serializer must not fall back to exposing the raw record.
+      if (key === 'toJSON') values[key] = () => undefined;
+      else values[key] = key === 'detected_entities' ? {} : undefined;
     }
   }
   const result = withGuardrailFields(source, { info: withGuardrailFields(info, values, stage) });

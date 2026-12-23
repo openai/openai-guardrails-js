@@ -390,6 +390,48 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     });
 
+    it('skips an absent inherited mapping and applies other preflight masks', async () => {
+      class Details {
+        [key: string]: unknown;
+        get detected_entities() {
+          return undefined;
+        }
+      }
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info: Object.freeze(new Details()),
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', 'private');
+      expect(client.applyPreflightModifications('private', results)).toBe('private');
+      results.push({
+        tripwireTriggered: false,
+        info: { detected_entities: {}, checked_text: 'masked' },
+      });
+      expect(client.applyPreflightModifications('private', results)).toBe('masked');
+    });
+
+    it('keeps the serializer selected by the check for each field', async () => {
+      let privateField = true;
+      const serialize = vi.fn(() => '<hidden>');
+      const info = Object.freeze({
+        detail: 'private',
+        get toJSON() {
+          return privateField ? serialize : undefined;
+        },
+      });
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info,
+      })) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      const [first] = await client.runStageGuardrails('output', 'first');
+      privateField = false;
+      await client.runStageGuardrails('output', 'second');
+      expect(serialize).not.toHaveBeenCalled();
+      expect(JSON.stringify(first.info)).toBe('"<hidden>"');
+    });
+
     it('keeps computed token usage separate between calls', async () => {
       let total = 3;
       const info = Object.freeze({

@@ -190,6 +190,14 @@ export abstract class GuardrailsBaseClient {
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
+        // Optional prototype fields can be present without a mapping. Keep
+        // rejecting malformed explicit mappings as before.
+        if (
+          detected == null &&
+          !Object.getOwnPropertyDescriptor(result.info, 'detected_entities')?.enumerable
+        ) {
+          continue;
+        }
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
             piiMappings[entity] = `<${entityType}>`;
