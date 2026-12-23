@@ -1043,6 +1043,40 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(prepared.normalizedConversation[0].content).toBe('<EMAIL> <USER>');
     });
 
+    it.each(['frozen', 'rejected'])(
+      'combines recovered masks with working text masks for a %s setter',
+      async (kind) => {
+        const record = {
+          tripwireTriggered: false,
+          details: { detected_entities: { ID: ['accountA'] } } as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(value) {
+            if (kind === 'rejected') throw new Error('rejected');
+            this.details = value;
+          },
+        };
+        if (kind === 'frozen') Object.freeze(record);
+        const checks = [
+          createGuardrail('ID', () => record),
+          createGuardrail('Email', () => ({
+            tripwireTriggered: false,
+            info: { detected_entities: {}, checked_text: '<EMAIL> accountA' },
+          })),
+        ] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        client.raiseGuardrailErrors = false;
+        const { data } = await prepareRequest(
+          client,
+          'first@example.test accountA',
+          false,
+          undefined
+        );
+        expect(data).toBe('<EMAIL> <ID>');
+      }
+    );
+
     it('keeps explicit outer masks when a hidden mapping matches an inner label', async () => {
       const input = 'Secret\u2066Name\u2069';
       const hidden = Object.freeze(

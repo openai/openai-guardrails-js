@@ -250,14 +250,16 @@ export function snapshotStageResult(
   const info = source.info ?? {};
   const mode = stageInfoMode(source);
   let metadataFailure: Error | undefined;
-  let visibleReadFailed = false;
+  // Only give legacy priority to masks whose stage assignment could have
+  // succeeded before. A setter on a frozen record may only work on the copy.
+  let recovered = mode === 'readonly' || (mode === 'setter' && Object.isFrozen(source));
   const preflight = stage.stage_name === 'pre_flight';
   const readMetadata = (record: GuardrailResult['info']) =>
     readGuardrailFields(record, {}, (error, key) => {
       // The stage spread read enumerable fields. Hidden diagnostics are
       // optional, except for masks that determine what leaves the client.
       const visible = key === undefined || Object.prototype.propertyIsEnumerable.call(record, key);
-      if (visible && record === info) visibleReadFailed = true;
+      if (visible && record === info) recovered = true;
       if (visible || (preflight && (key === 'checked_text' || key === 'detected_entities'))) {
         metadataFailure ??=
           error instanceof Error ? error : new Error('Guardrail metadata unavailable');
@@ -275,6 +277,7 @@ export function snapshotStageResult(
   } catch (error) {
     // A setter (including private backing storage) can reject the copy.
     // Report that error without discarding a readable decision or mask.
+    recovered = true;
     metadataFailure ??= error instanceof Error ? error : new Error('Guardrail annotation failed');
     result = withGuardrailFields(source, { info: annotatedInfo });
   }
@@ -323,7 +326,7 @@ export function snapshotStageResult(
   // provide only checked_text. Treat that as a mask with no literal spans.
   if (
     preflight &&
-    mode === 'readonly' &&
+    recovered &&
     typeof effective.checked_text === 'string' &&
     effective.detected_entities === undefined
   ) {
@@ -367,15 +370,13 @@ export function snapshotStageResult(
   if (preflight) {
     // A setter runs after the old spread. Its replacement masks were
     // effective even when they were intentionally hidden from JSON.
-    const masks =
-      visibleReadFailed || mode === 'readonly'
-        ? []
-        : ['detected_entities', 'checked_text'].filter(
-            (key) =>
-              (mode === 'setter' &&
-                (assigned !== annotatedInfo || effective[key] !== values[key])) ||
-              Object.prototype.propertyIsEnumerable.call(effective, key)
-          );
+    const masks = recovered
+      ? []
+      : ['detected_entities', 'checked_text'].filter(
+          (key) =>
+            (mode === 'setter' && (assigned !== annotatedInfo || effective[key] !== values[key])) ||
+            Object.prototype.propertyIsEnumerable.call(effective, key)
+        );
     explicitMasks.set(snapshot.info, masks);
   }
   return snapshot;
