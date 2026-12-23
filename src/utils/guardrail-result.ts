@@ -44,7 +44,7 @@ export function readGuardrailSerializer(source: object): unknown {
 function detachInfoAliases(
   source: GuardrailResult,
   info: GuardrailResult['info'],
-  values: Record<string, unknown>
+  values: Record<PropertyKey, unknown>
 ): GuardrailResult {
   if (types.isProxy(source)) return source;
   const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(source);
@@ -69,13 +69,17 @@ export function snapshotStageResult(
   // Preserve the old spread's one-time reads, plus preflight masks exposed
   // by a prototype. Never let a diagnostic erase a field's decision.
   const info = source.info ?? {};
-  const visible = Object.keys(info);
+  // Object spread includes enumerable symbols, which serializers can use
+  // to decide what to redact.
+  const visible = Reflect.ownKeys(info).filter(
+    (key) => Object.getOwnPropertyDescriptor(info, key)?.enumerable
+  );
   const keys = new Set(visible);
   if (stage.stage_name === 'pre_flight') {
     keys.add('checked_text');
     keys.add('detected_entities');
   }
-  const values: Record<string, unknown> = Object.create(null);
+  const values: Record<PropertyKey, unknown> = Object.create(null);
   if (!keys.has('toJSON')) values.toJSON = readGuardrailSerializer(info);
   if (!keys.has('token_usage')) {
     // Capture optional inherited usage once. Unavailable hidden diagnostics
@@ -90,7 +94,7 @@ export function snapshotStageResult(
   let visibleReadFailed = false;
   for (const key of keys) {
     try {
-      values[key] = info[key];
+      values[key] = Reflect.get(info, key);
     } catch (error) {
       if (visible.includes(key)) visibleReadFailed = true;
       metadataFailure ??=
@@ -209,7 +213,7 @@ export function withGuardrailAnnotation<T extends object>(
  */
 export function withGuardrailFields<T extends object>(
   source: T,
-  values: Record<string, unknown>,
+  values: Record<PropertyKey, unknown>,
   annotations: Record<string, unknown> = {}
 ): T {
   const proxy = types.isProxy(source);
@@ -228,8 +232,10 @@ export function withGuardrailFields<T extends object>(
 
   // Preserve the visibility of check-owned fields. Only newly added SDK
   // annotations should be enumerable by default.
-  const fields = { ...values, ...annotations };
-  for (const [key, value] of Object.entries(fields)) {
+  const fields: Record<PropertyKey, unknown> = { ...values, ...annotations };
+  const keys = Reflect.ownKeys(fields);
+  for (const key of keys) {
+    const value = fields[key];
     const supplied = key in values;
     // Shadow even an undefined inherited getter. A proxy's get trap below
     // handles missing fields without probing its target for hidden keys.
@@ -248,10 +254,10 @@ export function withGuardrailFields<T extends object>(
 
   // A proxy can redact diagnostics or supply toJSON through its get trap.
   // Keep those reads lazy, but always use our own snapshot for SDK fields.
-  const keys = new Set<PropertyKey>(Object.keys(fields));
+  const captured = new Set<PropertyKey>(keys);
   return new Proxy(copy, {
     get(target, key, receiver) {
-      return keys.has(key)
+      return captured.has(key)
         ? Object.getOwnPropertyDescriptor(target, key)?.value
         : Reflect.get(source, key, receiver);
     },

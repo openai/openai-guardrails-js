@@ -771,6 +771,29 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     });
 
+    it('captures enumerable symbol metadata used by a redacting serializer', async () => {
+      const redact = Symbol('redact');
+      let flagged = true;
+      const info = {
+        get [redact]() {
+          return flagged;
+        },
+        detail: 'private',
+        toJSON() {
+          return this[redact] ? '<hidden>' : this.detail;
+        },
+      };
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: flagged,
+        info,
+      })) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      const [first] = await client.runStageGuardrails('output', 'first', undefined, true);
+      flagged = false;
+      await client.runStageGuardrails('output', 'last');
+      expect(JSON.stringify(first.info)).toBe('"<hidden>"');
+    });
+
     it('keeps a later failure out of a successful result and its JSON', async () => {
       let cause: Error | undefined;
       const result = Object.freeze({
