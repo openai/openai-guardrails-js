@@ -198,6 +198,24 @@ it('uses computed redactions even when the field is absent from the property lis
   expect(JSON.stringify(result.details)).not.toContain('private turn');
 });
 
+it('keeps proxy redactions when serializing turn details', async () => {
+  const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
+  const info = new Proxy(
+    { input_text: 'private' },
+    {
+      get(target, key, receiver) {
+        if (key === 'input_text') return '<hidden>';
+        if (key === 'toJSON') return () => '<redacted>';
+        return Reflect.get(target, key, receiver);
+      },
+    }
+  );
+  guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
+  const [result] = await engine.run(context, [createConversationSample(['private'])], 1);
+  expect(result.details.Jailbreak).toHaveProperty('input_text', '<hidden>');
+  expect(JSON.stringify(result.details.Jailbreak)).toBe('"<redacted>"');
+});
+
 it('keeps custom serialization on annotated turn details', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Redacted {

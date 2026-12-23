@@ -400,6 +400,26 @@ describe('GuardrailsBaseClient helpers', () => {
       ]);
     });
 
+    it('keeps proxy serialization lazy and respects redacted fields', async () => {
+      const serialize = vi.fn(() => '<redacted>');
+      const result = new Proxy(
+        { tripwireTriggered: false, info: { detail: 'private' }, note: 'private' },
+        {
+          get(target, key, receiver) {
+            if (key === 'toJSON') return serialize;
+            if (key === 'note') return '<hidden>';
+            return Reflect.get(target, key, receiver);
+          },
+        }
+      );
+      const guard = createGuardrail('Redacted', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [checked] = await client.runStageGuardrails('input', 'text');
+      expect(checked).toHaveProperty('note', '<hidden>');
+      expect(serialize).not.toHaveBeenCalled();
+      expect(JSON.stringify(checked)).toBe('"<redacted>"');
+    });
+
     it('throws GuardrailTripwireTriggered when guardrail reports tripwire', async () => {
       client.setGuardrails({
         pre_flight: [
