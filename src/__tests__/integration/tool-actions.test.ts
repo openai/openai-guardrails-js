@@ -214,7 +214,13 @@ describe('Responses output boundary', () => {
   it('checks the SDK fields on namespaced Responses items and keeps the complete batch', async () => {
     const output = [
       { ...call, namespace: 'calendar', function: { name: 'other', arguments: '{}' } },
-      { ...result, namespace: 'calendar', name: 'lookup' },
+      {
+        type: result.type,
+        output: result.output,
+        id: 'item-only',
+        namespace: 'calendar',
+        name: 'lookup',
+      },
       { ...custom, namespace: 'editor', custom: { name: 'other', input: 'other' } },
     ];
     const fetch = vi
@@ -239,7 +245,9 @@ describe('Responses output boundary', () => {
       GuardrailTripwireTriggered
     );
     const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
-    expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toMatchObject([
+    const { actions } = JSON.parse(messages[1].content.slice('# Text\n\n'.length));
+    expect(actions[1]).not.toHaveProperty('call_id');
+    expect(actions).toMatchObject([
       { tool_name: 'lookup', tool_namespace: 'calendar', arguments: first },
       { tool_name: 'lookup', tool_namespace: 'calendar', output: 'current result' },
       { tool_name: 'script', tool_namespace: 'editor', arguments: middle },

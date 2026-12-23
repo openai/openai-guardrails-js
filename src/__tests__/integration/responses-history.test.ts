@@ -378,6 +378,32 @@ describe('Responses history', () => {
     }
   );
 
+  it.each([false, true])(
+    'checks only the text of multimodal tool results (stored=%s)',
+    async (stored) => {
+      const mixed = {
+        ...result,
+        output: [
+          { type: 'input_text', text: 'transit times' },
+          { type: 'input_file', file_data: 'private file' },
+          image,
+        ],
+      };
+      const entries = [goal, call, mixed];
+      const { client, judge, dispatch } = await setup(() => page(entries));
+      const input = stored ? [mediaOnly] : [...entries, mediaOnly];
+      await client.guardrails.responses.create({
+        model: 'test',
+        input: input as unknown as import('../../types').Message[],
+        ...(stored && { conversation: 'conv' }),
+        suppressTripwire: true,
+      });
+      expect(JSON.stringify(judge.mock.calls)).toContain('transit times');
+      expect(JSON.stringify(judge.mock.calls)).not.toContain('private');
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ input }));
+    }
+  );
+
   it('keeps media in the model request but excludes it from the current user goal', async () => {
     const { client, judge, dispatch } = await setup(() => page([]));
     const input = [

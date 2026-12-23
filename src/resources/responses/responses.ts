@@ -97,9 +97,12 @@ export class Responses {
     const currentInput = snapshotInput(input);
     const priorHistory =
       needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
+    const needsTextGoal = Object.values(guardrails).some((stage: StageGuardrails['input']) =>
+      stage.some((check) => check.definition.metadata?.checksToolBatch)
+    );
     const history = (data: string | Message[]) => {
       const currentTurn = this.client.normalizeConversationHistory(
-        needsHistory ? textHistory(data) : data
+        (needsHistory && source) || needsTextGoal ? textHistory(data) : data
       );
       const normalizedConversation =
         priorHistory.length > 0

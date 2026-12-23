@@ -189,8 +189,8 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
         type: itemType,
         ...toolIdentity(item),
         arguments: stringify(item.arguments),
-        output: stringify('output' in item ? item.output : item.content),
-        call_id: stringify('call_id' in item ? item.call_id : item.id),
+        output: toolResultText('output' in item ? item.output : item.content),
+        call_id: stringify(item.call_id),
       }),
     ];
   }
@@ -317,6 +317,22 @@ function extractToolName(item: Record<string, unknown>): string | null {
   }
 
   return null;
+}
+
+// Responses tool output can include attachments. Keep their bytes and file
+// identifiers out of text checks, while preserving arbitrary JSON tool values.
+function toolResultText(value: unknown): string | null {
+  if (
+    !Array.isArray(value) ||
+    !value.some((part) => ['input_text', 'input_image', 'input_file'].includes(part?.type))
+  )
+    return stringify(value);
+  return value
+    .map((part) => {
+      if (part?.type === 'input_image' || part?.type === 'input_file') return '';
+      return part?.type === 'input_text' ? stringify(part.text) : stringify(part);
+    })
+    .join('');
 }
 
 function extractText(content: unknown): string | null {
