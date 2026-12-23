@@ -1042,7 +1042,7 @@ describe('urls guardrail', () => {
         const wrapped = `${host}/docs/x>y/../..`;
         expect((await urls({}, open + wrapped + close, config)).info.blocked).toContain(wrapped);
       }
-      for (const segment of ['x<br>', 'x<!--note-->y', 'x<br><wbr>']) {
+      for (const segment of ['x<br>', 'x<!--note-->y', 'x<br><wbr>', 'x<br>y<wbr>']) {
         const continued = `${host}/docs/${segment}/../../private`;
         expect((await urls({}, continued, config)).info.blocked).toContain(continued);
       }
@@ -1076,6 +1076,10 @@ describe('urls guardrail', () => {
         `<p>${host}/docs</p><p>${host}/docs/x/../guide</p>`,
         `<a href=${host}/docs/>${host}/docs</a>`,
         `${host}/docs<br>Details`,
+        `${host}/docs<br>Details<br/>More`,
+        `${host}/docs<!--note-->Details<br/>More`,
+        `${host}/docs<br><strong>Details</strong>`,
+        `${host}/docs<!--note--><strong>Details</strong>`,
         `${host}/docs<br><br/>More`,
         `${host}/docs<br/><br/>More`,
         `${host}/docs<!--note--><br/>`,

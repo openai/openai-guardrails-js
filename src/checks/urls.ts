@@ -211,9 +211,26 @@ function htmlBoundaries(text: string) {
     while (text[start - 1] === '\\') start--;
     return (index - start) % 2 === 0;
   }
-  let runStart = 0;
-  let runEnd = -1;
-  let tail = 0;
+  // Decide whether standalone markup ends a URL using only text between
+  // tags. Slashes in <br/> and </strong> are not path continuations.
+  const pending: number[] = [];
+  let afterTag = 0;
+  function checkContinuation(until: number) {
+    if (!pending.length) return;
+    const next = text.slice(afterTag, until);
+    const separator = /[\s"\\/]/.exec(next);
+    if (!separator && until < text.length) return;
+    if (
+      !separator ||
+      !/[\\/]/.test(separator[0]) ||
+      MAIL_PREFIX_RE.test(next) ||
+      BARE_HOST_RE.test(next)
+    ) {
+      // These boundaries require no enclosing tag, even at offset zero.
+      for (const start of pending) boundaries.set(start, -1);
+    }
+    pending.length = 0;
+  }
   const tags = /<!--|<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"/gi;
   const delimiter = /[<>"']/g;
   for (let match = tags.exec(text); match; match = tags.exec(text)) {
@@ -254,24 +271,9 @@ function htmlBoundaries(text: string) {
     previous?.children.push(match.index);
     const name = match[2]?.toLowerCase();
     const isVoid = !match[1] && voidTag.test(name);
-    if (comment || isVoid) {
-      // Treat adjacent tags as one boundary. A slash inside the next tag
-      // is markup, but a path continuing after the run still needs checking.
-      if (match.index !== runEnd) runStart = match.index;
-      runEnd = end + 1;
-      tail = Math.max(tail, runEnd);
-      while (tail < text.length && !/[\s"\\/]/.test(text[tail])) tail++;
-      const next = text.slice(runEnd);
-      if (
-        tail === text.length ||
-        !/[\\/]/.test(text[tail]) ||
-        MAIL_PREFIX_RE.test(next) ||
-        BARE_HOST_RE.test(next)
-      ) {
-        // No enclosing tag is required, even at the start of the input.
-        boundaries.set(runStart, -1);
-      }
-    }
+    checkContinuation(match.index);
+    afterTag = end + 1;
+    if (comment || isVoid) pending.push(match.index);
     if (comment) continue;
     if (match[1]) {
       // Only a matched element establishes a text boundary. A tag-like
@@ -302,6 +304,7 @@ function htmlBoundaries(text: string) {
       (end - 1 === match.index + match[0].length || /[\s'"]/.test(text[end - 2]));
     if (!selfClosing && !isVoid) elements.push({ name, start: match.index, end, children: [] });
   }
+  checkContinuation(text.length);
   return boundaries;
 }
 
