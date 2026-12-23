@@ -207,9 +207,8 @@ export function withTurnReceiver(
 
   const original = Object.getOwnPropertyDescriptors(source);
   const restore: (() => void)[] = [];
-  const defaults: TurnInfo = {};
   try {
-    const snapshot = annotate(source, (_, key, value) => {
+    return annotate(source, (_, key, value) => {
       const field = fields.get(key);
       if (field?.set) {
         const setter = field.set;
@@ -222,15 +221,12 @@ export function withTurnReceiver(
         const slot = original[key]
           ? { value }
           : { value, writable: true, enumerable: true, configurable: true };
-        if (!Reflect.defineProperty(source, key, slot)) {
-          // Private setters can still work on frozen instances. Supply
-          // missing ordinary fields on the snapshot in that case.
-          defaults[key] = value;
-        }
+        // A redaction or score can depend on any earlier annotation.
+        // If the instance cannot accept it, stop before reading either.
+        Object.defineProperty(source, key, slot);
       }
       return source;
     });
-    return Object.keys(defaults).length ? withGuardrailFields(snapshot, {}, defaults) : snapshot;
   } finally {
     try {
       for (const reset of restore.reverse()) reset();
@@ -244,15 +240,17 @@ export function withTurnReceiver(
   }
 }
 
-// A copy has the class prototype but lacks its private fields. Read class
-// decisions on the real instance when it has a writable metadata slot.
+// Computed decisions can depend on receiver identity, a closure over the
+// original result or private fields. Give the original its current stage.
 // This is synchronous and restores the original descriptor even on failure.
 function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | 'originalException'>(
   source: GuardrailResult,
   annotated: GuardrailResult,
   key: K
 ): GuardrailResult[K] {
-  if (!classReceiver(source)) return annotated[key];
+  if (types.isProxy(source)) return annotated[key];
+  const property = Object.getOwnPropertyDescriptor(source, key);
+  if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
   const slot = Object.getOwnPropertyDescriptor(source, 'info');
   if (slot?.writable) {
     Object.defineProperty(source, 'info', { value: annotated.info });
@@ -262,6 +260,7 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
       Object.defineProperty(source, 'info', slot);
     }
   }
+  if (!classReceiver(source)) return annotated[key];
   // On read-only records, recover a positive decision or failure if a
   // private getter rejects the copy. An unannotated negative cannot rule
   // out a real error from an accessor that depends on the stage.

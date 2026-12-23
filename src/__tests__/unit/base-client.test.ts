@@ -486,6 +486,28 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each(['closure', 'receiver'])(
+      'preserves the original %s for ordinary computed decisions',
+      async (kind) => {
+        const blocked = new WeakSet<object>();
+        const original: GuardrailResult['info'] = {};
+        const result = {
+          info: original,
+          get tripwireTriggered(): boolean {
+            return kind === 'closure' ? result.info.stage_name === 'input' : blocked.has(this);
+          },
+        };
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        expect(result.info).toBe(original);
+        expect(original).toEqual({});
+      }
+    );
+
     it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
       async (strict) => {

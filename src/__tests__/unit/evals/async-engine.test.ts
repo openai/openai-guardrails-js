@@ -259,7 +259,7 @@ it.each([true, false])(
   }
 );
 
-it('captures a private turn index and score even on a frozen instance', async () => {
+it('rejects frozen private metadata when a redaction cannot see the turn role', async () => {
   const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
   class Details {
     #index = -1;
@@ -269,20 +269,20 @@ it('captures a private turn index and score even on a frozen instance', async ()
     set turn_index(value) {
       this.#index = value;
     }
+    declare trigger_role?: string;
+    get trigger_message() {
+      return this.trigger_role === 'user' ? '<hidden>' : 'private';
+    }
     get confidence() {
-      return this.#index === 0 ? 0.9 : 0.1;
+      return this.trigger_role === 'user' ? 0.9 : 0.1;
     }
   }
   const info = Object.freeze(new Details());
   guardrailRun.mockResolvedValue({ tripwireTriggered: false, info });
   const message = { role: 'user', content: 'first' };
-  const [result] = await engine.run(context, [createConversationSample([message])], 1);
-  expect(result.details.Jailbreak).toMatchObject({
-    turn_index: 0,
-    confidence: 0.9,
-    trigger_role: 'user',
-    trigger_message: message,
-  });
+  await expect(engine.run(context, [createConversationSample([message])], 1)).rejects.toThrow(
+    'Guardrail evaluation failed'
+  );
   expect(info.turn_index).toBe(-1);
 });
 
