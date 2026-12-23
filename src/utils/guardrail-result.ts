@@ -526,7 +526,13 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           // Restore only the diagnostics omitted by spread, giving the
           // check's own edits precedence.
           const spread = values;
-          values = readMetadata(info, false, spread);
+          // A setter can intentionally omit the previous turn's masks.
+          // Shadow even inherited masks without evaluating their getters.
+          const known =
+            preflight && mode === 'setter'
+              ? { checked_text: undefined, detected_entities: undefined, ...spread }
+              : spread;
+          values = readMetadata(info, false, known);
           const diagnostics = withGuardrailFields(info, values, stage, true);
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {

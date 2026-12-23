@@ -1583,6 +1583,45 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each(['own', 'inherited'])(
+      'does not recover an %s hidden mask from metadata replaced by the setter',
+      async (kind) => {
+        for (const messages of [false, true]) {
+          let first = true;
+          const result = {
+            tripwireTriggered: false,
+            details: {} as GuardrailResult['info'],
+            get info() {
+              return this.details;
+            },
+            set info(next) {
+              next.detected_entities = first ? { ID: ['secret'] } : {};
+              if (first) {
+                const owner = kind === 'own' ? next : {};
+                Object.defineProperty(owner, 'checked_text', { value: 'first <ID>' });
+                if (kind === 'inherited') Object.setPrototypeOf(next, owner);
+              }
+              this.details = next;
+            },
+          };
+          const guard = createGuardrail(
+            'Custom',
+            () => result
+          ) as StageGuardrails['pre_flight'][number];
+          client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+          const input = (text: string): string | Message[] =>
+            messages ? [{ role: 'user', content: text }] : text;
+          const before = await prepareRequest(client, input('first secret'), false, undefined);
+          first = false;
+          const after = await prepareRequest(client, input('second public'), false, undefined);
+          expect(before.data).toEqual(input('first <ID>'));
+          expect(before.preflightResults[0].info.checked_text).toBe('first <ID>');
+          expect(after.data).toEqual(input('second public'));
+          expect(after.preflightResults[0].info.checked_text).toBeUndefined();
+        }
+      }
+    );
+
     it.each(['assign', 'read', 'spread', 'hidden'])(
       'never sends a previous replacement after a failed preflight %s',
       async (kind) => {
