@@ -1622,24 +1622,39 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each(['checked_text', 'detected_entities'])(
-      'keeps a deleted %s mask from exposing a previous prototype value',
-      async (key) => {
+    it.each([
+      ['checked_text', 'setter'],
+      ['checked_text', 'decision'],
+      ['detected_entities', 'setter'],
+      ['detected_entities', 'decision'],
+    ])(
+      'keeps a deleted %s mask from exposing a previous prototype value after a %s',
+      async (key, kind) => {
         const previous = { checked_text: 'previous <ID>', detected_entities: { ID: ['public'] } };
-        const result = {
-          tripwireTriggered: false,
-          details: Object.assign(Object.create(previous), {
-            checked_text: 'fresh <ID>',
-            detected_entities: {},
-          }) as GuardrailResult['info'],
-          get info() {
-            return this.details;
-          },
-          set info(next) {
-            delete next[key];
-            this.details = next;
-          },
-        };
+        const info: GuardrailResult['info'] = Object.assign(Object.create(previous), {
+          checked_text: 'fresh <ID>',
+          detected_entities: {},
+        });
+        const result =
+          kind === 'decision'
+            ? {
+                info,
+                get tripwireTriggered() {
+                  delete this.info[key];
+                  return false;
+                },
+              }
+            : {
+                tripwireTriggered: false,
+                details: info,
+                get info() {
+                  return this.details;
+                },
+                set info(next) {
+                  delete next[key];
+                  this.details = next;
+                },
+              };
         const guard = createGuardrail(
           'Custom',
           () => result

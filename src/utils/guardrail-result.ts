@@ -537,10 +537,11 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
             // Dropping an own mask can expose an older prototype value.
-            // Only the actual post-setter record may supply these fields.
+            // Whether a setter or a decision removed it, only the current
+            // stage record can replace a mask that shadowed that value.
             if (
               preflight &&
-              mode === 'setter' &&
+              key in known &&
               (key === 'checked_text' || key === 'detected_entities')
             ) {
               hidden[key] = { value: undefined, configurable: true, writable: true };
