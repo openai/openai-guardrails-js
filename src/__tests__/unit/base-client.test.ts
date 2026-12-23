@@ -1076,7 +1076,7 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each(['merge', 'replace', 'stage cache'])(
+    it.each(['merge', 'replace', 'stage cache', 'partial merge'])(
       'clears absent stage fields before an in-place setter recomputes a cached decision (%s)',
       async (kind) => {
         class Result {
@@ -1106,7 +1106,9 @@ describe('GuardrailsBaseClient helpers', () => {
             this.#blocked =
               kind === 'replace'
                 ? !Object.hasOwn(next, 'stage_name') || next.stage_name === 'input'
-                : this.#details.stage_name !== 'pre_flight';
+                : !this.#details.stage_name || this.#details.stage_name === 'input';
+            if (kind === 'partial merge' && next.stage_name === 'output')
+              throw new Error('unsupported output');
           }
           get tripwireTriggered() {
             return this.#blocked;
@@ -1115,13 +1117,19 @@ describe('GuardrailsBaseClient helpers', () => {
         const result = new Result();
         const guard = (name: string) =>
           createGuardrail(name, () => result) as StageGuardrails['input'][number];
+        const partial = kind === 'partial merge';
         client.setGuardrails({
-          pre_flight: [guard('Monitor')],
+          pre_flight: partial ? [] : [guard('Monitor')],
           input: [guard('Filter')],
-          output: [],
+          output: partial ? [guard('Monitor')] : [],
         });
         for (const strict of [true, false]) {
           client.raiseGuardrailErrors = strict;
+          if (partial) {
+            await expect(
+              client.runStageGuardrails('output', 'text', undefined, false, strict)
+            ).rejects.toThrow(strict ? 'unsupported output' : GuardrailTripwireTriggered);
+          }
           await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
             GuardrailTripwireTriggered
           );
@@ -1274,52 +1282,68 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each(['reject', 'unreadable', 'sealed alias', 'frozen stage', 'same stage'])(
-      'keeps private metadata attached across repeated stages (%s)',
-      async (kind) => {
-        const original =
-          kind === 'frozen stage' || kind === 'same stage'
-            ? { flagged: false }
-            : Object.seal({ flagged: false });
-        const cause = new Error('unavailable output');
-        class Result {
-          #info: GuardrailResult['info'] = original;
-          declare details?: GuardrailResult['info'];
-          get info() {
-            if (kind === 'unreadable' && this.#info.stage_name === 'output') throw cause;
-            return this.#info;
-          }
-          set info(next) {
-            if (kind === 'reject' && next.stage_name === 'output') throw cause;
-            if (kind === 'sealed alias') this.details = Object.seal(next);
-            if (kind === 'frozen stage' && !next.stage_name && next !== original)
-              throw new Error('wrong metadata');
-            if (kind === 'same stage' && next.stage_name === this.#info.stage_name) return;
-            if (kind === 'frozen stage' || kind === 'same stage')
-              this.details = next.stage_name ? Object.freeze(next) : next;
-            this.#info = next;
-          }
-          get tripwireTriggered() {
-            return this.info.stage_name === 'input' && this.info.flagged === true;
-          }
+    it.each([
+      'reject',
+      'ignore',
+      'computed',
+      'unreadable',
+      'sealed alias',
+      'frozen stage',
+      'same stage',
+    ])('keeps private metadata attached across repeated stages (%s)', async (kind) => {
+      const original =
+        kind === 'frozen stage' || kind === 'same stage'
+          ? { flagged: false }
+          : Object.seal({ flagged: false });
+      const cause = new Error('unavailable output');
+      const details =
+        kind === 'computed'
+          ? {
+              flagged: false,
+              get token_usage() {
+                return { total_tokens: 1 };
+              },
+            }
+          : original;
+      class Result {
+        #info: GuardrailResult['info'] = details;
+        declare details?: GuardrailResult['info'];
+        get info() {
+          if (kind === 'unreadable' && this.#info.stage_name === 'output') throw cause;
+          return this.#info;
         }
-        const result = new Result();
-        const alias = kind === 'sealed alias' || kind === 'frozen stage' || kind === 'same stage';
-        if (alias) result.details = original;
-        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
-        if (alias) await client.runStageGuardrails('output', 'text');
-        else await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
-        expect(result.info).toBe(original);
-        original.flagged = true;
-        for (const strict of [true, false]) {
-          client.raiseGuardrailErrors = strict;
-          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
-            GuardrailTripwireTriggered
-          );
+        set info(next) {
+          if (kind === 'ignore' && next.stage_name === 'output') return;
+          if ((kind === 'reject' || kind === 'computed') && next.stage_name === 'output')
+            throw cause;
+          if (kind === 'sealed alias') this.details = Object.seal(next);
+          if (kind === 'frozen stage' && !next.stage_name && next !== original)
+            throw new Error('wrong metadata');
+          if (kind === 'same stage' && next.stage_name === this.#info.stage_name) return;
+          if (kind === 'frozen stage' || kind === 'same stage')
+            this.details = next.stage_name ? Object.freeze(next) : next;
+          this.#info = next;
+        }
+        get tripwireTriggered() {
+          return this.info.stage_name === 'input' && this.info.flagged === true;
         }
       }
-    );
+      const result = new Result();
+      const alias = kind === 'sealed alias' || kind === 'frozen stage' || kind === 'same stage';
+      if (alias) result.details = original;
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+      if (alias || kind === 'ignore') await client.runStageGuardrails('output', 'text');
+      else await expect(client.runStageGuardrails('output', 'text')).rejects.toBe(cause);
+      expect(result.info).toBe(details);
+      details.flagged = true;
+      for (const strict of [true, false]) {
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+      }
+    });
 
     it('supplies the original metadata reference to a reversible stage setter', async () => {
       const original = { flagged: false };

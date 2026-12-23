@@ -166,34 +166,37 @@ function withStageSetter(
       keys.some((key) => !(key in current) || !Object.is(current[key], values[key]))
     );
   };
+  const reverseInPlace = (contents: GuardrailResult['info']) => {
+    source.info = contents;
+    // A setter can ignore the stage or reject it before changing anything,
+    // yet accept the rollback as a replacement. Keep the original reference.
+    if (source.info === contents) source.info = info;
+  };
   const restore = (captured: ReturnType<typeof capture> | undefined) => {
     try {
-      // Use the identity observed during capture. Private state can change
-      // without changing a single descriptor on the metadata object.
+      // Private state can change without changing a single descriptor.
       const assigned = captured?.assigned;
-      if (assigned ? assigned === info : changed()) {
-        // Reverse while the setter can still see which stage it is leaving.
-        // Replacement semantics require absent keys to stay absent.
-        source.info = previous;
-        // A merge setter may leave SDK fields in place. In that case
-        // repeat the transition with explicit clears for those fields so
-        // the setter recomputes private state using the original values.
-        const retained = Object.keys(stage).filter(
-          (key) =>
-            !(key in values) && Object.getOwnPropertyDescriptor(info, key)?.value !== undefined
-        );
-        // Never replay a rejected stage assignment.
-        if (captured && retained.length) {
-          const clear = Object.fromEntries(retained.map((key) => [key, undefined]));
-          const reset = withGuardrailFields(previous, {}, clear, true);
-          try {
-            source.info = next;
-          } finally {
-            source.info = reset;
-          }
-        }
-      } else {
+      if (assigned ? assigned !== info : !changed()) {
         source.info = info;
+        return;
+      }
+      // Restore while the setter can still see which stage it is leaving.
+      // Replacement semantics require absent keys to stay absent.
+      if (captured) reverseInPlace(previous);
+      // A merge setter can leave added fields behind. Clear them explicitly
+      // before it recomputes private state. After a partial write, do this
+      // on the first reversal and never replay the rejected assignment.
+      const retained = Object.keys(stage).filter(
+        (key) => !(key in values) && Object.getOwnPropertyDescriptor(info, key)?.value !== undefined
+      );
+      if (!captured || retained.length) {
+        const clear = Object.fromEntries(retained.map((key) => [key, undefined]));
+        const reset = retained.length ? withGuardrailFields(previous, {}, clear, true) : previous;
+        try {
+          if (captured) source.info = next;
+        } finally {
+          reverseInPlace(reset);
+        }
       }
     } catch (error) {
       // Preserve the original assignment error if reversal failed as well.
