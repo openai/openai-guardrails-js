@@ -264,21 +264,34 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   const property = Object.getOwnPropertyDescriptor(source, key);
   if (property ? 'value' in property : !classReceiver(source)) return annotated[key];
   const mode = stageInfoMode(source);
-  const slot = Object.getOwnPropertyDescriptor(source, 'info');
   const readWithStage = () => {
-    // Shadow inherited metadata or a configurable accessor only while
-    // reading the decision. Never run the stage setter on the original.
-    const value = annotated.info;
-    Object.defineProperty(
-      source,
-      'info',
-      slot ? { value } : { value, writable: true, enumerable: true, configurable: true }
-    );
+    if (mode === 'readonly') return source[key];
+    // A setter may store stage metadata in a backing field. Temporarily
+    // expose the copied data changes to getters that need the real receiver.
+    const fields = mode === 'setter' ? Reflect.ownKeys(annotated) : ['info'];
+    const restore = new Map<PropertyKey, PropertyDescriptor | undefined>();
     try {
+      for (const field of fields) {
+        const next = Object.getOwnPropertyDescriptor(annotated, field);
+        if (!next || !('value' in next)) continue;
+        const slot = Object.getOwnPropertyDescriptor(source, field);
+        if (
+          slot ? !slot.writable || Object.is(slot.value, next.value) : !Object.isExtensible(source)
+        )
+          continue;
+        Object.defineProperty(
+          source,
+          field,
+          slot ? { value: next.value } : { ...next, configurable: true }
+        );
+        restore.set(field, slot);
+      }
       return source[key];
     } finally {
-      if (slot) Object.defineProperty(source, 'info', slot);
-      else Reflect.deleteProperty(source, 'info');
+      for (const [field, slot] of restore) {
+        if (slot) Object.defineProperty(source, field, slot);
+        else Reflect.deleteProperty(source, field);
+      }
     }
   };
   if (mode === 'writable') return readWithStage();
@@ -289,16 +302,12 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     staged = annotated[key];
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
-    const value = source[key];
+    const value = readWithStage();
     // An unannotated negative cannot rule out an actual stage error.
     if (!value) throw error;
     return value;
   }
-  if (staged) return staged;
-  if (mode === 'setter' && (slot ? slot.configurable : Object.isExtensible(source))) {
-    return readWithStage() ?? staged;
-  }
-  return source[key] ?? staged;
+  return staged ? staged : (readWithStage() ?? staged);
 }
 
 /** Read each field's decision before the same check runs again. */

@@ -571,31 +571,35 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it('checks the current stage and receiver together for a result with an info setter', async () => {
-      const blocked = new WeakSet<object>();
-      const result = {
-        details: {} as GuardrailResult['info'],
-        get info() {
-          return this.details;
-        },
-        set info(value) {
-          this.details = value;
-        },
-        get tripwireTriggered() {
-          return blocked.has(this) && this.info.stage_name === 'input';
-        },
-      };
-      blocked.add(result);
-      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
-      client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
-      await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
-        GuardrailTripwireTriggered
-      );
-      const [safe] = await client.runStageGuardrails('output', 'text');
-      expect(safe.tripwireTriggered).toBe(false);
-      expect(result.info).toEqual({});
-      expect(Object.getOwnPropertyDescriptor(result, 'info')?.set).toBeDefined();
-    });
+    it.each(['info', 'details'] as const)(
+      'checks the current stage via %s on the original receiver after a setter',
+      async (field) => {
+        const blocked = new WeakSet<object>();
+        const result = {
+          details: {} as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(value) {
+            this.details = value;
+          },
+          get tripwireTriggered() {
+            return blocked.has(this) && this[field].stage_name === 'input';
+          },
+        };
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [guard] });
+        await expect(client.runStageGuardrails('input', 'text')).rejects.toBeInstanceOf(
+          GuardrailTripwireTriggered
+        );
+        const [safe] = await client.runStageGuardrails('output', 'text');
+        expect(safe.tripwireTriggered).toBe(false);
+        expect(result.info).toEqual({});
+        expect(result.details).toBe(result.info);
+        expect(Object.getOwnPropertyDescriptor(result, 'info')?.set).toBeDefined();
+      }
+    );
 
     it.each([true, false])(
       'enforces private decisions with the current stage (strict=%s)',
