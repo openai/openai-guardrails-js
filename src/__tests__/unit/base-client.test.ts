@@ -347,6 +347,39 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(first.info).not.toBe(details);
     });
 
+    it('detaches aliases to the assigned record when the getter returns copies', async () => {
+      let writes = 0;
+      const result = {
+        tripwireTriggered: false,
+        details: {} as GuardrailResult['info'],
+        get alias() {
+          return this.details;
+        },
+        get info() {
+          return { ...this.details };
+        },
+        set info(next) {
+          writes++;
+          this.details = next;
+        },
+        toJSON() {
+          return this.tripwireTriggered ? '<hidden>' : this.details.input_text;
+        },
+      };
+      const guard = createGuardrail('Custom', (_ctx, text) => {
+        result.details.input_text = text;
+        result.tripwireTriggered = text === 'private';
+        return result;
+      }) as StageGuardrails['output'][number];
+      client.setGuardrails({ pre_flight: [], input: [], output: [guard] });
+      const [first] = await client.runStageGuardrails('output', 'public');
+      const [second] = await client.runStageGuardrails('output', 'private', undefined, true);
+      expect(writes).toBe(2);
+      expect(JSON.stringify([first, second])).toBe('["public","<hidden>"]');
+      expect(first).toHaveProperty('alias.input_text', 'public');
+      expect(Reflect.get(first, 'alias')).toBe(Reflect.get(first, 'details'));
+    });
+
     it.each([true, false])(
       'waits for the stage before reading cached decisions and masks (strict=%s)',
       async (strict) => {

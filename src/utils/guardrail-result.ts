@@ -607,8 +607,12 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       // Serializers can refer to the metadata through other properties.
       // Preserve those aliases without retaining the check-owned record.
       let previous: GuardrailResult['info'] | undefined;
+      let staged: GuardrailResult['info'] | undefined;
       for (const key of Reflect.ownKeys(fields)) {
         if (assigned && fields[key] === assigned) fields[key] = effective;
+        // A setter may keep the exact assignment while its getter returns a copy.
+        else if (fields[key] === decisionInfo)
+          fields[key] = staged ??= snapshotGuardrailFields(decisionInfo, {});
         // A setter can redact the previous record as well as its replacement.
         else if (fields[key] === info) fields[key] = previous ??= snapshotGuardrailFields(info, {});
       }
