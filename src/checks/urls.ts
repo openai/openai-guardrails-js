@@ -595,7 +595,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   // A new mailto starts its own query. A separate link following
   // an angle also cannot supply a missing mail wrapper.
   const mailEnd = new RegExp(
-    `([\\s"]|mailto:|[<>](?=<?${ADJACENT_SCHEME_SOURCE}))|` +
+    `([\\s"]|mailto:|(?:[<>]|${BARE_SEPARATOR_RE.source})(?=${ADJACENT_SCHEME_SOURCE}|${BARE_HOST_SOURCE}))|` +
       /(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/.source,
     'gi'
   );

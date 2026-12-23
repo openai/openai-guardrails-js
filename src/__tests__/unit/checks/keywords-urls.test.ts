@@ -2108,9 +2108,9 @@ describe('urls guardrail', () => {
       expect((await urls({}, prefix + second(allowed), config)).tripwireTriggered).toBe(false);
     }
     const punctuated = `<mailto:?body=See%20(${allowed}).>`;
-    for (const scheme of ['https://', '//']) {
+    for (const scheme of ['https://', '//', '']) {
       const file = `${scheme}example.test/docs/Report(1)%20Final.pdf`;
-      for (const target of [file, `<${file}>`]) {
+      for (const target of [file, `<${file}>`, `[PDF](${file})`, `,${file}`]) {
         expect((await urls({}, punctuated + target, config)).tripwireTriggered).toBe(false);
       }
     }
