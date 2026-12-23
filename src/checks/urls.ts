@@ -199,18 +199,35 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
 // parent segments visible even when part of the path looks like a tag.
 function htmlBoundaries(text: string) {
   const boundaries = new Map<number, number>();
-  const elements: { name: string; end: number }[] = [];
+  const elements: { name: string; end: number; children: number[] }[] = [];
   const structured = /^\s*[[{]/.test(text);
   const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
   let tokenEnd = 0;
   let lastParent = -1;
-  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)[^<>]*>|"(?=\s*[,}\]])/gi;
-  for (const match of text.matchAll(tags)) {
+  const tags = /<(\/?)([a-z][\w-]*)(?=\s|\/?>)|"(?=\s*[,}\]])/gi;
+  const delimiter = /[<>"']/g;
+  for (let match = tags.exec(text); match; match = tags.exec(text)) {
     // Markup in a separate JSON value cannot surround the candidate.
     if (match[0] === '"') {
       if (structured) elements.length = 0;
       continue;
     }
+    // Quotes can contain either angle bracket. Advance through the tag
+    // once, including on a malformed attribute or a new opening bracket.
+    delimiter.lastIndex = tags.lastIndex;
+    let end: number | undefined;
+    for (let part = delimiter.exec(text); part; part = delimiter.exec(text)) {
+      if (part[0] === '<') break;
+      if (part[0] === '>') {
+        end = part.index;
+        break;
+      }
+      const close = text.indexOf(part[0], delimiter.lastIndex);
+      if (close === -1) break;
+      tags.lastIndex = delimiter.lastIndex = close + 1;
+    }
+    if (end === undefined) continue;
+    tags.lastIndex = end + 1;
     const name = match[2].toLowerCase();
     const previous = elements[elements.length - 1];
     if (previous) {
@@ -223,15 +240,19 @@ function htmlBoundaries(text: string) {
           lastParent = match.index + parent.index;
         }
       }
-      if (match.index > lastParent) boundaries.set(match.index, previous.end);
+      if (match.index > lastParent) previous.children.push(match.index);
     }
     if (match[1]) {
-      if (previous?.name === name) elements.pop();
+      // Only a matched element establishes a text boundary. A tag-like
+      // segment in an earlier URL must not truncate later candidates.
+      if (previous?.name === name) {
+        for (const child of previous.children) boundaries.set(child, previous.end);
+        elements.pop();
+      }
       continue;
     }
-    const end = match.index + match[0].length - 1;
     boundaries.set(end, match.index);
-    if (!voidTag.test(name) && !match[0].endsWith('/>')) elements.push({ name, end });
+    if (!voidTag.test(name) && text[end - 1] !== '/') elements.push({ name, end, children: [] });
   }
   return boundaries;
 }
