@@ -901,6 +901,27 @@ describe('GuardrailsBaseClient helpers', () => {
       ).toEqual([{ role: 'user', content: '<ID> <ID>' }]);
     });
 
+    it('combines a newly matched property name with an existing text redaction', async () => {
+      const input = 'first@example.test __proto__';
+      const checks = [
+        createGuardrail('Text', () => ({
+          tripwireTriggered: false,
+          info: { detected_entities: {}, checked_text: '<EMAIL> __proto__' },
+        })),
+        createGuardrail('User', () => ({
+          tripwireTriggered: false,
+          info: {
+            detected_entities: { USER: ['__proto__'] },
+            checked_text: 'first@example.test <USER>',
+          },
+        })),
+      ] as StageGuardrails['pre_flight'];
+      client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+      const prepared = await prepareRequest(client, input, false, undefined);
+      expect(prepared.data).toBe('<EMAIL> <USER>');
+      expect(prepared.normalizedConversation[0].content).toBe('<EMAIL> <USER>');
+    });
+
     it('keeps explicit outer masks when a hidden mapping matches an inner label', async () => {
       const input = 'Secret\u2066Name\u2069';
       const hidden = Object.freeze(

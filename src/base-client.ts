@@ -198,9 +198,12 @@ export abstract class GuardrailsBaseClient {
         // rejecting malformed explicit mappings as before.
         const explicit = isExplicitMask(result.info, 'detected_entities');
         if (detected == null && !explicit) continue;
-        const mappings = explicit ? explicitMappings : fallbackMappings;
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
+            // The previous dictionary dropped this property name. Treat it
+            // as a new match so it cannot displace an existing text mask.
+            const mappings =
+              explicit && entity !== '__proto__' ? explicitMappings : fallbackMappings;
             mappings[entity] = `<${entityType}>`;
           }
         }
