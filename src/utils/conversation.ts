@@ -197,7 +197,14 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
 
   const roleValue = item.role;
   const role = typeof roleValue === 'string' ? roleValue : undefined;
-  const textContent = extractText('content' in item ? item.content : item.text);
+  const content = 'content' in item ? item.content : item.text;
+  // User goals are selected by the adapter. Other roles, including developer
+  // messages in stored history, can carry Responses attachments as well.
+  const textContent = extractText(
+    role !== 'user' && Array.isArray(content)
+      ? content.filter((part) => part?.type !== 'input_image' && part?.type !== 'input_file')
+      : content
+  );
 
   const entry = createConversationEntry({
     ...(role !== undefined ? { role } : {}),

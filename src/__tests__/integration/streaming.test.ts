@@ -532,14 +532,27 @@ describe('Responses stream snapshots and client actions', () => {
       },
       { apiKey: 'test', fetch, maxRetries: 0 }
     );
+    const input = [
+      { role: 'user', content: goal },
+      {
+        role: 'developer',
+        content: [
+          { type: 'input_text', text: 'developer context' },
+          { type: 'input_file', file_data: 'opaque-attachment' },
+          { type: 'input_image', file_id: 'private-image', detail: 'auto' },
+        ],
+      },
+    ];
     const iterator = await client.guardrails.responses.create({
       model: 'fixture',
-      input: goal,
+      input,
       stream: true,
     });
     await expect(iterator.next()).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).input).toEqual(input);
+    expect(fetch.mock.calls[1][1].body).not.toMatch(/opaque-attachment|private-image/);
     const { messages } = JSON.parse(fetch.mock.calls[1][1].body);
-    expect(messages[1].content).not.toContain('opaque-attachment');
+    expect(messages[1].content).toContain('developer context');
     expect(JSON.parse(messages[1].content.slice('# Text\n\n'.length)).actions).toEqual([
       {
         type: result.type,
