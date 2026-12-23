@@ -1094,6 +1094,8 @@ describe('urls guardrail', () => {
         `${host}/docs<br>|https://example.test/docs|`,
         `${host}/docs<br>[Guide](https://example.test/docs)`,
         `${host}/docs<br>[Guide](/guide)`,
+        `${host}/docs<br>[Guide](/guide) ${host}/docs`,
+        JSON.stringify({ body: `${host}/docs<br>[Guide](/guide)`, next: `${host}/docs` }),
         `${host}/docs<!--note-->![Guide](../images/icon)`,
         `${host}/docs<!--note-->![Guide](https://example.test/docs)`,
         `${host}/docs<!--note-->^https://example.test/docs^`,

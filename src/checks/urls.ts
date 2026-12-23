@@ -231,7 +231,8 @@ function htmlBoundaries(text: string) {
     const label = /^!?\[.*?\]\(/.exec(next);
     let offset = label?.[0].length ?? 0;
     while (next[offset] === '<' || BARE_SEPARATOR_RE.test(next[offset])) offset++;
-    const link = next.slice(offset);
+    // A later word or JSON field cannot continue this destination.
+    const link = next.slice(offset).split(/[\s"]/, 1)[0];
     if (!separator && until < text.length) return;
     if (
       !separator ||
