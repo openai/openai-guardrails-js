@@ -295,7 +295,7 @@ describe('GuardrailsBaseClient helpers', () => {
     });
 
     it.each([false, true])(
-      'applies a custom info setter on the copy (frozen=%s)',
+      'preserves the decision and original fields with a stage setter (frozen=%s)',
       async (frozen) => {
         const result = {
           details: { flagged: true } as GuardrailResult['info'],
@@ -900,7 +900,7 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(reported.originalException).toBe(cause);
     });
 
-    it('preserves decisions and masks if a private metadata setter rejects the copy', async () => {
+    it('preserves both decisions and masks with a private metadata setter', async () => {
       class Result {
         #info: GuardrailResult['info'] = { detected_entities: { ID: ['private'] } };
         get info() {
@@ -920,14 +920,45 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
       result.tripwireTriggered = false;
       client.raiseGuardrailErrors = false;
-      await expect(prepareRequest(client, 'private', false, undefined)).rejects.toThrow(
-        'Guardrail decision unavailable'
-      );
-      const { data } = await prepareRequest(client, 'private', true, undefined);
-      expect(data).toBe('<ID>');
+      for (const suppress of [true, false]) {
+        const { data } = await prepareRequest(client, 'private', suppress, undefined);
+        expect(data).toBe('<ID>');
+      }
       expect(result.info).toBe(original);
       expect(result.info.stage_name).toBeUndefined();
     });
+
+    it.each(['assign', 'restore'])(
+      'stops dispatch if a private stage setter fails to %s the metadata',
+      async (when) => {
+        const cause = new Error('private setter failed');
+        class Result {
+          #info: GuardrailResult['info'] = {};
+          cached?: boolean = false;
+          tripwireTriggered = false;
+          get info() {
+            return this.#info;
+          }
+          set info(next) {
+            this.#info = next;
+            delete this.cached;
+            if (Boolean(next.stage_name) === (when === 'assign')) throw cause;
+          }
+        }
+        const result = new Result();
+        const original = result.info;
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        for (const strict of [true, false]) {
+          client.raiseGuardrailErrors = strict;
+          await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+            strict ? cause : 'Guardrail decision unavailable'
+          );
+          expect(result.info).toBe(original);
+          expect(result.cached).toBe(false);
+        }
+      }
+    );
 
     it('honors getter-backed tripwires on frozen custom results', async () => {
       class Decision {

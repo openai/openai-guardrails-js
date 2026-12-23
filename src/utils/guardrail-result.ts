@@ -138,44 +138,66 @@ export function snapshotGuardrailFields<T extends object>(
   return withGuardrailFields(source, readGuardrailFields(source, fields));
 }
 
-type MetadataCopy = { original: GuardrailResult['info']; copy: GuardrailResult['info'] };
-
-// An info setter can update an existing backing record in place. Keep that
-// record's own setters intact until the stage annotation has run.
-function detachInfoAliases(
+// Assign the stage just as a caller would. A setter can rely on private
+// fields, identity, forwarding getters, or cache invalidation. Capturing
+// the decision here avoids trying to replay the setter on another object.
+function withStageSetter(
   source: GuardrailResult,
-  info: GuardrailResult['info']
-): { receiver: GuardrailResult; metadata?: MetadataCopy } {
-  const aliases: Record<PropertyKey, unknown> = Object.create(null);
-  let previous: GuardrailResult['info'] | undefined;
+  info: GuardrailResult['info'],
+  next: GuardrailResult['info'],
+  capture: (result: GuardrailResult) => GuardrailResult
+): GuardrailResult {
+  // A configurable field deleted from a non-extensible record cannot
+  // be put back. Refuse to risk destroying the check's own cache.
+  for (const record of [source, info]) {
+    if (!Object.isExtensible(record) && !Object.isSealed(record)) {
+      throw new TypeError('Cannot safely remove a cached guardrail field');
+    }
+  }
+  const original = Object.getOwnPropertyDescriptors(source);
+  const metadata = Object.getOwnPropertyDescriptors(info);
+  const restore = () => {
+    try {
+      restoreFields(info, metadata);
+    } finally {
+      restoreFields(source, original);
+    }
+  };
   try {
-    for (const key of diagnosticKeys(source)) {
-      if (
-        key === 'info' ||
-        key === 'tripwireTriggered' ||
-        key === 'executionFailed' ||
-        key === 'originalException' ||
-        key === 'toJSON'
-      )
-        continue;
+    try {
+      source.info = next;
+    } catch (error) {
+      if (!(error instanceof TypeError) || !Object.isFrozen(source)) throw error;
+      // A frozen backing field can reject the assignment. As with a
+      // read-only result, a copy may reveal a positive decision, but a
+      // negative getter on the copy can never authorize dispatch.
+      const copy = withGuardrailAnnotation(source, 'info', next);
+      const snapshot = capture(copy);
+      const decision = Object.getOwnPropertyDescriptor(source, 'tripwireTriggered');
+      if (!snapshot.tripwireTriggered && !(decision && 'value' in decision)) throw error;
+      return snapshot;
+    }
+    return capture(source);
+  } finally {
+    restore();
+    // Restoring public descriptors cannot restore private or closure state.
+    if (source.info !== info) {
       try {
-        if (Reflect.get(source, key) !== info) continue;
-        previous ??= withGuardrailFields(info, {});
-        aliases[key] = previous;
-      } catch {
-        // The diagnostic may depend on the stage that is about to be set.
+        source.info = info;
+      } finally {
+        restore();
       }
     }
-  } catch {
-    // A proxy can deny enumeration without hiding the tripwire.
-    return { receiver: source };
   }
-  return previous
-    ? {
-        receiver: withGuardrailFields(source, aliases),
-        metadata: { original: info, copy: previous },
-      }
-    : { receiver: source };
+}
+
+function restoreFields(record: object, original: PropertyDescriptorMap) {
+  for (const key of Reflect.ownKeys(record)) {
+    if (!Object.getOwnPropertyDescriptor(original, key) && !Reflect.deleteProperty(record, key)) {
+      throw new TypeError('Cannot restore guardrail field');
+    }
+  }
+  Object.defineProperties(record, original);
 }
 
 type TurnInfo = GuardrailResult['info'];
@@ -244,27 +266,19 @@ export function withTurnReceiver(
     try {
       for (const reset of restore.reverse()) reset();
     } finally {
-      // Setters may also have updated ordinary backing fields.
-      for (const key of Reflect.ownKeys(source)) {
-        if (!Object.getOwnPropertyDescriptor(original, key)) Reflect.deleteProperty(source, key);
-      }
-      Object.defineProperties(source, original);
+      restoreFields(source, original);
     }
   }
 }
 
-// Computed decisions can depend on receiver identity, a closure over the
-// original result or private fields. Give the original its current stage.
-// This is synchronous and restores the original descriptor even on failure.
+// Decision getters can depend on the original instance. Writable data
+// fields need only a temporary stage value during the synchronous read.
 function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | 'originalException'>(
   source: GuardrailResult,
   annotated: GuardrailResult,
-  key: K,
-  metadata: MetadataCopy | undefined
+  key: K
 ): GuardrailResult[K] {
-  // The setter can remove a data property that cached a prototype getter.
-  // Classify the field after staging so that getter sees the real receiver.
-  if (types.isProxy(source) || !(key in annotated)) return annotated[key];
+  if (source === annotated || types.isProxy(source) || !(key in annotated)) return annotated[key];
   for (const owner of recordOwners(annotated)) {
     if (types.isProxy(owner)) return annotated[key];
     const property = Object.getOwnPropertyDescriptor(owner, key);
@@ -272,92 +286,20 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     if ('value' in property) return annotated[key];
     break;
   }
-  const mode = stageInfoMode(source);
-  let exposed = false;
-  const readWithStage = () => {
-    if (mode === 'readonly') return source[key];
-    // A setter may store stage metadata in a backing field. Temporarily
-    // expose the copied data changes to getters that need the real receiver.
-    const restore: (() => void)[] = [];
-    function expose(target: object, copy: object) {
-      // A setter can invalidate a cached decision by deleting its field.
-      // Include the original keys so a deletion is visible during the read.
-      const keys =
-        mode === 'setter'
-          ? new Set([...Reflect.ownKeys(target), ...Reflect.ownKeys(copy)])
-          : ['info'];
-      for (const field of keys) {
-        const next = Object.getOwnPropertyDescriptor(copy, field);
-        const slot = Object.getOwnPropertyDescriptor(target, field);
-        if (!next) {
-          if (
-            !slot?.configurable ||
-            !Object.isExtensible(target) ||
-            !Reflect.deleteProperty(target, field)
-          ) {
-            throw new TypeError('Cannot safely remove a cached guardrail field');
-          }
-          restore.push(() => Object.defineProperty(target, field, slot));
-          continue;
-        }
-        if (!('value' in next)) {
-          if (!slot || 'value' in slot || slot.get !== next.get || slot.set !== next.set) {
-            throw new TypeError('Cannot verify a changed guardrail accessor');
-          }
-          continue;
-        }
-        // The setter may save another reference to the original metadata.
-        // Keep existing aliases intact and expose newly assigned ones.
-        const alias = metadata && next.value === metadata.copy;
-        const value = alias ? metadata.original : next.value;
-        if (alias && Reflect.get(target, field) === value) continue;
-        if (slot && 'value' in slot && Object.is(slot.value, value)) continue;
-        if (slot ? !slot.writable : !Object.isExtensible(target)) {
-          throw new TypeError('Cannot expose staged guardrail metadata');
-        }
-        Object.defineProperty(
-          target,
-          field,
-          slot ? { value } : { ...next, value, configurable: true }
-        );
-        restore.push(() => {
-          if (slot) Object.defineProperty(target, field, slot);
-          else Reflect.deleteProperty(target, field);
-        });
-      }
-    }
+  if (stageInfoMode(source) === 'writable') {
+    const original = Object.getOwnPropertyDescriptor(source, 'info');
+    Object.defineProperty(
+      source,
+      'info',
+      original
+        ? { value: annotated.info }
+        : { value: annotated.info, writable: true, configurable: true, enumerable: true }
+    );
     try {
-      if (metadata) {
-        if (types.isProxy(metadata.original)) throw new TypeError('Cannot stage proxied metadata');
-        expose(metadata.original, metadata.copy);
-      }
-      expose(source, annotated);
-      if (mode === 'setter') {
-        const assigned = annotated.info;
-        const current = source.info;
-        if (
-          current !== assigned &&
-          !(metadata && assigned === metadata.copy && current === metadata.original)
-        ) {
-          throw new TypeError('Cannot confirm staged guardrail metadata');
-        }
-      }
-      exposed = true;
       return source[key];
     } finally {
-      for (const reset of restore.reverse()) reset();
-    }
-  };
-  // A copy can miss an allowlist entry or reject private fields. Prefer
-  // the original whenever it sees the setter's actual stage metadata.
-  if (mode !== 'readonly') {
-    try {
-      return readWithStage();
-    } catch (error) {
-      if (exposed || mode !== 'setter') throw error;
-      const positive = annotated[key] || source[key];
-      if (!positive) throw error;
-      return positive;
+      if (original) Object.defineProperty(source, 'info', original);
+      else Reflect.deleteProperty(source, 'info');
     }
   }
   // A read-only result did not previously accept the stage assignment.
@@ -414,136 +356,135 @@ export function snapshotStageResult(
   // Hidden and inherited diagnostics can have pre-stage values. Keep
   // those for the retained snapshot without feeding them into decisions.
   const decisionInfo = { ...annotatedInfo };
-  let result: GuardrailResult;
-  let metadata: MetadataCopy | undefined;
-  let decisionUnavailable = false;
   try {
-    const detached = mode === 'setter' ? detachInfoAliases(source, info) : undefined;
-    result = withGuardrailAnnotation(detached?.receiver ?? source, 'info', decisionInfo);
-    metadata = detached?.metadata;
+    if (mode === 'setter') return withStageSetter(source, info, decisionInfo, capture);
+    return capture(withGuardrailAnnotation(source, 'info', decisionInfo));
   } catch (error) {
-    // A setter (including private backing storage) can reject the copy.
-    // A setter can change the decision itself. Without it, even a readable
-    // false cannot rule out a tripwire for this stage.
-    decisionUnavailable = true;
+    // A failed setter or restoration can leave a readable but stale negative.
+    // Retain any known positive and masks, and never dispatch on that negative.
     recovered = true;
     metadataFailure ??= error instanceof Error ? error : new Error('Guardrail annotation failed');
-    result = withGuardrailFields(source, { info: decisionInfo });
+    return capture(withGuardrailFields(source, { info: decisionInfo }), true);
   }
 
-  // Read status and decision independently. A faulty getter must not discard
-  // a known failure or tripwire, or expose private diagnostics in the logs.
-  let executionFailed: boolean | undefined;
-  let originalException: Error | undefined;
-  let sanitize = false;
-  try {
-    executionFailed = readDecisionField(source, result, 'executionFailed', metadata);
-    if (executionFailed)
-      originalException = readDecisionField(source, result, 'originalException', metadata);
-  } catch (error) {
-    sanitize = true;
-    originalException = error instanceof Error ? error : new Error('Guardrail status unavailable');
-  }
-  let tripwireTriggered = false;
-  try {
-    tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered', metadata);
-  } catch (error) {
-    decisionUnavailable = true;
-    sanitize = true;
-    if (!executionFailed) {
+  function capture(result: GuardrailResult, decisionUnavailable = false): GuardrailResult {
+    // Read status and decision independently. A faulty getter must not discard
+    // a known failure or tripwire, or expose private diagnostics in the logs.
+    let executionFailed: boolean | undefined;
+    let originalException = decisionUnavailable ? metadataFailure : undefined;
+    let sanitize = false;
+    try {
+      executionFailed = readDecisionField(source, result, 'executionFailed');
+      if (executionFailed)
+        originalException = readDecisionField(source, result, 'originalException');
+    } catch (error) {
+      sanitize = true;
       originalException ??=
-        error instanceof Error ? error : new Error('Guardrail decision unavailable');
+        error instanceof Error ? error : new Error('Guardrail status unavailable');
     }
-  }
-  // A custom setter can produce its own metadata, including a replacement
-  // redaction. Use that record for both masking and serialization.
-  let effective = annotatedInfo;
-  let assigned = decisionInfo;
-  try {
-    assigned = result.info;
-    if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
-      effective = withGuardrailFields(assigned, readMetadata(assigned));
-      if (assigned === decisionInfo) {
-        // The setter kept the stage record. Restore only the diagnostics
-        // omitted by spread, giving the setter's own edits precedence.
-        const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(annotatedInfo);
-        for (const key of Reflect.ownKeys(hidden)) {
-          if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
-        }
-        effective = Object.create(Object.getPrototypeOf(annotatedInfo), {
-          ...hidden,
-          ...Object.getOwnPropertyDescriptors(effective),
-        });
+    let tripwireTriggered = false;
+    try {
+      tripwireTriggered = readDecisionField(source, result, 'tripwireTriggered');
+    } catch (error) {
+      decisionUnavailable = true;
+      sanitize = true;
+      if (!executionFailed) {
+        originalException ??=
+          error instanceof Error ? error : new Error('Guardrail decision unavailable');
       }
     }
-  } catch (error) {
-    sanitize = true;
-    originalException ??=
-      error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-  }
-  if (metadataFailure) {
-    sanitize = true;
-    if (!executionFailed) originalException ??= metadataFailure;
-  }
-  // Read-only records used to fail before dispatch. A custom check may
-  // provide only checked_text. Treat that as a mask with no literal spans.
-  if (
-    preflight &&
-    recovered &&
-    typeof effective.checked_text === 'string' &&
-    effective.detected_entities === undefined
-  ) {
-    effective = withGuardrailFields(effective, { detected_entities: {} });
-  }
-  // If another diagnostic failed, still mask successfully detected text
-  // in reporting mode. Keep those inputs out of serialized failures.
-  if (sanitize && preflight) {
-    stage = withGuardrailFields(stage, {
-      detected_entities: effective.detected_entities,
-      checked_text: effective.checked_text,
-    });
-  }
-  // A check's serializer can depend on an unreadable decision or metadata.
-  // Return just the SDK's failure fields in that case, keeping the cause private.
-  let snapshot: GuardrailResult;
-  if (sanitize) {
-    snapshot = { tripwireTriggered, executionFailed: true, info: stage };
-  } else {
-    const fields = readGuardrailFields(result, {
-      tripwireTriggered,
-      info: effective,
-      executionFailed,
-      originalException,
-    });
-    // Serializers can refer to the metadata through other properties.
-    // Preserve those aliases without retaining the check-owned record.
-    let previous: GuardrailResult['info'] | undefined;
-    for (const key of Reflect.ownKeys(fields)) {
-      if (assigned && fields[key] === assigned) fields[key] = effective;
-      else if (fields[key] === info) fields[key] = previous ??= withGuardrailFields(info, values);
+    // A custom setter can produce its own metadata, including a replacement
+    // redaction. Use that record for both masking and serialization.
+    let effective = annotatedInfo;
+    let assigned = decisionInfo;
+    try {
+      assigned = result.info;
+      if (assigned && (mode === 'setter' || assigned !== decisionInfo)) {
+        effective = withGuardrailFields(assigned, readMetadata(assigned));
+        if (assigned === decisionInfo) {
+          // The setter kept the stage record. Restore only the diagnostics
+          // omitted by spread, giving the setter's own edits precedence.
+          const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(annotatedInfo);
+          for (const key of Reflect.ownKeys(hidden)) {
+            if (hidden[key].enumerable) Reflect.deleteProperty(hidden, key);
+          }
+          effective = Object.create(Object.getPrototypeOf(annotatedInfo), {
+            ...hidden,
+            ...Object.getOwnPropertyDescriptors(effective),
+          });
+        }
+      }
+    } catch (error) {
+      sanitize = true;
+      originalException ??=
+        error instanceof Error ? error : new Error('Guardrail metadata unavailable');
     }
-    snapshot = withGuardrailFields(result, fields);
+    if (metadataFailure) {
+      sanitize = true;
+      if (!executionFailed) originalException ??= metadataFailure;
+    }
+    // Read-only records used to fail before dispatch. A custom check may
+    // provide only checked_text. Treat that as a mask with no literal spans.
+    if (
+      preflight &&
+      recovered &&
+      typeof effective.checked_text === 'string' &&
+      effective.detected_entities === undefined
+    ) {
+      effective = withGuardrailFields(effective, { detected_entities: {} });
+    }
+    // If another diagnostic failed, still mask successfully detected text
+    // in reporting mode. Keep those inputs out of serialized failures.
+    let failureInfo = stage;
+    if (sanitize && preflight) {
+      failureInfo = withGuardrailFields(stage, {
+        detected_entities: effective.detected_entities,
+        checked_text: effective.checked_text,
+      });
+    }
+    // A check's serializer can depend on an unreadable decision or metadata.
+    // Return just the SDK's failure fields in that case, keeping the cause private.
+    let snapshot: GuardrailResult;
+    if (sanitize) {
+      snapshot = { tripwireTriggered, executionFailed: true, info: failureInfo };
+    } else {
+      const fields = readGuardrailFields(result, {
+        tripwireTriggered,
+        info: effective,
+        executionFailed,
+        originalException,
+      });
+      // Serializers can refer to the metadata through other properties.
+      // Preserve those aliases without retaining the check-owned record.
+      let previous: GuardrailResult['info'] | undefined;
+      for (const key of Reflect.ownKeys(fields)) {
+        if (assigned && fields[key] === assigned) fields[key] = effective;
+        else if (fields[key] === info) fields[key] = previous ??= withGuardrailFields(info, values);
+      }
+      snapshot = withGuardrailFields(result, fields);
+    }
+    if (originalException && sanitize) {
+      Object.defineProperty(snapshot, 'originalException', {
+        value: originalException,
+        enumerable: false,
+      });
+    }
+    if (preflight) {
+      // A setter runs after the old spread. Its replacement masks were
+      // effective even when they were intentionally hidden from JSON.
+      const masks = recovered
+        ? []
+        : ['detected_entities', 'checked_text'].filter(
+            (key) =>
+              (mode === 'setter' &&
+                (assigned !== decisionInfo || effective[key] !== values[key])) ||
+              Object.prototype.propertyIsEnumerable.call(effective, key)
+          );
+      explicitMasks.set(snapshot.info, masks);
+    }
+    if (decisionUnavailable && !tripwireTriggered) unavailableDecisions.add(snapshot);
+    return snapshot;
   }
-  if (originalException && sanitize) {
-    Object.defineProperty(snapshot, 'originalException', {
-      value: originalException,
-      enumerable: false,
-    });
-  }
-  if (preflight) {
-    // A setter runs after the old spread. Its replacement masks were
-    // effective even when they were intentionally hidden from JSON.
-    const masks = recovered
-      ? []
-      : ['detected_entities', 'checked_text'].filter(
-          (key) =>
-            (mode === 'setter' && (assigned !== decisionInfo || effective[key] !== values[key])) ||
-            Object.prototype.propertyIsEnumerable.call(effective, key)
-        );
-    explicitMasks.set(snapshot.info, masks);
-  }
-  if (decisionUnavailable && !tripwireTriggered) unavailableDecisions.add(snapshot);
-  return snapshot;
 }
 
 /** Apply SDK annotations in order. A setter can initialize other fields

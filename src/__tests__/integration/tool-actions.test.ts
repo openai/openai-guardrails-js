@@ -167,7 +167,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
   async function expectInputStopped(
     result: GuardrailResult,
     strict: boolean,
-    expected: typeof TypeError | typeof GuardrailTripwireTriggered | string
+    allowNext?: () => void
   ) {
     const original = result.info;
     const name = 'Custom input decision';
@@ -179,16 +179,22 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
         { apiKey: 'test', fetch, maxRetries: 0 },
         strict
       );
-      const request =
+      const request = () =>
         api === 'chat'
           ? client.guardrails.chat.completions.create({
               model: 'fixture',
               messages: [{ role: 'user', content: goal }],
             })
           : client.guardrails.responses.create({ model: 'fixture', input: goal });
-      await expect(request).rejects.toThrow(expected);
+      await expect(request()).rejects.toThrow(GuardrailTripwireTriggered);
       expect(fetch).not.toHaveBeenCalled();
       expect(result.info).toBe(original);
+      if (allowNext) {
+        allowNext();
+        await request();
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(result.info).toBe(original);
+      }
     } finally {
       defaultSpecRegistry.remove(name);
     }
@@ -213,7 +219,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       }
       const result = new Result();
       const cache = Object.getOwnPropertyDescriptor(result, 'cached');
-      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      await expectInputStopped(result, strict);
       expect(Object.getOwnPropertyDescriptor(result, 'cached')).toEqual(cache);
       expect(result.details).toEqual({ flagged: true });
     }
@@ -240,7 +246,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
       blocked.add(result);
       Object.defineProperty(result, 'tripwireTriggered', { value: false, configurable: true });
       const cache = Object.getOwnPropertyDescriptor(result, 'tripwireTriggered');
-      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      await expectInputStopped(result, strict);
       expect(Object.getOwnPropertyDescriptor(result, 'tripwireTriggered')).toEqual(cache);
     }
   );
@@ -263,8 +269,76 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
         }
       }
       const result = new Result();
-      await expectInputStopped(result, strict, GuardrailTripwireTriggered);
+      await expectInputStopped(result, strict);
       expect(result).not.toHaveProperty('raw');
+    }
+  );
+
+  it.each([true, false])(
+    'runs the stage setter on the registered instance for blocked and safe requests (strict=%s)',
+    async (strict) => {
+      const blocked = new WeakSet<object>();
+      class Decision {
+        details: GuardrailResult['info'] = {};
+        tripwireTriggered = false;
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = next;
+          this.tripwireTriggered = blocked.has(this) && next.stage_name === 'input';
+        }
+      }
+      class Metadata {
+        details: GuardrailResult['info'] = {};
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.details = { ...next, flagged: blocked.has(this) && next.stage_name === 'input' };
+        }
+        get tripwireTriggered() {
+          return this.info.flagged === true;
+        }
+      }
+      for (const result of [new Decision(), new Metadata()]) {
+        blocked.add(result);
+        await expectInputStopped(result, strict, () => {
+          expect(result.tripwireTriggered).toBe(false);
+          blocked.delete(result);
+        });
+        expect(result.info).toEqual({});
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'keeps forwarding getters live when the setter deletes a cached decision (strict=%s)',
+    async (strict) => {
+      class Result {
+        metadata: GuardrailResult['info'] = { flagged: true };
+        cached?: boolean = false;
+        get details() {
+          return this.metadata;
+        }
+        get info() {
+          return this.details;
+        }
+        set info(next) {
+          this.metadata = next;
+          delete this.cached;
+        }
+        get tripwireTriggered() {
+          return this.cached ?? (this.info.stage_name === 'input' && this.info.flagged === true);
+        }
+      }
+      const result = new Result();
+      await expectInputStopped(result, strict, () => {
+        expect(result.cached).toBe(false);
+        result.metadata.flagged = false;
+      });
+      expect(result.cached).toBe(false);
+      expect(result.metadata).toEqual({ flagged: false });
     }
   );
 
@@ -285,11 +359,7 @@ describe.each(['chat', 'responses'] as const)('%s tool actions', (api) => {
         }
       }
       const result = new Result();
-      await expectInputStopped(
-        result,
-        strict,
-        strict ? TypeError : 'Guardrail decision unavailable'
-      );
+      await expectInputStopped(result, strict);
       expect(result.info).toEqual({});
     }
   );
