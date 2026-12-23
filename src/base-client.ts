@@ -290,7 +290,7 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
-      const masks = keys.concat(extraKeys).some((entity) => entity.includes(' '))
+      const masks = keys.concat(extraKeys).some((entity) => normalizePii(entity).includes(' '))
         ? maskPiiParts(
             currentContent
               .filter(ContentUtils.isText)
@@ -779,6 +779,52 @@ export async function prepareRequest(
     });
   }
 
+  // Verify partial redactions using the same representation that will be sent.
+  function maskMessage(message: Message, text: string, results: GuardrailResult[]): Message {
+    let recovered = false;
+    let textOnly = false;
+    for (const { info } of results) {
+      if (!info?.detected_entities || typeof info.detected_entities !== 'object') continue;
+      const literals = hasLiteralMasks(info.detected_entities);
+      const edited = typeof info.checked_text === 'string' && info.checked_text !== text;
+      textOnly ||= edited && !literals;
+      recovered ||=
+        ((edited || literals) && !isExplicitMask(info, 'detected_entities')) ||
+        (edited && !isExplicitMask(info, 'checked_text'));
+    }
+    if (recovered && textOnly) {
+      // Only this turn owns the checked text. Preserve the whitespace
+      // trimmed by extractTextFromMessage and never replay it on other turns.
+      const replace = (content: string) =>
+        client.applyPreflightModifications(
+          content,
+          results.map((result) => maskForMessage(result, text, content))
+        ) as string;
+      if (typeof message.content === 'string') {
+        return { ...message, content: replace(message.content) };
+      } else if (Array.isArray(message.content)) {
+        // A text-only replacement has no offsets to place it across
+        // multiple parts. Keep this request from sending the original.
+        if (message.content.filter(ContentUtils.isText).length !== 1) {
+          throw new GuardrailExecutionError(
+            'Cannot apply a text-only mask across multiple text parts'
+          );
+        }
+        return {
+          ...message,
+          content: message.content.map((part) =>
+            ContentUtils.isText(part)
+              ? { ...part, text: replace((part as TextContentPart).text) }
+              : part
+          ),
+        };
+      }
+      return message;
+    }
+    const modified = client.applyPreflightModifications([message], results) as Message[];
+    return modified[0];
+  }
+
   const preflightHistory = history();
   const preflightResults: GuardrailResult[] = [];
   for (const { text, index } of turns) {
@@ -790,13 +836,20 @@ export async function prepareRequest(
     preflightResults.push(...results);
     for (const result of results) {
       const maskFailure = preflightMaskFailures.get(result);
-      if (
-        maskFailure === 'unverified' ||
-        (maskFailure === 'partial' && client.applyPreflightModifications(text, [result]) === text)
-      ) {
-        throw new GuardrailExecutionError(
-          'Cannot verify preflight replacement for the current input'
-        );
+      if (maskFailure) {
+        let masked = text;
+        if (maskFailure === 'partial') {
+          if (typeof data === 'string') {
+            masked = client.applyPreflightModifications(data, [result]) as string;
+          } else if (index >= 0) {
+            masked = ContentUtils.extractTextFromMessage(maskMessage(data[index], text, [result]));
+          }
+        }
+        if (masked === text) {
+          throw new GuardrailExecutionError(
+            'Cannot verify preflight replacement for the current input'
+          );
+        }
       }
       if (
         text &&
@@ -811,49 +864,7 @@ export async function prepareRequest(
     if (typeof data === 'string') {
       data = client.applyPreflightModifications(data, results) as string;
     } else if (index >= 0) {
-      const message = data[index];
-      let recovered = false;
-      let textOnly = false;
-      for (const { info } of results) {
-        if (!info?.detected_entities || typeof info.detected_entities !== 'object') continue;
-        const literals = hasLiteralMasks(info.detected_entities);
-        const edited = typeof info.checked_text === 'string' && info.checked_text !== text;
-        textOnly ||= edited && !literals;
-        recovered ||=
-          ((edited || literals) && !isExplicitMask(info, 'detected_entities')) ||
-          (edited && !isExplicitMask(info, 'checked_text'));
-      }
-      if (recovered && textOnly) {
-        // Only this turn owns the checked text. Preserve the whitespace
-        // trimmed by extractTextFromMessage and never replay it on other turns.
-        const replace = (content: string) =>
-          client.applyPreflightModifications(
-            content,
-            results.map((result) => maskForMessage(result, text, content))
-          ) as string;
-        if (typeof message.content === 'string') {
-          data[index] = { ...message, content: replace(message.content) };
-        } else if (Array.isArray(message.content)) {
-          // A text-only replacement has no offsets to place it across
-          // multiple parts. Keep this request from sending the original.
-          if (message.content.filter(ContentUtils.isText).length !== 1) {
-            throw new GuardrailExecutionError(
-              'Cannot apply a text-only mask across multiple text parts'
-            );
-          }
-          data[index] = {
-            ...message,
-            content: message.content.map((part) =>
-              ContentUtils.isText(part)
-                ? { ...part, text: replace((part as TextContentPart).text) }
-                : part
-            ),
-          };
-        }
-      } else {
-        const modified = client.applyPreflightModifications([message], results) as Message[];
-        data[index] = modified[0];
-      }
+      data[index] = maskMessage(data[index], text, results);
     }
 
     // The client also masks repeated literals outside their original

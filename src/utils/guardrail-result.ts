@@ -536,6 +536,16 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
           const diagnostics = withGuardrailFields(info, values, stage, true);
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
+            // Dropping an own mask can expose an older prototype value.
+            // Only the actual post-setter record may supply these fields.
+            if (
+              preflight &&
+              mode === 'setter' &&
+              (key === 'checked_text' || key === 'detected_entities')
+            ) {
+              hidden[key] = { value: undefined, configurable: true, writable: true };
+              continue;
+            }
             // A setter can also delete or hide a previously public field.
             // Never restore the value that was present before that edit.
             if (hidden[key].enumerable || Object.getOwnPropertyDescriptor(spread, key))
@@ -628,7 +638,8 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         : ['detected_entities', 'checked_text'].filter(
             (key) =>
               (mode === 'setter' &&
-                (assigned !== decisionInfo || effective[key] !== values[key])) ||
+                (assigned !== decisionInfo ||
+                  (key in assigned && effective[key] !== values[key]))) ||
               Object.prototype.propertyIsEnumerable.call(effective, key)
           );
       explicitMasks.set(snapshot.info, masks);

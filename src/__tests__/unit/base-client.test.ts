@@ -1622,6 +1622,94 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each(['checked_text', 'detected_entities'])(
+      'keeps a deleted %s mask from exposing a previous prototype value',
+      async (key) => {
+        const previous = { checked_text: 'previous <ID>', detected_entities: { ID: ['public'] } };
+        const result = {
+          tripwireTriggered: false,
+          details: Object.assign(Object.create(previous), {
+            checked_text: 'fresh <ID>',
+            detected_entities: {},
+          }) as GuardrailResult['info'],
+          get info() {
+            return this.details;
+          },
+          set info(next) {
+            delete next[key];
+            this.details = next;
+          },
+        };
+        const guard = createGuardrail(
+          'Custom',
+          () => result
+        ) as StageGuardrails['pre_flight'][number];
+        client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+        const request = await prepareRequest(client, 'public', false, undefined);
+        expect(request.data).toBe('public');
+        expect(request.preflightResults[0].info[key]).toBeUndefined();
+      }
+    );
+
+    it.each(['text', 'input_text'] as const)(
+      'applies normalized multi-word masks across %s parts',
+      async (type) => {
+        const guard = createGuardrail('Custom', () =>
+          Object.freeze({
+            tripwireTriggered: false,
+            info: { detected_entities: { NAME: ['Jane\u00a0Doe'] }, checked_text: '<NAME>' },
+          })
+        ) as StageGuardrails['pre_flight'][number];
+        client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+        const input: Message[] = [
+          {
+            role: 'user',
+            content: [
+              { type, text: 'Jane' },
+              { type, text: 'Doe' },
+            ],
+          },
+        ];
+        const request = await prepareRequest(client, input, false, undefined);
+        expect(request.data).toEqual([
+          {
+            role: 'user',
+            content: [
+              { type, text: '<NAME>' },
+              { type, text: '<NAME>' },
+            ],
+          },
+        ]);
+      }
+    );
+
+    it('checks partial masks on the actual outgoing message', async () => {
+      const makeResult = () => ({
+        tripwireTriggered: false,
+        details: {} as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          this.details = {
+            ...next,
+            detected_entities: {},
+            checked_text: '<ID>',
+            get guardrail_name(): string {
+              throw new Error('unavailable');
+            },
+          };
+        },
+      });
+      const guard = createGuardrail('Custom', makeResult) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      client.raiseGuardrailErrors = false;
+      expect((await prepareRequest(client, 'private', true, undefined)).data).toBe('<ID>');
+      await expect(
+        prepareRequest(client, [{ role: 'user', content: 'private' }], true, undefined)
+      ).rejects.toThrow('Cannot verify preflight replacement');
+    });
+
     it.each(['assign', 'read', 'spread', 'hidden'])(
       'never sends a previous replacement after a failed preflight %s',
       async (kind) => {
