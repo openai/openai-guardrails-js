@@ -108,7 +108,7 @@ describe.each(['chat', 'responses'] as const)('%s PII transmission', (api) => {
       { type, text: '<EMAIL_ADDRESS>' },
       { type, text: '<EMAIL_ADDRESS>!  ' },
     ]);
-    expect(content[0].text).toBe('  📬: Zm9vQGV4');
+    expect(content[0]).toMatchObject({ text: '  📬: Zm9vQGV4' });
   });
 
   const ssns = ['123-45-6789 ', ' 111-22-3333', '444-55-6666 '].map((value) =>
@@ -1290,7 +1290,10 @@ it('resolves a chain of displaced email suffixes without full-message replays', 
   const bytes = vi.spyOn(globalThis, 'Uint8Array');
   const words = vi.spyOn(globalThis, 'Uint32Array');
   const output = client.applyPreflightModifications(text, [result]);
-  const full = [...bytes.mock.calls, ...words.mock.calls].filter(([size]) => size === text.length);
+  const full = [...bytes.mock.calls, ...words.mock.calls].filter(
+    // The typed array constructor has multiple overloads. Match only length arguments.
+    (args: readonly unknown[]) => args[0] === text.length
+  );
   bytes.mockRestore();
   words.mockRestore();
   expect(full.length).toBeLessThanOrEqual(3);
