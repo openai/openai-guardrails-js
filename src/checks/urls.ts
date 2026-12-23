@@ -592,7 +592,10 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   let queryEnd = 0;
   // A raw '>' also closes an autolink. The opening '<' inside a
   // mail field is always encoded, so look for its encoded closing pair.
-  const mailEnd = /[\s"]|(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/gi;
+  // A new mailto starts its own query. Neither the wrapper search
+  // nor the following field scan may claim the next mail link.
+  const mailEnd = /([\s"]|mailto:)|(?:%[\da-f]{2}|[)'\]}`])(?=[>&]|%(?:20|0[9a-d]))/gi;
+  const segmentBreak = /[\s<>"]|mailto:/gi;
   // Each wrapper type scans forward independently so an unmatched
   // delimiter in the path cannot end a differently quoted destination.
   const mailEnds = new Map<string, RegExpExecArray | null>();
@@ -619,12 +622,12 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
               nextMailEnd = mailEnd.exec(text);
             } while (
               nextMailEnd &&
-              !/[\s"]/.test(nextMailEnd[0]) &&
+              !nextMailEnd[1] &&
               ![close, encoded].includes(nextMailEnd[0].toLowerCase())
             );
             mailEnds.set(close, nextMailEnd);
           }
-          if (nextMailEnd && !/[\s"]/.test(nextMailEnd[0])) {
+          if (nextMailEnd && !nextMailEnd[1]) {
             end = nextMailEnd.index + nextMailEnd[0].length;
           }
         }
@@ -632,8 +635,8 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       // The original query scan stopped at an internal angle. Keep any
       // subsequent encoded link separators visible to both URL scans.
       if (end > queryEnd && (text[end] === '%' || /^&[^&=?#\s<>"]+=/.test(text.slice(end)))) {
-        let stop = end;
-        while (stop < text.length && !/[\s<>"]/.test(text[stop])) stop++;
+        segmentBreak.lastIndex = end;
+        const stop = segmentBreak.exec(text)?.index ?? text.length;
         segment = text.slice(end, stop);
         wrapper = recordMailLinks(end, segment);
         queryEnd = stop;

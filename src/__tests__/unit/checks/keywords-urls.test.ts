@@ -2093,6 +2093,22 @@ describe('urls guardrail', () => {
     }
   );
 
+  it('checks each mail query independently after a punctuated quoted link', async () => {
+    const config = UrlsConfig.parse({
+      allowed_schemes: ['mailto', 'https'],
+      url_allow_list: ['example.test/docs'],
+    });
+    const allowed = 'https://example.test/docs/file';
+    const blocked = 'https://evil.test';
+    const first = `<mailto:?body=See%20%22${allowed}%22.>`;
+    const second = (target: string) => `<mailto:?subject=See%20%22${allowed}%22&body=${target}>`;
+    for (const prefix of ['', first, first.repeat(3)]) {
+      const rejected = await urls({}, prefix + second(blocked), config);
+      expect(rejected.info.blocked).toEqual([blocked]);
+      expect((await urls({}, prefix + second(allowed), config)).tripwireTriggered).toBe(false);
+    }
+  });
+
   it('keeps the full and individual paths across wrapped mail links', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['mailto', 'https'],
