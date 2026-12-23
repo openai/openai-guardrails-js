@@ -988,14 +988,22 @@ describe('urls guardrail', () => {
           expect(result.info.blocked).toContain(link);
         }
       }
+      for (const suffix of ['x</a><b>/../../../private', 'x</b></../../../private']) {
+        const target = `${host}/docs/${suffix}`;
+        for (const message of [target, JSON.stringify({ title: '<a>', url: target })]) {
+          expect((await urls({}, message, config)).info.blocked).toContain(target);
+        }
+      }
       const link = `${host}/docs/file<part`;
       expect((await urls({}, link, config)).tripwireTriggered).toBe(false);
       for (const text of [
         `<${host}/docs>`,
         `<p>${host}/docs</p>`,
         `<p>${host}/docs</p><p>Details</p>`,
+        `<p>${host}/docs<br>Details</p>`,
         `<a href=${host}/docs>Open here</a>`,
-        `<a href=${host}/docs>open</a>`,
+        `<a href=${host}/docs>open</a>.`,
+        `<a href=${host}/docs><span>Open</span></a>`,
       ]) {
         expect((await urls({}, text, config)).tripwireTriggered).toBe(false);
       }

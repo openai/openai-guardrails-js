@@ -194,10 +194,32 @@ function quotedAttributeEnd(text: string, start: number): number | undefined {
   return closing < 0 ? undefined : closing;
 }
 
+// Track tag boundaries once for all three scans. Treat a tag as a
+// delimiter for preceding link text only when we saw surrounding markup.
+// A JSON field can contain tag-like text inside an uninterrupted URL.
+function htmlBoundaries(text: string) {
+  const boundaries = new Map<number, number>();
+  let previous: number | undefined;
+  for (const match of text.matchAll(/<\/?[a-z][\w:-]*(?=[\s/>])[^<>]*>/gi)) {
+    if (previous !== undefined && !text.slice(previous, match.index).includes('"')) {
+      boundaries.set(match.index, previous);
+    }
+    previous = match.index + match[0].length - 1;
+    boundaries.set(previous, match.index);
+  }
+  return boundaries;
+}
+
 // Angle brackets delimit links in prose but are also legal input to the
 // WHATWG path parser. Check the uninterrupted path as well. Only call this
 // under the same overlap budget as other full-token interpretations.
-function anglePathEnd(text: string, start: number, host: number, end: number): number {
+function anglePathEnd(
+  text: string,
+  start: number,
+  host: number,
+  end: number,
+  boundaries: Map<number, number>
+): number {
   if (text[end] !== '<' && text[end] !== '>') return end;
   if (!/[\\/]/.test(text.slice(host, end))) return end;
   // A closing angle wrapper and the start of another Markdown label
@@ -207,17 +229,15 @@ function anglePathEnd(text: string, start: number, host: number, end: number): n
     (text[start - 1] === '<' || (text.slice(start - 2, start) === '](' && text[end + 1] === '['))
   )
     return end;
-  // A closing HTML tag can be followed by another element. Recognize it
-  // before scanning the rest of a long document without whitespace.
-  if (/^<\/[a-z][\w:-]*>(?=<|\s|$)/i.test(text.slice(end))) return end;
-  let next = end + 1;
-  while (next < text.length && !/[\s"]/.test(text[next])) next++;
-  // Keep the label outside an unquoted attribute.
+  const opening = boundaries.get(end);
   if (
-    text[precedingNonSpace(text, start)] === '=' &&
-    /^>[^<>\\/]*(?:<\/[a-z][\w:-]*>)?$/i.test(text.slice(end, next))
+    opening !== undefined &&
+    opening < start &&
+    (text[end] === '<' || text[precedingNonSpace(text, start)] === '=')
   )
     return end;
+  let next = end + 1;
+  while (next < text.length && !/[\s"]/.test(text[next])) next++;
   return next;
 }
 
@@ -328,6 +348,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   const containedNames = new Set<number>();
   const images = imageCandidateEnds(text);
   const markdownEnds = markdownDestinationEnds(text);
+  const boundaries = htmlBoundaries(text);
 
   // Match explicit and scheme-relative URLs before scanning bare hosts.
   // Keep bracketed IPv6 and backslashes for WHATWG parsing. Hostless
@@ -523,7 +544,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         destinationEnd === undefined &&
         markdownEnd === undefined &&
         !HOSTLESS_SCHEMES.has(prefix.slice(0, -1).toLowerCase())
-          ? anglePathEnd(text, start, end, tokenEnd)
+          ? anglePathEnd(text, start, end, tokenEnd, boundaries)
           : tokenEnd;
       if (continued > tokenEnd) detectedUrls.push(text.slice(start, tokenEnd));
       reportEnd = Math.max(continued, destinationEnd ?? 0, markdownEnd ?? 0);
@@ -743,7 +764,7 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
         const reportEnd = Math.max(extendedPath?.end ?? 0, candidate.index + match.length);
         const continued =
           checkFull && destinationEnd === undefined
-            ? anglePathEnd(text, candidate.index, hostEnd, extendedPath?.end ?? end)
+            ? anglePathEnd(text, candidate.index, hostEnd, extendedPath?.end ?? end, boundaries)
             : reportEnd;
         if (continued > reportEnd) {
           const full = text.slice(candidate.index, continued);
