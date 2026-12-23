@@ -227,15 +227,14 @@ function htmlBoundaries(text: string) {
     if (!pending.length) return;
     const next = text.slice(afterTag, until);
     const separator = /[\s"\\/]/.exec(next);
+    const link = next.replace(/^[<('[{`]+/, '');
     if (!separator && until < text.length) return;
     if (
       !separator ||
       !/[\\/]/.test(separator[0]) ||
       (structured && separator[0] === '\\' && /^[nrtf"]/.test(next.slice(separator.index + 1))) ||
-      MAIL_PREFIX_RE.test(next) ||
-      BARE_HOST_RE.test(next) ||
-      (next.startsWith('<') &&
-        (MAIL_PREFIX_RE.test(next.slice(1)) || BARE_HOST_RE.test(next.slice(1))))
+      MAIL_PREFIX_RE.test(link) ||
+      BARE_HOST_RE.test(link)
     ) {
       finishStandalone();
     } else {
@@ -483,16 +482,26 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
   function mailTarget(start: number, value: string) {
     const opening = mailOpeners.get(start);
     if (!opening) return value;
-    let end = value.length;
-    // A closing bracket before a field can also belong to the URL.
-    // Check that field's destination without shortening the combined path.
-    const wrapper = MAIL_QUOTES[opening.trimStart()[0]];
-    if (wrapper) {
-      const field = value.indexOf(`${wrapper}&`);
-      if (field !== -1 && /^&[^&=?#\s<>"]+=/.test(value.slice(field + 1))) {
-        detectedUrls.push(value.slice(0, field));
+    // Keep the combined token, but also check the matching wrapper
+    // before a new mail field or encoded whitespace followed by prose.
+    const close = MAIL_QUOTES[opening.trimStart()[0]];
+    if (close) {
+      const encoded = `%${close.charCodeAt(0).toString(16)}`;
+      for (const match of value.matchAll(
+        /(?:%[\da-f]{2}|[)'\]}>`])(?=&[^&=?#\s<>"]+=|%(?:20|0[9a-d]))/gi
+      )) {
+        if (match[0] === close || match[0].toLowerCase() === encoded) {
+          detectedUrls.push(
+            unwrapMailTarget(start, value.slice(0, match.index + match[0].length), opening)
+          );
+          break;
+        }
       }
     }
+    return unwrapMailTarget(start, value, opening);
+  }
+  function unwrapMailTarget(start: number, value: string, opening: string) {
+    let end = value.length;
     let outside = text[start + end];
     // A mail autolink's closing bracket cannot close an encoded inner wrapper.
     if (outside === '>' && boundaries.get(start + end) === -1) outside = '';
@@ -600,7 +609,9 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
       if (!next) return;
       from = queryStart + next.index;
     }
-    mailFields.push({ queryStart, start: from, end: queryEnd });
+    // Only the original segment was parsed for mail fields. Later links
+    // still need ordinary URL scanning through ambiguous ampersands.
+    mailFields.push({ queryStart, start: from, end: body.tokenEnd });
   }
   // Each ordered pass through the text advances its own cursor.
   function mailCursor() {

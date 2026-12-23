@@ -1086,6 +1086,8 @@ describe('urls guardrail', () => {
         `${host}/docs<br>Details`,
         `Read ${host}/docs<br />Next`,
         `${host}/docs<br><${host}/docs>`,
+        `${host}/docs<br>(https://example.test/docs)`,
+        `${host}/docs<!--note-->(https://example.test/docs)`,
         `${host}/docs<!--note--><${host}/docs>`,
         JSON.stringify({ body: `${host}/docs<br>\nDetails` }),
         JSON.stringify({ body: `${host}/docs<!--note-->"Details"` }),
@@ -2022,6 +2024,7 @@ describe('urls guardrail', () => {
             '&subject=Hi',
             '%20https://example.test/docs/file',
             '%20example.test/docs/file',
+            '%20Thanks',
           ]) {
             const field = mail(continued) + suffix;
             for (const input of [field, `<${field}>`]) {
@@ -2045,6 +2048,8 @@ describe('urls guardrail', () => {
       expect((await urls({}, `${first}https://other.test>`, config)).info.blocked).toContain(
         'https://other.test'
       );
+      const second = `${allowed}/file&b/../../private`;
+      expect((await urls({}, `${first}(${second})>`, config)).info.blocked).toContain(second);
       const last = `${allowed}/x>y/../..`;
       expect((await urls({}, `${first}%22${last}%22>`, config)).info.blocked).toContain(last);
       const suffix = `mailto:user@example.test?body=See%20%22${blocked}%22>suffix`;
