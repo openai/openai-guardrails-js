@@ -257,9 +257,9 @@ it('retains scores and redactions from a proxy shared across sequential samples'
   expect(second.details.Jailbreak).toHaveProperty('confidence', 0.1);
 });
 
-it.each([false, true])(
-  'captures diagnostic text with its trigger role (proxy=%s)',
-  async (proxy) => {
+it.each(['plain', 'proxy', 'inherited'])(
+  'captures %s diagnostic text with its trigger role',
+  async (kind) => {
     const engine = new AsyncRunEngine([createGuardrail('Jailbreak', true)], true);
     let payload = '';
     const shared = {
@@ -272,7 +272,12 @@ it.each([false, true])(
         return this.trigger_role === 'user' ? this.input_text : '<hidden>';
       },
     };
-    const info = proxy ? new Proxy(shared, {}) : shared;
+    const info =
+      kind === 'proxy'
+        ? new Proxy(shared, {})
+        : kind === 'inherited'
+          ? Object.create(shared)
+          : shared;
     guardrailRun.mockImplementation((_ctx, input) => {
       payload = String(input);
       info.trigger_role = payload === 'public' ? 'user' : 'assistant';

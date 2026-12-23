@@ -9,60 +9,108 @@ export function isExplicitMask(info: object, key: 'detected_entities' | 'checked
   return explicitMasks.get(info)?.includes(key) ?? true;
 }
 
+// A forwarding proxy can expose a class setter on its prototype. A proxy
+// that denies reflection can still provide a readable decision.
+function* recordOwners(source: object): Generator<object> {
+  const seen = new Set<object>();
+  let owner: object | null = source;
+  while (owner && owner !== Object.prototype && !seen.has(owner)) {
+    seen.add(owner);
+    yield owner;
+    try {
+      owner = Object.getPrototypeOf(owner);
+    } catch {
+      return;
+    }
+  }
+}
+
 // A frozen result or a getter-only info field used to reject the stage
 // assignment. Its masks should never displace a working check's redaction.
-function acceptsStageInfo(source: GuardrailResult): boolean {
-  for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
-    if (types.isProxy(owner)) {
-      try {
-        const field = Object.getOwnPropertyDescriptor(owner, 'info');
-        return !field || ('value' in field ? !!field.writable : !!field.set);
-      } catch {
-        return true;
-      }
+function stageInfoMode(source: GuardrailResult): 'setter' | 'readonly' | 'writable' {
+  for (const owner of recordOwners(source)) {
+    let field: PropertyDescriptor | undefined;
+    try {
+      field = Object.getOwnPropertyDescriptor(owner, 'info');
+    } catch {
+      return 'writable';
     }
-    const field = Object.getOwnPropertyDescriptor(owner, 'info');
     if (!field) continue;
-    if (!('value' in field)) return field.set !== undefined;
-    return !!field.writable && (owner === source || Object.isExtensible(source));
+    if (!('value' in field)) return field.set ? 'setter' : 'readonly';
+    return field.writable && (owner === source || Object.isExtensible(source))
+      ? 'writable'
+      : 'readonly';
   }
-  return Object.isExtensible(source);
+  return types.isProxy(source) || Object.isExtensible(source) ? 'writable' : 'readonly';
 }
 
 // Select the serializer now, but only invoke it when the caller serializes
 // the result. Never fall back to raw data if a custom selector fails.
-function readGuardrailSerializer(source: object): unknown {
+function readGuardrailSerializer(source: object, receiver: object): unknown {
   try {
-    return Reflect.get(source, 'toJSON');
+    return Reflect.get(source, 'toJSON', receiver);
   } catch {
     return () => undefined;
   }
 }
 
-// Capture the rest of the record on the annotated receiver. Otherwise a
-// serializer can pair a retained decision with text from a later call.
+// Include hidden own fields, symbol keys and computed diagnostics on classes.
+// Their visibility in JSON is separate from a serializer's ability to read them.
+function diagnosticKeys(source: object): Set<string | symbol> {
+  const keys = new Set(Reflect.ownKeys(source));
+  for (const owner of recordOwners(source)) {
+    if (owner === source) continue;
+    if (types.isProxy(owner)) break;
+    for (const key of Reflect.ownKeys(owner)) {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+      if (
+        descriptor?.get ||
+        (descriptor && 'value' in descriptor && typeof descriptor.value !== 'function')
+      )
+        keys.add(key);
+    }
+  }
+  if (types.isProxy(source)) {
+    for (const key of ['input_text', 'checked_text', 'detected_entities', 'token_usage'])
+      keys.add(key);
+  }
+  keys.add('toJSON');
+  return keys;
+}
+
+// Snapshot diagnostics on the same receiver as the decision. A serializer
+// must not pair a retained decision with text from a later call.
+function readGuardrailFields(
+  source: object,
+  fields: Record<PropertyKey, unknown>,
+  onError?: (error: unknown, key?: string | symbol) => void
+): Record<PropertyKey, unknown> {
+  const values: Record<PropertyKey, unknown> = Object.assign(Object.create(null), fields);
+  try {
+    for (const key of diagnosticKeys(source)) {
+      if (key in values) continue;
+      try {
+        values[key] = Reflect.get(source, key);
+      } catch (error) {
+        // An unreadable diagnostic must neither erase the decision nor
+        // allow a serializer to run without its redaction context.
+        onError?.(error, key);
+        values[key] = key === 'detected_entities' ? {} : undefined;
+        values.toJSON = () => undefined;
+      }
+    }
+  } catch (error) {
+    onError?.(error);
+    values.toJSON = () => undefined;
+  }
+  return values;
+}
+
 export function snapshotGuardrailFields<T extends object>(
   source: T,
   fields: Record<PropertyKey, unknown>
 ): T {
-  const values: Record<PropertyKey, unknown> = Object.assign(Object.create(null), fields);
-  values.toJSON = readGuardrailSerializer(source);
-  try {
-    for (const key of Reflect.ownKeys(source)) {
-      if (key in values) continue;
-      try {
-        values[key] = Reflect.get(source, key);
-      } catch {
-        // An unreadable diagnostic must neither erase the decision nor
-        // allow a serializer to run without its redaction context.
-        values[key] = undefined;
-        values.toJSON = () => undefined;
-      }
-    }
-  } catch {
-    values.toJSON = () => undefined;
-  }
-  return withGuardrailFields(source, values);
+  return withGuardrailFields(source, readGuardrailFields(source, fields));
 }
 
 // Setters and serializers may read the same metadata through a second name.
@@ -97,43 +145,23 @@ export function snapshotStageResult(
   if (!source || typeof source !== 'object') {
     throw new TypeError('Invalid guardrail result');
   }
-  // Preserve the old spread's one-time reads, plus preflight masks exposed
-  // by a prototype. Never let a diagnostic erase a field's decision.
   const info = source.info ?? {};
-  // Object spread includes enumerable symbols, which serializers can use
-  // to decide what to redact.
-  const visible = Reflect.ownKeys(info).filter(
-    (key) => Object.getOwnPropertyDescriptor(info, key)?.enumerable
-  );
-  const keys = new Set(visible);
-  if (stage.stage_name === 'pre_flight') {
-    keys.add('checked_text');
-    keys.add('detected_entities');
-  }
-  const values: Record<PropertyKey, unknown> = Object.create(null);
-  if (!keys.has('toJSON')) values.toJSON = readGuardrailSerializer(info);
-  if (!keys.has('token_usage')) {
-    // Capture optional inherited usage once. Unavailable hidden diagnostics
-    // were omitted by the old spread and must not turn a check into a failure.
-    try {
-      values.token_usage = info.token_usage;
-    } catch {
-      values.token_usage = undefined;
-    }
-  }
+  const mode = stageInfoMode(source);
   let metadataFailure: Error | undefined;
   let visibleReadFailed = false;
-  for (const key of keys) {
-    try {
-      values[key] = Reflect.get(info, key);
-    } catch (error) {
-      if (visible.includes(key)) visibleReadFailed = true;
-      metadataFailure ??=
-        error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-      if (key === 'toJSON') values[key] = () => undefined;
-      else values[key] = key === 'detected_entities' ? {} : undefined;
-    }
-  }
+  const preflight = stage.stage_name === 'pre_flight';
+  const readMetadata = (record: GuardrailResult['info']) =>
+    readGuardrailFields(record, {}, (error, key) => {
+      // The stage spread read enumerable fields. Hidden diagnostics are
+      // optional, except for masks that determine what leaves the client.
+      const visible = key === undefined || Object.prototype.propertyIsEnumerable.call(record, key);
+      if (visible && record === info) visibleReadFailed = true;
+      if (visible || (preflight && (key === 'checked_text' || key === 'detected_entities'))) {
+        metadataFailure ??=
+          error instanceof Error ? error : new Error('Guardrail metadata unavailable');
+      }
+    });
+  const values = readMetadata(info);
   const annotatedInfo = withGuardrailFields(info, values, stage);
   const result = withGuardrailAnnotation(
     detachInfoAliases(source, info, values),
@@ -145,7 +173,7 @@ export function snapshotStageResult(
   // a known failure or tripwire, or expose private diagnostics in the logs.
   let executionFailed: boolean | undefined;
   let originalException: Error | undefined;
-  let sanitize = !!metadataFailure;
+  let sanitize = false;
   try {
     executionFailed = result.executionFailed;
     if (executionFailed) originalException = result.originalException;
@@ -163,23 +191,26 @@ export function snapshotStageResult(
         error instanceof Error ? error : new Error('Guardrail decision unavailable');
     }
   }
-  if (!executionFailed) originalException ??= metadataFailure;
   // A custom setter can produce its own metadata, including a replacement
   // redaction. Use that record for both masking and serialization.
   let effective = annotatedInfo;
   try {
     const assigned = result.info;
-    if (assigned && assigned !== annotatedInfo) {
-      effective = snapshotGuardrailFields(assigned, {});
+    if (assigned && (mode === 'setter' || assigned !== annotatedInfo)) {
+      effective = withGuardrailFields(assigned, readMetadata(assigned));
     }
   } catch (error) {
     sanitize = true;
     originalException ??=
       error instanceof Error ? error : new Error('Guardrail metadata unavailable');
   }
+  if (metadataFailure) {
+    sanitize = true;
+    if (!executionFailed) originalException ??= metadataFailure;
+  }
   // If another diagnostic failed, still mask successfully detected text
   // in reporting mode. Keep those inputs out of serialized failures.
-  if (sanitize && stage.stage_name === 'pre_flight') {
+  if (sanitize && preflight) {
     stage = withGuardrailFields(stage, {
       detected_entities: effective.detected_entities,
       checked_text: effective.checked_text,
@@ -201,12 +232,16 @@ export function snapshotStageResult(
       enumerable: false,
     });
   }
-  if (stage.stage_name === 'pre_flight') {
+  if (preflight) {
+    // A setter runs after the old spread. Its replacement masks were
+    // effective even when they were intentionally hidden from JSON.
     const masks =
-      visibleReadFailed || !acceptsStageInfo(source)
+      visibleReadFailed || mode === 'readonly'
         ? []
-        : ['detected_entities', 'checked_text'].filter((key) =>
-            Object.prototype.propertyIsEnumerable.call(effective, key)
+        : ['detected_entities', 'checked_text'].filter(
+            (key) =>
+              (mode === 'setter' && effective[key] !== values[key]) ||
+              Object.prototype.propertyIsEnumerable.call(effective, key)
           );
     explicitMasks.set(snapshot.info, masks);
   }
@@ -221,7 +256,7 @@ export function withGuardrailAnnotation<T extends object>(
   value: unknown
 ): T {
   const optional = key === 'trigger_role' || key === 'trigger_message';
-  for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
+  for (const owner of recordOwners(source)) {
     if (types.isProxy(owner) && key !== 'info') {
       // Do not inject a raw message or an undeclared role into a proxy.
       if (key === 'trigger_message') return source;
@@ -238,7 +273,6 @@ export function withGuardrailAnnotation<T extends object>(
       if (!types.isProxy(owner)) throw error;
       break;
     }
-    if (!field && types.isProxy(owner)) break;
     if (!field) continue;
     if (field.set) {
       // A setter can update backing fields on an otherwise frozen record.
@@ -253,8 +287,8 @@ export function withGuardrailAnnotation<T extends object>(
       }
       const copy = Object.create(Object.getPrototypeOf(source), descriptors) as T;
       field.set.call(copy, value);
-      if (types.isProxy(source)) {
-        return withGuardrailFields(copy, { toJSON: readGuardrailSerializer(source) });
+      if (types.isProxy(source) && !Object.getOwnPropertyDescriptor(copy, 'toJSON')) {
+        return withGuardrailFields(copy, { toJSON: readGuardrailSerializer(source, copy) });
       }
       return copy;
     }
