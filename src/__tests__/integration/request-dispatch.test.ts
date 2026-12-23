@@ -82,7 +82,7 @@ describe.each([{ conversation: 'conv' }, { previous_response_id: 'prev' }])(
       async (text, block, encoded) => {
         const { client, fetch } = await setup(text, block, encoded);
         await expect(
-          client.responses.create({
+          client.guardrails.responses.create({
             model,
             ...source,
             input: 'current turn',
@@ -451,7 +451,10 @@ describe.each(['chat', 'responses'] as const)('%s guarded dispatch', (api) => {
 
   it.each([{ body: { input: 'unvalidated' } }, { fetchOptions: { body: 'unvalidated' } }])(
     'rejects options that would replace the validated request body',
-    async (options) => {
+    async (rawOptions) => {
+      // Exercise the runtime guard for JavaScript callers. SDK types already
+      // disallow replacing the body through fetchOptions.
+      const options = rawOptions as import('openai').OpenAI.RequestOptions;
       const fetch = vi.fn();
       const client = await GuardrailsOpenAI.create(
         { version: 1, input },
