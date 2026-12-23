@@ -3,8 +3,9 @@
  */
 
 import * as readline from 'node:readline';
-import type { OpenAI } from 'openai';
 import { GuardrailsOpenAI, GuardrailTripwireTriggered, totalGuardrailTokenUsage } from '../../src';
+
+type ChatMessage = { role: 'user' | 'assistant'; content: string };
 
 // Define your pipeline configuration for Gemma3
 const GEMMA3_PIPELINE_CONFIG = {
@@ -12,7 +13,7 @@ const GEMMA3_PIPELINE_CONFIG = {
   input: {
     version: 1,
     guardrails: [
-      { name: 'Moderation', config: { categories: ['hate', 'violence'] } },
+      // Ollama does not provide the OpenAI Moderation endpoint.
       {
         name: 'URL Filter',
         config: { url_allow_list: ['example.com', 'baz.com'] },
@@ -34,7 +35,7 @@ const GEMMA3_PIPELINE_CONFIG = {
 async function processInput(
   guardrailsClient: GuardrailsOpenAI,
   userInput: string,
-  conversation: OpenAI.Chat.Completions.ChatCompletionMessageParam[]
+  conversation: ChatMessage[]
 ): Promise<void> {
   try {
     // Pass user input inline WITHOUT mutating conversation history first
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
     apiKey: 'ollama',
   });
 
-  const conversation: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
+  const conversation: ChatMessage[] = [];
 
   try {
     while (true) {
@@ -97,7 +98,6 @@ async function main(): Promise<void> {
           const guardrailName = error.guardrailResult.info?.guardrail_name || 'unknown';
 
           console.log(`\n🛑 Guardrail '${guardrailName}' triggered in stage '${stageName}'!`);
-          console.log('Guardrail Result:', error.guardrailResult);
           // Guardrail blocked - conversation history unchanged
           continue;
         }

@@ -1,6 +1,6 @@
 # Quickstart: TypeScript
 
-Upgrading an existing application? See the [SDK migration guide](/sdk_migration/).
+Upgrading an existing application? See [changes since 0.3.0](/sdk_migration/#from-0-3-0) and the [SDK migration guide](/sdk_migration/).
 
 Get started with Guardrails TypeScript in minutes. Guardrails provides drop-in replacements for OpenAI clients that automatically validate inputs and outputs using configurable safety checks.
 
@@ -61,7 +61,7 @@ Pass the body in the first argument to `create`. Use request options for timeout
 
 Replace your OpenAI client with the Guardrails version (`GuardrailsOpenAI`):
 
-We support `chat.completions.create` and `responses.create`.
+The client guards `chat.completions.create` and `responses.create`. Use the `client.guardrails` namespace for TypeScript access to `guardrail_results` and `suppressTripwire`. Other SDK methods have no automatic checks.
 
 ```typescript
 import { GuardrailsOpenAI, GuardrailTripwireTriggered } from '@openai/guardrails';
@@ -71,7 +71,7 @@ async function main() {
     const client = await GuardrailsOpenAI.create('./guardrails_config.json');
     
     try {
-        const response = await client.responses.create({
+        const response = await client.guardrails.responses.create({
             model: "gpt-6.3-astra",
             input: "Hello world"
         });
@@ -162,52 +162,52 @@ Setting `raiseGuardrailErrors` to `false` leaves tripwires active, including pos
 
 ## Agents SDK Integration
 
-For OpenAI Agents SDK users, we provide `GuardrailAgent` as a drop-in replacement:
+Install `@openai/agents@^0.17.2` alongside Guardrails. The [Agents SDK guide](/agents_sdk_integration/) covers the factory return type, tool checks and conversation history.
 
 ```typescript
 import { GuardrailAgent } from '@openai/guardrails';
-import { Runner } from '@openai/agents';
+import { type Agent, run } from '@openai/agents';
 
 // Create agent with guardrails automatically configured
-const agent = await GuardrailAgent.create(
+const agent = (await GuardrailAgent.create(
     './guardrails_config.json',
     "Customer support agent",
     "You are a customer support agent. You help customers with their questions."
-);
+)) as Agent;
 
-// Use exactly like a regular Agent
-const result = await Runner.run(agent, "Hello, can you help me?");
+const result = await run(agent, "Hello, can you help me?");
+console.log(result.finalOutput);
 ```
 
 `GuardrailAgent` automatically wires up your pipeline configuration to the agent's input and output guardrails, so you can focus on building your agent logic.
 
 ## Azure OpenAI
 
-Use the Azure-specific client:
+Set `AZURE_ENDPOINT`, `AZURE_API_KEY` and `AZURE_API_VERSION` in the process environment. Use an Azure deployment name for the request model and for any model-based checks.
 
 ```typescript
 import { GuardrailsAzureOpenAI } from '@openai/guardrails';
 
 const client = await GuardrailsAzureOpenAI.create(
-    './guardrails_config.json',
+    { input: { guardrails: [{ name: 'URL Filter', config: {} }] } },
     {
-        azure_endpoint: "https://your-resource.openai.azure.com/",
-        api_key: "your-azure-key",
-        api_version: "2025-01-01-preview"
+        endpoint: process.env.AZURE_ENDPOINT,
+        apiKey: process.env.AZURE_API_KEY,
+        apiVersion: process.env.AZURE_API_VERSION
     }
 );
 ```
 
 ## Third-Party Models
 
-Works with any OpenAI-compatible API:
+Choose checks supported by the configured endpoint. For example, use [URL Filter](/ref/checks/urls/) with Ollama. Moderation requires a provider with a compatible moderation endpoint.
 
 ```typescript
 import { GuardrailsOpenAI } from '@openai/guardrails';
 
 // Local Ollama model
 const client = await GuardrailsOpenAI.create(
-    './guardrails_config.json',
+    { input: { guardrails: [{ name: 'URL Filter', config: {} }] } },
     {
         baseURL: "http://127.0.0.1:11434/v1/",
         apiKey: "ollama"
@@ -247,9 +247,8 @@ The helper returns:
 
 `totalGuardrailTokenUsage` works across all client types and endpoints:
 
-- **OpenAI** - sync and async clients
-- **Azure OpenAI** - sync and async clients  
-- **Third-party providers** - any OpenAI-compatible API wrapper
+- **OpenAI and Azure OpenAI** through the Guardrails clients
+- **Third-party providers** that report compatible token usage
 - **Endpoints** - both `responses` and `chat.completions`
 - **Streaming** - capture from the final chunk
 
@@ -266,7 +265,7 @@ for await (const chunk of stream) {
 const streamingTokens = lastChunk ? totalGuardrailTokenUsage(lastChunk) : null;
 ```
 
-**Note:** The JavaScript Agents SDK (`@openai/agents`) does not currently populate guardrail results in the `RunResult` object, so `totalGuardrailTokenUsage()` will return empty results for Agents SDK runs.
+For Agents SDK runs, see [token usage tracking](/agents_sdk_integration/#token-usage-tracking).
 
 ### Per-Guardrail Usage
 
@@ -276,7 +275,7 @@ Each guardrail result includes its own `token_usage` entry:
 const response = await client.guardrails.responses.create(...);
 for (const gr of response.guardrail_results.allResults) {
   const usage = gr.info.token_usage;
-  if (usage) {
+  if (usage && typeof usage === 'object' && 'total_tokens' in usage) {
     console.log(`${gr.info.guardrail_name}: ${usage.total_tokens} tokens`);
   }
 }

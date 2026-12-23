@@ -15,8 +15,8 @@
 
 1. **Configure**: Use the Wizard or define pipeline configurations
 2. **Replace**: Use `GuardrailsOpenAI` instead of `OpenAI`
-3. **Validate**: Guardrails run automatically on every API call
-4. **Handle**: Access results via `response.guardrail_results`
+3. Call `client.guardrails.responses.create()` or `client.guardrails.chat.completions.create()` to run the configured checks.
+4. Inspect `response.guardrail_results` and handle [tripwires and execution errors](/tripwires/).
 
 ## Built-in Guardrails
 
@@ -40,7 +40,7 @@ async function main() {
     }
   });
 
-  const response = await client.responses.create({
+  const response = await client.guardrails.responses.create({
     model: 'gpt-6-luna',
     input: 'Hello'
   });

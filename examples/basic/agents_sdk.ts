@@ -11,8 +11,12 @@
  */
 
 import * as readline from 'node:readline';
-import type { AgentInputItem } from '@openai/agents';
-import { InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered } from '@openai/agents';
+import type { Agent, AgentInputItem } from '@openai/agents';
+import {
+  InputGuardrailTripwireTriggered,
+  OutputGuardrailTripwireTriggered,
+  run,
+} from '@openai/agents';
 import { GuardrailAgent } from '../../src';
 
 // Define your pipeline configuration
@@ -73,18 +77,15 @@ async function main(): Promise<void> {
   try {
     // Create agent with guardrails automatically configured from pipeline configuration
     // Set raiseGuardrailErrors to true for strict error handling
-    const agent = await GuardrailAgent.create(
+    const agent = (await GuardrailAgent.create(
       PIPELINE_CONFIG,
       'Customer support agent',
       'You are a customer support agent. You help customers with their questions.',
       {},
       true // raiseGuardrailErrors = true
-    );
+    )) as Agent;
 
-    // Dynamic import to avoid bundling issues
-    const { run } = await import('@openai/agents');
-
-    // Maintain conversation history locally (TypeScript Agents SDK doesn't support Sessions yet)
+    // Keep conversation history locally for this interactive session.
     let thread: AgentInputItem[] = [];
 
     const rl = createReadlineInterface();

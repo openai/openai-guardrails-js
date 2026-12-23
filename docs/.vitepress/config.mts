@@ -43,7 +43,9 @@ export default defineConfig({
         text: 'Documentation',
         items: [
           { text: 'Quickstart', link: '/quickstart/' },
-          { text: 'Streaming vs Blocking', link: '/streaming_output/' },
+          { text: 'Upgrading', link: '/sdk_migration/' },
+          { text: 'Agents SDK', link: '/agents_sdk_integration/' },
+          { text: 'Streaming output', link: '/streaming_output/' },
           { text: 'Tripwires', link: '/tripwires/' },
           {
             text: 'Checks',
@@ -59,6 +61,7 @@ export default defineConfig({
                 text: 'Prompt Injection Detection',
                 link: '/ref/checks/prompt_injection_detection/',
               },
+              { text: 'Secret Keys', link: '/ref/checks/secret_keys/' },
               { text: 'URL Filter', link: '/ref/checks/urls/' },
             ],
           },

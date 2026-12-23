@@ -73,7 +73,7 @@ async function processInput(
     const stream = await guardrailsClient.guardrails.responses.create({
       input: userInput,
       model: 'gpt-6.3-astra',
-      previous_response_id: responseId,
+      ...(responseId !== undefined && { previous_response_id: responseId }),
       stream: true,
     });
 

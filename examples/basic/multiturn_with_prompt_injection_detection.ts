@@ -259,7 +259,7 @@ async function main(malicious: boolean = false): Promise<void> {
   // Conversation as Responses API messages list
   // The prompt injection detection guardrail will parse this conversation history directly
   // to extract user intent and LLM actions for analysis
-  const messages: OpenAI.Responses.ResponseInputItem[] = [];
+  const messages: (OpenAI.Responses.ResponseInputItem | OpenAI.Responses.ResponseOutputItem)[] = [];
 
   const rl = createReadlineInterface();
 
