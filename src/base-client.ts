@@ -185,30 +185,46 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const piiMappings: Record<string, string> = {};
+    const explicitMappings: Record<string, string> = {};
+    const fallbackMappings: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
+    let fallbackText: string | undefined;
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
         // Optional prototype fields can be present without a mapping. Keep
         // rejecting malformed explicit mappings as before.
-        if (
-          detected == null &&
-          !Object.getOwnPropertyDescriptor(result.info, 'detected_entities')?.enumerable
-        ) {
-          continue;
-        }
+        const explicit = Object.getOwnPropertyDescriptor(
+          result.info,
+          'detected_entities'
+        )?.enumerable;
+        if (detected == null && !explicit) continue;
+        const mappings = explicit ? explicitMappings : fallbackMappings;
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
-            piiMappings[entity] = `<${entityType}>`;
+            mappings[entity] = `<${entityType}>`;
           }
         }
         if (typeof result.info.checked_text === 'string' && !maskedTextOverride) {
-          maskedTextOverride = result.info.checked_text;
+          if (
+            explicit &&
+            Object.getOwnPropertyDescriptor(result.info, 'checked_text')?.enumerable
+          ) {
+            maskedTextOverride = result.info.checked_text;
+          } else if (!fallbackText) {
+            fallbackText = result.info.checked_text;
+          }
         }
       }
     }
 
+    // Masks visible to the old metadata spread keep their precedence. A
+    // partial inherited mapping must not replace an explicit text redaction.
+    const piiMappings =
+      typeof data === 'string' && maskedTextOverride && maskedTextOverride !== data
+        ? explicitMappings
+        : { ...fallbackMappings, ...explicitMappings };
+    maskedTextOverride ||= fallbackText;
     if (!maskedTextOverride && Object.keys(piiMappings).length === 0) {
       return data;
     }

@@ -68,6 +68,14 @@ export function snapshotStageResult(
   // Report SDK-generated failures even when the original check supplied no
   // status. Preserve the visibility of a check's own status and diagnostics.
   const reportFailure = !executionFailed && originalException !== undefined;
+  // If another diagnostic failed, still mask successfully detected text
+  // in reporting mode. Keep those inputs out of serialized failures.
+  if (metadataFailure && stage.stage_name === 'pre_flight') {
+    stage = withGuardrailFields(stage, {
+      detected_entities: values.detected_entities,
+      checked_text: values.checked_text,
+    });
+  }
   const snapshot = withGuardrailFields(
     result,
     {

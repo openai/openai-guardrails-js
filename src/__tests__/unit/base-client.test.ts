@@ -371,6 +371,53 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(JSON.stringify(results)).not.toContain('private');
     });
 
+    it('retains explicit masks when a second metadata field throws', async () => {
+      const cause = new Error('optional mask unavailable');
+      class Details {
+        [key: string]: unknown;
+        detected_entities = { ID: ['private'] };
+        get checked_text(): string {
+          throw cause;
+        }
+      }
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info: Object.freeze(new Details()),
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      const results = await client.runStageGuardrails(
+        'pre_flight',
+        'private',
+        undefined,
+        false,
+        false
+      );
+      expect(client.applyPreflightModifications('private', results)).toBe('<ID>');
+      expect(results[0].originalException).toBe(cause);
+      expect(results[0].executionFailed).toBe(true);
+      expect(JSON.stringify(results)).not.toContain('private');
+    });
+
+    it('prefers explicit masked text to an earlier inherited default', async () => {
+      class Details {
+        [key: string]: unknown;
+        detected_entities = {};
+        get checked_text() {
+          return 'private';
+        }
+      }
+      const checks = [new Details(), { detected_entities: {}, checked_text: 'masked' }].map(
+        (info, index) =>
+          createGuardrail(String(index), () => ({
+            tripwireTriggered: false,
+            info,
+          })) as StageGuardrails['pre_flight'][number]
+      );
+      client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+      const results = await client.runStageGuardrails('pre_flight', 'private');
+      expect(client.applyPreflightModifications('private', results)).toBe('masked');
+    });
+
     it('keeps a preflight decision without probing for hidden metadata', async () => {
       const info = new Proxy(
         {},
