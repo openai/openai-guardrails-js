@@ -1009,6 +1009,48 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it.each([
+      ['hidden', 'setter'],
+      ['inherited', 'setter'],
+      ['hidden', 'writable'],
+      ['inherited', 'writable'],
+    ])('keeps omitted %s text out of a %s result and its JSON', async (kind, mode) => {
+      class Details {
+        [key: string]: unknown;
+        checked_text = '<hidden>';
+        get input_text() {
+          return 'private';
+        }
+        toJSON() {
+          return this.checked_text;
+        }
+      }
+      const result = {
+        tripwireTriggered: false,
+        details: new Details() as GuardrailResult['info'],
+        get info() {
+          return this.details;
+        },
+        set info(next) {
+          delete next.input_text;
+          this.details = next;
+        },
+        toJSON() {
+          return { text: this.info.input_text ?? this.info.checked_text };
+        },
+      };
+      if (kind === 'hidden')
+        Object.defineProperty(result.details, 'input_text', { value: 'private' });
+      if (mode === 'writable')
+        Object.defineProperty(result, 'info', { value: result.details, writable: true });
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [reported] = await client.runStageGuardrails('input', 'text');
+      expect(reported.info.input_text).toBeUndefined();
+      expect(JSON.stringify(reported.info)).toBe('"<hidden>"');
+      expect(JSON.stringify(reported)).toBe('{"text":"<hidden>"}');
+    });
+
     it('keeps diagnostic serialization when a setter accepts the stage record', async () => {
       class Details {
         [key: string]: unknown;

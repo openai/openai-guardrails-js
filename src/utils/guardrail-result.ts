@@ -522,26 +522,28 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
       assigned = result.info;
       if (assigned) {
         effective = withGuardrailFields(assigned, readMetadata(assigned, true));
-        if (assigned === decisionInfo) {
-          // Restore only the diagnostics omitted by spread, giving the
-          // check's own edits precedence.
+        if (assigned === decisionInfo && mode === 'setter') {
+          // The setter accepted the new record. Preserve a redacting
+          // serializer without reviving the old record's private data.
+          if (!('toJSON' in values) && !('toJSON' in assigned)) {
+            const serializer = info.toJSON;
+            if (typeof serializer === 'function') {
+              Object.defineProperty(effective, 'toJSON', { value: serializer });
+            }
+          }
+        } else if (assigned === decisionInfo) {
+          // Restore diagnostics on ordinary records without reintroducing
+          // hidden raw input that the original spread omitted.
           const spread = values;
-          // A setter can intentionally omit the previous turn's masks.
-          // Shadow even inherited masks without evaluating their getters.
-          const known =
-            preflight && mode === 'setter'
-              ? { checked_text: undefined, detected_entities: undefined, ...spread }
-              : spread;
-          values = readMetadata(info, false, known);
+          values = readMetadata(info, false, { input_text: undefined, ...spread });
           const diagnostics = withGuardrailFields(info, values, stage, true);
           const hidden: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(diagnostics);
           const prototype = Object.getPrototypeOf(diagnostics);
           for (const key of Reflect.ownKeys(hidden)) {
-            // Never expose a previous value through the old prototype when
-            // the setter or decision deleted a field from the stage record.
+            // Never expose a previous value through the old prototype
+            // when a decision deleted a field from the stage record.
             const supplied = Object.getOwnPropertyDescriptor(spread, key);
-            const mask = preflight && (key === 'checked_text' || key === 'detected_entities');
-            if ((supplied && prototype && key in prototype) || (mask && key in known)) {
+            if (supplied && prototype && key in prototype) {
               hidden[key] = { value: undefined, configurable: true, writable: true };
             } else if (hidden[key].enumerable || supplied) {
               Reflect.deleteProperty(hidden, key);
