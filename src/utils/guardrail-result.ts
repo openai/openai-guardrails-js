@@ -118,19 +118,25 @@ export function snapshotStageResult(
       checked_text: values.checked_text,
     });
   }
-  const snapshot = withGuardrailFields(
-    result,
-    {
-      tripwireTriggered,
-      toJSON: readGuardrailSerializer(result),
-      ...(metadataFailure && { info: stage }),
-      ...(!reportFailure && { executionFailed }),
-      ...((executionFailed || reportFailure) && { originalException }),
-    },
-    reportFailure ? { executionFailed: true } : {}
-  );
-  if (originalException && !suppliedException) {
-    Object.defineProperty(snapshot, 'originalException', { enumerable: false });
+  // A check's serializer can depend on metadata that failed to load. Return
+  // just the SDK's failure fields in that case, keeping the cause private.
+  const snapshot: GuardrailResult = metadataFailure
+    ? { tripwireTriggered, executionFailed: true, info: stage }
+    : withGuardrailFields(
+        result,
+        {
+          tripwireTriggered,
+          toJSON: readGuardrailSerializer(result),
+          ...(!reportFailure && { executionFailed }),
+          originalException,
+        },
+        reportFailure ? { executionFailed: true } : {}
+      );
+  if (originalException && (metadataFailure || !suppliedException)) {
+    Object.defineProperty(snapshot, 'originalException', {
+      value: originalException,
+      enumerable: false,
+    });
   }
   if (stage.stage_name === 'pre_flight') {
     const masks =

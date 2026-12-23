@@ -705,6 +705,47 @@ describe('GuardrailsBaseClient helpers', () => {
       ).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
     });
 
+    it('keeps a later failure out of a successful result and its JSON', async () => {
+      let cause: Error | undefined;
+      const result = Object.freeze({
+        tripwireTriggered: false,
+        info: {},
+        get executionFailed() {
+          return Boolean(cause);
+        },
+        get originalException() {
+          return cause;
+        },
+      });
+      const guard = createGuardrail(
+        'Custom',
+        () => result as GuardrailResult
+      ) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [success] = await client.runStageGuardrails('input', 'first');
+      cause = Object.assign(new Error('failure'), { detail: 'private' });
+      await expect(client.runStageGuardrails('input', 'second')).rejects.toBe(cause);
+      expect(success.originalException).toBeUndefined();
+      expect(JSON.stringify(success)).not.toContain('private');
+    });
+
+    it('reports unreadable metadata without invoking a serializer missing its redaction context', async () => {
+      const serialize = vi.fn(() => 'private');
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        info: {
+          get detail(): string {
+            throw new Error('private');
+          },
+        },
+        toJSON: serialize,
+      })) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [failure] = await client.runStageGuardrails('input', 'text', undefined, true, false);
+      expect(JSON.parse(JSON.stringify(failure))).toMatchObject({ executionFailed: true });
+      expect(serialize).not.toHaveBeenCalled();
+    });
+
     it('does not consult optional error diagnostics to enforce a tripwire', async () => {
       const guard = createGuardrail('Blocked', () => ({
         tripwireTriggered: true,
