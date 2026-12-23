@@ -2113,6 +2113,23 @@ describe('urls guardrail', () => {
     expect((await urls({}, path, config)).info.blocked).toContain(path);
   });
 
+  it('retains balanced path delimiters before encoded spaces in a wrapped mail URL', async () => {
+    for (const [open, file, close] of [
+      ['%28', 'Report(1)%20Draft', '%29'],
+      ['%28', 'Report%281%29%20Draft', '%29'],
+      ['%5B', 'Report[1]%20Draft', '%5D'],
+    ]) {
+      const target = `https://example.test/docs/${file}`;
+      const config = UrlsConfig.parse({
+        allowed_schemes: ['mailto', 'https'],
+        url_allow_list: [target],
+      });
+      const result = await urls({}, `<mailto:?body=See%20${open}${target}${close}>`, config);
+      expect(result.tripwireTriggered).toBe(false);
+      expect(result.info.allowed).toContain(target);
+    }
+  });
+
   it('checks each mail query independently after a punctuated quoted link', async () => {
     const config = UrlsConfig.parse({
       allowed_schemes: ['mailto', 'https'],

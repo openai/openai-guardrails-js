@@ -528,14 +528,24 @@ function detectUrls(text: string): { detectedUrls: string[]; overLimit: Set<stri
     // before a new mail field or encoded whitespace followed by prose.
     const close = outerMailCloser(opening);
     if (close) {
-      const encoded = `%${close.charCodeAt(0).toString(16)}`;
-      for (const match of value.matchAll(
-        /(?:%[\da-f]{2}|[)'\]}>`])(?=&[^&=?#\s<>"]+=|%(?:20|0[9a-d]))/gi
-      )) {
-        if (match[0] === close || match[0].toLowerCase() === encoded) {
-          detectedUrls.push(
-            unwrapMailTarget(start, value.slice(0, match.index + match[0].length), opening)
-          );
+      let depth = 0;
+      for (const match of value.matchAll(/%[\da-f]{2}|[()'[\]{}>`]/gi)) {
+        // A path can contain balanced delimiters before encoded spaces.
+        // Compare delimiter characters only, retaining the original URL.
+        const raw = match[0];
+        const char =
+          raw.length === 1 ? raw : String.fromCharCode(Number.parseInt(raw.slice(1), 16));
+        if (char !== close) {
+          if (MAIL_QUOTES[char] === close && char !== '<') depth++;
+          continue;
+        }
+        if (depth > 0) {
+          depth--;
+          continue;
+        }
+        const end = match.index + raw.length;
+        if (/^(?:&[^&=?#\s<>"]+=|%(?:20|0[9a-d]))/i.test(value.slice(end))) {
+          detectedUrls.push(unwrapMailTarget(start, value.slice(0, end), opening));
           break;
         }
       }
