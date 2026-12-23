@@ -395,13 +395,20 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
-    it.each([true, false])(
-      'does not assign partial metadata to a reusable result on a failed read (strict=%s)',
-      async (strict) => {
+    it.each([
+      ['setter', true],
+      ['setter', false],
+      ['writable', true],
+      ['writable', false],
+    ] as const)(
+      'does not cache a decision on a failed %s metadata read (strict=%s)',
+      async (kind, strict) => {
         let ready = false;
         let writes = 0;
+        let reads = 0;
         const cause = new Error('flag unavailable');
         class Result {
+          #cached?: boolean;
           #details: GuardrailResult['info'] = {
             get flagged() {
               if (!ready) throw cause;
@@ -415,11 +422,22 @@ describe('GuardrailsBaseClient helpers', () => {
             writes++;
             this.#details = next;
           }
+          get executionFailed() {
+            reads++;
+            return false;
+          }
           get tripwireTriggered() {
-            return this.info.stage_name === 'input' && this.info.flagged === true;
+            reads++;
+            this.#cached ??= this.info.stage_name === 'input' && this.info.flagged === true;
+            return this.#cached;
           }
         }
         const result = new Result();
+        if (kind === 'writable')
+          Object.defineProperty(result, 'info', {
+            value: result.info,
+            writable: true,
+          });
         const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
         client.raiseGuardrailErrors = strict;
         client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
@@ -427,13 +445,83 @@ describe('GuardrailsBaseClient helpers', () => {
           strict ? cause : 'Guardrail decision unavailable'
         );
         expect(writes).toBe(0);
+        expect(reads).toBe(0);
         ready = true;
         await expect(prepareRequest(client, 'text', false, undefined)).rejects.toBeInstanceOf(
           GuardrailTripwireTriggered
         );
-        expect(writes).toBe(1);
+        expect(writes).toBe(kind === 'setter' ? 1 : 0);
+        expect(reads).toBe(2);
       }
     );
+
+    it.each([true, false])(
+      'keeps a readable boolean decision after a diagnostic fails (positive=%s)',
+      async (positive) => {
+        const guard = createGuardrail('Custom', () => ({
+          info: {
+            get detail() {
+              throw new Error('unavailable');
+            },
+          },
+          tripwireTriggered: positive,
+        })) as StageGuardrails['input'][number];
+        client.raiseGuardrailErrors = false;
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        const request = prepareRequest(client, 'text', false, undefined);
+        if (positive) await expect(request).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+        else
+          expect((await request).inputResults[0]).toMatchObject({
+            tripwireTriggered: false,
+            executionFailed: true,
+          });
+      }
+    );
+
+    it('does not cache preflight text before a successful stage assignment', async () => {
+      let ready = false;
+      let reads = 0;
+      const cause = new Error('detail unavailable');
+      class Details {
+        [key: string]: unknown;
+        #text?: string;
+        detected_entities = {};
+        constructor() {
+          Object.defineProperty(this, 'detail', {
+            enumerable: true,
+            get() {
+              if (!ready) throw cause;
+              return 'ok';
+            },
+          });
+        }
+        get checked_text() {
+          reads++;
+          this.#text ??= this.stage_name === 'pre_flight' ? '<ID>' : 'private';
+          return this.#text;
+        }
+      }
+      const details = new Details();
+      const guard = createGuardrail('Custom', () => ({
+        tripwireTriggered: false,
+        get info(): GuardrailResult['info'] {
+          return details;
+        },
+        set info(next) {
+          details.stage_name = next.stage_name;
+        },
+      })) as StageGuardrails['pre_flight'][number];
+      client.setGuardrails({ pre_flight: [guard], input: [], output: [] });
+      await expect(prepareRequest(client, 'private', false, undefined)).rejects.toBe(cause);
+      client.raiseGuardrailErrors = false;
+      await expect(prepareRequest(client, 'private', true, undefined)).rejects.toBeInstanceOf(
+        GuardrailExecutionError
+      );
+      expect(reads).toBe(0);
+      ready = true;
+      expect((await prepareRequest(client, 'private', false, undefined)).data).toBe('<ID>');
+      expect(reads).toBe(1);
+    });
 
     it('supplies enumerable SDK fields to a spreading stage setter', async () => {
       class Details {

@@ -287,13 +287,28 @@ export function snapshotStageResult(
   } catch (error) {
     // A custom record can reject a metadata read before staging even
     // begins. Keep the cause out of logs and retain any readable positive.
-    let tripwireTriggered = false;
-    try {
-      tripwireTriggered = source.tripwireTriggered === true;
-    } catch {
-      // The decision is unavailable.
-    }
-    return failedSnapshot(stage, tripwireTriggered, error);
+    return failedSnapshot(stage, dataDecision(source) === true, error);
+  }
+}
+
+// A memoizing getter could cache an unstaged decision or mask on retry.
+// Only data properties are safe to read after an incomplete assignment.
+function unstagedValue(source: object, key: string): unknown {
+  for (const owner of recordOwners(source)) {
+    const field = Object.getOwnPropertyDescriptor(owner, key);
+    if (!field) continue;
+    if ('value' in field) return field.value;
+    throw new TypeError('Guardrail field requires a stage assignment');
+  }
+  return undefined;
+}
+
+function dataDecision(source: GuardrailResult): boolean | undefined {
+  try {
+    const value = unstagedValue(source, 'tripwireTriggered');
+    return typeof value === 'boolean' ? value : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -352,14 +367,10 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   // Match the original spread exactly. Reading inherited or hidden getters
   // before assignment can cache an unstaged decision or redaction.
   let values: Record<PropertyKey, unknown>;
-  let spreadFailed = false;
   try {
     values = { ...info };
   } catch (error) {
-    recovered = true;
-    spreadFailed = true;
-    metadataFailure = error instanceof Error ? error : new Error('Guardrail metadata unavailable');
-    values = mode === 'setter' ? {} : readMetadata(info);
+    return unstaged(error, info);
   }
   const hiddenReplacement =
     preflight && mode === 'setter' && !('checked_text' in values) && 'checked_text' in info;
@@ -368,9 +379,6 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
   let captured: GuardrailResult | undefined;
   try {
     if (mode === 'setter') {
-      // A failed spread never reached the setter. Passing partial data
-      // can permanently erase a flag needed when the check retries.
-      if (spreadFailed) return capture(source, true);
       // Keep the original assignment contract. A setter can invalidate a
       // cache or update private state. A second call cannot undo it safely.
       source.info = decisionInfo;
@@ -412,16 +420,67 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
     }
     // A setter can write the current redaction before throwing. Inspect
     // its actual receiver once, without replaying the assignment.
-    if (mode === 'setter') return capture(source, true);
-    return capture(withGuardrailFields(source, { info: decisionInfo }), true);
+    let partial = annotatedInfo;
+    if (preflight && mode === 'setter') {
+      try {
+        partial = source.info;
+      } catch {
+        // Only the pre-assignment masks remain readable.
+      }
+    }
+    return unstaged(metadataFailure, partial, { hiddenReplacement, text: values.checked_text });
   }
 
-  function capture(result: GuardrailResult, decisionUnavailable = false): GuardrailResult {
-    let stageFailed = decisionUnavailable;
+  function unstaged(
+    error: unknown,
+    partial: GuardrailResult['info'],
+    previous?: { hiddenReplacement: boolean; text: unknown }
+  ) {
+    const decision = dataDecision(source);
+    const failure = failedSnapshot(stage, decision === true, error);
+    let readable = true;
+    if (preflight) {
+      // Recover masks independently without probing unrelated diagnostics.
+      try {
+        failure.info.detected_entities = unstagedValue(partial, 'detected_entities');
+      } catch {
+        readable = false;
+      }
+      try {
+        const replacement = unstagedValue(partial, 'checked_text');
+        if (typeof replacement === 'string') failure.info.checked_text = replacement;
+      } catch {
+        readable = false;
+      }
+      const text = failure.info.checked_text;
+      if (typeof text === 'string') {
+        if (
+          mode === 'setter' &&
+          (!previous || previous.hiddenReplacement || text === previous.text)
+        ) {
+          uncertainReplacements.add(failure);
+          delete failure.info.checked_text;
+        } else {
+          failure.info.detected_entities ??= {};
+        }
+      }
+      if (!readable) uncertainReplacements.add(failure);
+      explicitMasks.set(failure.info, []);
+    }
+    // Only an unrelated diagnostic failed. A data decision on a result
+    // without a setter cannot depend on assignment.
+    if (!previous && mode !== 'setter' && decision === false && readable)
+      unavailableDecisions.delete(failure);
+    return failure;
+  }
+
+  function capture(result: GuardrailResult): GuardrailResult {
+    let decisionUnavailable = false;
+    let stageFailed = false;
     // Read status and decision independently. A faulty getter must not discard
     // a known failure or tripwire, or expose private diagnostics in the logs.
     let executionFailed: boolean | undefined;
-    let originalException = decisionUnavailable ? metadataFailure : undefined;
+    let originalException: Error | undefined;
     let sanitize = false;
     try {
       executionFailed = readDecisionField(source, result, 'executionFailed');
@@ -534,7 +593,7 @@ function captureStage(source: GuardrailResult, stage: GuardrailResult['info']): 
         mode === 'setter' &&
         (stageFailed || maskUnavailable) &&
         typeof effective.checked_text === 'string' &&
-        (spreadFailed || hiddenReplacement || values.checked_text === effective.checked_text)
+        (hiddenReplacement || values.checked_text === effective.checked_text)
       ) {
         uncertainReplacements.add(snapshot);
         delete snapshot.info.checked_text;
