@@ -571,6 +571,39 @@ describe('GuardrailsBaseClient helpers', () => {
       }
     );
 
+    it('accepts an inherited boolean decision with frozen metadata', async () => {
+      const record = Object.create({ tripwireTriggered: false });
+      const result = Object.freeze(Object.assign(record, { info: Object.freeze({}) }));
+      const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+      client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+      const [retained] = await client.runStageGuardrails('input', 'text');
+      expect(retained.tripwireTriggered).toBe(false);
+      expect(retained.executionFailed).toBeFalsy();
+    });
+
+    it.each([true, false])(
+      'stops when a frozen getter cannot see identity and stage together (strict=%s)',
+      async (strict) => {
+        const blocked = new WeakSet<object>();
+        const result = Object.freeze({
+          info: {} as GuardrailResult['info'],
+          get tripwireTriggered() {
+            return blocked.has(this) && this.info.stage_name === 'input';
+          },
+        });
+        blocked.add(result);
+        const guard = createGuardrail('Custom', () => result) as StageGuardrails['input'][number];
+        client.setGuardrails({ pre_flight: [], input: [guard], output: [] });
+        client.raiseGuardrailErrors = strict;
+        await expect(prepareRequest(client, 'text', false, undefined)).rejects.toThrow(
+          'Guardrail decision unavailable'
+        );
+        const [reported] = await client.runStageGuardrails('input', 'text', undefined, true, false);
+        expect(reported.executionFailed).toBe(true);
+        expect(result.info).toEqual({});
+      }
+    );
+
     it.each([true, false])(
       'uses private state and receiver identity after a successful setter (strict=%s)',
       async (strict) => {

@@ -263,8 +263,13 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
   metadata: MetadataCopy | undefined
 ): GuardrailResult[K] {
   if (types.isProxy(source) || !(key in source)) return annotated[key];
-  const property = Object.getOwnPropertyDescriptor(source, key);
-  if (property && 'value' in property) return annotated[key];
+  for (const owner of recordOwners(source)) {
+    if (types.isProxy(owner)) return annotated[key];
+    const property = Object.getOwnPropertyDescriptor(owner, key);
+    if (!property) continue;
+    if ('value' in property) return annotated[key];
+    break;
+  }
   const mode = stageInfoMode(source);
   let exposed = false;
   const readWithStage = () => {
@@ -341,7 +346,14 @@ function readDecisionField<K extends 'tripwireTriggered' | 'executionFailed' | '
     if (!value) throw error;
     return value;
   }
-  return staged ? staged : (source[key] ?? staged);
+  if (staged) return staged;
+  const original = source[key];
+  // Neither receiver has both identity and the stage. Two negative
+  // getter reads cannot establish that the current input is safe.
+  if (!original && key === 'tripwireTriggered') {
+    throw new TypeError('Guardrail decision unavailable with read-only info');
+  }
+  return original ?? staged;
 }
 
 /** Read each field's decision before the same check runs again. */
