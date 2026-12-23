@@ -1,15 +1,25 @@
 import { types } from 'node:util';
 import type { GuardrailResult } from '../types';
 
-// Failed checks hide recovered masks from JSON. Preserve only the original
-// field visibility for mask ordering, without retaining the source record.
-const recoveredMaskKeys = new WeakMap<object, string[]>();
+// Only SDK snapshots distinguish newly supported masks from those the old
+// stage assignment applied. Direct callers have always supplied masks as-is.
+const explicitMasks = new WeakMap<object, string[]>();
 
 export function isExplicitMask(info: object, key: 'detected_entities' | 'checked_text'): boolean {
-  return (
-    recoveredMaskKeys.get(info)?.includes(key) ??
-    Object.getOwnPropertyDescriptor(info, key)?.enumerable === true
-  );
+  return explicitMasks.get(info)?.includes(key) ?? true;
+}
+
+// A frozen result or a getter-only info field used to reject the stage
+// assignment. Its masks should never displace a working check's redaction.
+function acceptsStageInfo(source: GuardrailResult): boolean {
+  for (let owner: object | null = source; owner; owner = Object.getPrototypeOf(owner)) {
+    if (types.isProxy(owner)) return true;
+    const field = Object.getOwnPropertyDescriptor(owner, 'info');
+    if (!field) continue;
+    if (!('value' in field)) return field.set !== undefined;
+    return !!field.writable && (owner === source || Object.isExtensible(source));
+  }
+  return Object.isExtensible(source);
 }
 
 // Select the serializer now, but only invoke it when the caller serializes
@@ -51,11 +61,13 @@ export function snapshotStageResult(
     }
   }
   let metadataFailure: Error | undefined;
+  let visibleReadFailed = false;
   for (const key of keys) {
     try {
       const value = info[key];
       if (!(key in stage)) values[key] = value;
     } catch (error) {
+      if (visible.includes(key)) visibleReadFailed = true;
       metadataFailure ??=
         error instanceof Error ? error : new Error('Guardrail metadata unavailable');
       if (key === 'toJSON') values[key] = () => undefined;
@@ -96,7 +108,6 @@ export function snapshotStageResult(
       detected_entities: values.detected_entities,
       checked_text: values.checked_text,
     });
-    recoveredMaskKeys.set(stage, visible);
   }
   const snapshot = withGuardrailFields(
     result,
@@ -111,6 +122,13 @@ export function snapshotStageResult(
   );
   if (originalException && !suppliedException) {
     Object.defineProperty(snapshot, 'originalException', { enumerable: false });
+  }
+  if (stage.stage_name === 'pre_flight') {
+    const masks =
+      visibleReadFailed || !acceptsStageInfo(source)
+        ? []
+        : visible.filter((key) => key === 'detected_entities' || key === 'checked_text');
+    explicitMasks.set(snapshot.info, masks);
   }
   return snapshot;
 }

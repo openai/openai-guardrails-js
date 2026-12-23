@@ -403,6 +403,48 @@ describe('GuardrailsBaseClient helpers', () => {
       expect(client.applyPreflightModifications('private example', results)).toBe('<ID> <NAME>');
     });
 
+    it.each(['frozen', 'failed', 'unchanged'])(
+      'keeps valid masks ahead of %s results',
+      async (kind) => {
+        const input = 'private example';
+        const first = {
+          tripwireTriggered: false,
+          info: {
+            detected_entities: kind === 'unchanged' ? {} : { NAME: ['example'] },
+            checked_text: kind === 'unchanged' ? input : 'private <NAME>',
+            get detail() {
+              if (kind === 'failed') throw new Error('unavailable');
+              return 'ok';
+            },
+          },
+        };
+        if (kind === 'frozen') Object.freeze(first);
+        const checks = [
+          createGuardrail('First', () => first),
+          createGuardrail('Second', () => ({
+            tripwireTriggered: false,
+            info: { detected_entities: {}, checked_text: '<masked>' },
+          })),
+        ] as StageGuardrails['pre_flight'];
+        client.setGuardrails({ pre_flight: checks, input: [], output: [] });
+        const results = await client.runStageGuardrails(
+          'pre_flight',
+          input,
+          undefined,
+          false,
+          false
+        );
+        expect(client.applyPreflightModifications(input, results)).toBe('<masked>');
+      }
+    );
+
+    it('preserves inherited mappings passed directly to preflight', () => {
+      const first = Object.create({ detected_entities: { ID: ['private'] } });
+      const second = { detected_entities: { NAME: ['example'] }, checked_text: 'private <NAME>' };
+      const results = [first, second].map((info) => ({ tripwireTriggered: false, info }));
+      expect(client.applyPreflightModifications('private example', results)).toBe('<ID> <NAME>');
+    });
+
     it('prefers explicit masked text to an earlier inherited default', async () => {
       class Details {
         [key: string]: unknown;

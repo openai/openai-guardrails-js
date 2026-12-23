@@ -202,11 +202,12 @@ export abstract class GuardrailsBaseClient {
             mappings[entity] = `<${entityType}>`;
           }
         }
-        if (typeof result.info.checked_text === 'string' && !maskedTextOverride) {
+        const checkedText = result.info.checked_text;
+        if (typeof checkedText === 'string' && checkedText !== data && !maskedTextOverride) {
           if (explicit && isExplicitMask(result.info, 'checked_text')) {
-            maskedTextOverride = result.info.checked_text;
+            maskedTextOverride = checkedText;
           } else if (!fallbackText) {
-            fallbackText = result.info.checked_text;
+            fallbackText = checkedText;
           }
         }
       }
@@ -215,7 +216,7 @@ export abstract class GuardrailsBaseClient {
     // Masks visible to the old metadata spread keep their precedence. A
     // partial inherited mapping must not replace an explicit text redaction.
     const piiMappings =
-      typeof data === 'string' && maskedTextOverride && maskedTextOverride !== data
+      typeof data === 'string' && maskedTextOverride
         ? explicitMappings
         : { ...fallbackMappings, ...explicitMappings };
     maskedTextOverride ||= fallbackText;
